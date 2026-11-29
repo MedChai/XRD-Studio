@@ -126,6 +126,40 @@ class DataStore:
 
         return dest.relative_to(self.root).as_posix(), file_hash
 
+    def import_bytes(
+        self, blob: bytes, filename: str, source_path: str, metadata: dict, *, project_folder: str,
+    ) -> tuple[str, str]:
+        """把内存中的快照写进项目目录(布局同 import_file:projects/<项目>/<ULID>/<文件>)。
+
+        CHI 改为原位打开后,打开与归档之间可能隔很久,源文件也可能被辰华软件
+        改写。归档写入的必须是用户打开、看过、拟合过的那份字节,所以这里不
+        重新从源文件复制。
+        """
+        name = Path(filename).name
+        if not name or name in (".", ".."):
+            raise ValueError("文件名无效")
+        file_hash = hashlib.sha256(blob).hexdigest()
+        with self._lock:
+            dest = self.project_file(project_folder, generate_ulid(), name)
+            dest.parent.mkdir(parents=True, exist_ok=False)
+            try:
+                with dest.open("xb") as output:
+                    output.write(blob)
+                if sha256_of_file(dest) != file_hash:
+                    raise OSError("写入项目副本后校验失败")
+                meta = {
+                    "original_filename": name, "source_path": source_path,
+                    "file_hash": file_hash, "imported_at": datetime.now().isoformat(timespec="seconds"),
+                    **metadata,
+                }
+                (dest.parent / "metadata.json").write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except Exception:
+                self.remove_stored(dest.relative_to(self.root).as_posix())
+                raise
+        return dest.relative_to(self.root).as_posix(), file_hash
+
     def import_sample_cex(
         self, source: Path, project_folder: str, sample_folder: str, name: str,
     ) -> tuple[str, str]:

@@ -34,6 +34,12 @@ export const t = {
     import: "导入",
   },
 
+  /** 顶栏工作区切换:XRD 谱图 与 电化学数据 各自独立。 */
+  workspace: {
+    xrd: "谱图",
+    ec: "电化学数据",
+  },
+
   project: {
     /** 顶栏项目切换器:未选中任何项目 */
     none: "未选择项目",
@@ -144,7 +150,8 @@ export const t = {
     kindProjects: "项目",
     kindSamples: "样品",
     kindDatasets: "数据集",
-    kindEcCells: "电化学数据",
+    kindEcCells: "电化学 · 蓝电",
+    kindChi: "电化学 · 辰华",
     restore: "恢复",
     purge: "彻底删除",
     purging: "删除中…",
@@ -184,6 +191,28 @@ export const t = {
     crosshair: "十字光标",
     toggleMode: "叠加模式切换",
     fitAll: "适应全部(双击图表 / Ctrl+0)",
+    /** 导出出版图 */
+    exportFigure: "导出图",
+    exportTitle: "导出 XRD 图",
+    exportHint:
+      "白底、矢量优先,与界面深浅色无关。图内字体可在「设置 → 绘图」中切换;峰标签只标有晶面归属的峰,ambiguous 用斜体。",
+    exportSize: "尺寸",
+    exportSingle: "单栏 85 mm",
+    exportDouble: "双栏 170 mm",
+    exportFormat: "格式",
+    exportPeakLabels: "峰标签",
+    exportUseZoom: "按当前缩放",
+    exportUseZoomHint: "勾选后只导出当前视口,否则导出全谱",
+    exportPreview: "正在生成预览…",
+    exportCancel: "取消",
+    exportConfirm: "导出",
+    exportBusy: "正在导出…",
+    exportFailed: "导出失败",
+    exportNoDataset: "当前没有可导出的数据集",
+    /** 电化学图出版导出(与 XRD 同一套版式) */
+    exportEcTitle: "导出电化学图",
+    exportEcHint:
+      "白底、矢量优先,与 XRD 出版图同一套版式;图内字体在「设置 → 绘图」切换。",
   },
 
   inspector: {
@@ -424,6 +453,13 @@ export const t = {
     themeLight: "浅色",
     themeDark: "深色",
     accent: "强调色 · 蓝(Graphite 暂未开放)",
+    plotTitle: "绘图",
+    figureFont: "图内字体",
+    fontTimes: "Times New Roman",
+    fontArial: "Arial",
+    fontSystem: "跟随界面",
+    figureFontHint:
+      "只作用于「导出图」生成的出版图,不影响界面显示。默认 Times New Roman,与多数期刊正文一致。",
     version: `V${version}`,
     techStack: "Tauri 2 · React · ECharts · Python Engine",
     nonDestructive: "数据非破坏性管理,原始谱永不被修改。",

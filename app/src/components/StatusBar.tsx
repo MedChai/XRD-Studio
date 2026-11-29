@@ -1,6 +1,6 @@
 /** 状态栏(§15):光标读数、点数、保存状态。
  *
- *  CEX 工作区显示蓝电模式，谱图状态随 XRD 工作区显示。
+ *  电化学工作区只标出当前数据类型，谱图状态随 XRD 工作区显示。
  *
  *  光标 x 存的是**显示坐标**(与图上轴一致),读数格式与图表 tooltip
  *  共用 formatAxisReadout —— 两处显示不同读数会让人怀疑哪个是真的。
@@ -18,6 +18,7 @@ export function StatusBar() {
   const cursor = usePlotStore((s) => s.cursor);
   const xView = usePlotStore((s) => s.xView);
   const cexActive = useSelectionStore((s) => s.cexActive);
+  const ecDocKind = useSelectionStore((s) => s.ecDocKind);
   const view: XDisplay = curve && curve.xAxisType === "generic" ? "generic" : xView;
 
   if (cexActive) {
@@ -26,7 +27,7 @@ export function StatusBar() {
         className="blur-surface flex shrink-0 items-center gap-4 border-t border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 text-[11px] text-[var(--text-secondary)]"
         style={{ height: "var(--statusbar-h)" }}
       >
-        <span>蓝电原始数据</span>
+        <span>电化学数据 · {ecDocKind === "chi" ? "辰华 CV / EIS" : "蓝电 CEX"}</span>
         <span className="flex-1" />
       </footer>
     );

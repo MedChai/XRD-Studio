@@ -101,3 +101,4 @@ engine\.venv\Scripts\python.exe -m pip install -e "engine[dev,packaging]"
 - 启动器所在的路径**不能含 `&`**（`_common.bat` 用 `for /f` 调 `where` 定位工具，
   未加引号会歧义）。当前路径 `D:\XRD自动解析软件` 没问题。
 - 本地发布版可放在 `XRDStudio/releases/<版本号>/`，包含 `XRD Studio.exe`、`xrd-engine.exe` 和 `_internal/`。`start.bat` 会比较此目录、本地构建目录和当前用户安装目录中的完整版本，并继续使用项目的 `XRDStudio/library/` 数据库。
+- 如果旧窗口还在运行且已发现新的可运行版本，`start.bat` 会提示先关闭旧窗口再启动，不会自动结束进程。桌面或开始菜单的快捷方式直接打开其安装目录里的版本，不经过项目的自动选版。

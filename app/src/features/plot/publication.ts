@@ -1,0 +1,805 @@
+/** 出版图(XRD)的渲染规格。
+ *
+ *  与界面上的交互图完全分开:**白底、黑字、四边黑框、Times New Roman、
+ *  无网格、纵轴不标数字**。界面主题(深/浅色)不参与 —— 导出图是要放进
+ *  论文里的,不是截图。
+ *
+ *  这里只做"正常的 XRD 图":单条谱线(或叠加的对比谱线)+ 可选 hkl 峰标。
+ *  精修图里的 Calculated / Difference / Background / Bragg 棒是另一套东西,
+ *  不要混进来。
+ */
+
+import * as echarts from "echarts";
+import type { CurvePayload, PeakResult } from "../../types/engine";
+import { axisLabel, orderedRange, toDisplayX, type XDisplay } from "../../services/coords";
+import { FIGURE_FONT_STACKS, type FigureFont } from "../../services/figure";
+import { ecPublicationAxis, ecPublicationNames, xrdPublicationName } from "./publicationLabels";
+import { paddedValueBounds, sharedXBounds } from "./axisBounds";
+
+export type FigureSize = "single" | "double";
+export type FigureFormat = "png" | "svg";
+
+/** 96 dpi 下的画布像素尺寸;PNG 导出再乘 pixelRatio 到 600 dpi。 */
+export const FIGURE_SIZES: Record<
+  FigureSize,
+  { width: number; height: number; widthMm: number; heightMm: number }
+> = {
+  single: { width: 321, height: 246, widthMm: 85, heightMm: 65 },
+  double: { width: 643, height: 416, widthMm: 170, heightMm: 110 },
+};
+
+/** 期刊里常见的色盲安全序列(Okabe–Ito)。 */
+const PRINT_SERIES_COLORS = [
+  "#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9",
+];
+
+const INK = "#111111";
+const LANE = 55;
+
+/** pt → 96 dpi 下的 px。ECharts 的所有字号都按 px 接收。 */
+const pt = (value: number) => (value * 96) / 72;
+const PAGE_MARGIN = pt(6);
+const FRAME_LAYER = -10;
+const XRD_INTENSITY_AXIS = "xrd-intensity";
+const AXIS_TITLE_STYLE = { fontSize: pt(8.5), fontWeight: "bold" as const };
+const EC_AXIS_TITLE_LAYOUT = { nameGap: pt(2), nameMoveOverlap: true };
+// 刻度存在时 ECharts 用 textMargin 做避让，nameGap 只决定标题的起始位置。
+const EC_AXIS_TITLE_MARGIN = pt(1);
+
+function figureTypography(fontFamily: string) {
+  return {
+    nameGap: pt(3),
+    nameMoveOverlap: true,
+    nameTextStyle: { ...AXIS_TITLE_STYLE, fontFamily, color: INK },
+    axisLabel: {
+      fontFamily,
+      fontSize: pt(7.5),
+      fontWeight: "bold" as const,
+      color: INK,
+      margin: pt(2.5),
+      hideOverlap: true,
+    },
+  };
+}
+
+function figurePage(text: string, fontFamily: string, width: number) {
+  const titleWidth = width - PAGE_MARGIN * 2;
+  const titleSize = pt(9.5);
+  const lineHeight = pt(11.5);
+  let title: echarts.TitleComponentOption | undefined;
+  let top = PAGE_MARGIN;
+  const titleText = text.replace(/\s+/g, " ").trim();
+  if (titleText) {
+    const font = `bold ${titleSize}px ${fontFamily}`;
+    const measure = (line: string) =>
+      new echarts.graphic.Text({ style: { text: line, font } }).getBoundingRect().width;
+    const characters = Array.from(titleText);
+    let breakAt = characters.length;
+    if (measure(characters.join("")) > titleWidth) {
+      let firstLine = "";
+      breakAt = characters.findIndex((character) => {
+        firstLine += character;
+        return measure(firstLine) > titleWidth;
+      });
+    }
+    const lines = [characters.slice(0, breakAt).join("").trimEnd()];
+    if (breakAt < characters.length) lines.push(characters.slice(breakAt).join("").trimStart());
+    top += lines.length * lineHeight + pt(4);
+    title = {
+      text: lines.join("\n"),
+      left: "center",
+      top: PAGE_MARGIN,
+      padding: 0,
+      textStyle: {
+        fontFamily,
+        fontSize: titleSize,
+        fontWeight: "bold",
+        color: INK,
+        lineHeight,
+        width: titleWidth,
+        overflow: "truncate",
+        ellipsis: "…",
+      },
+    };
+  }
+  const grid: echarts.GridComponentOption = {
+    z: FRAME_LAYER,
+    left: PAGE_MARGIN,
+    right: PAGE_MARGIN,
+    top,
+    bottom: PAGE_MARGIN,
+    // ECharts 按实际刻度和轴标题的包围盒收缩边框。轴名只在与刻度重叠时外移。
+    outerBoundsMode: "same",
+    show: true,
+    borderColor: INK,
+    borderWidth: pt(1.4),
+  };
+  return { grid, title, top };
+}
+
+function figureLegend(names: string[], fontFamily: string): echarts.LegendComponentOption | undefined {
+  const data = [...new Set(names)];
+  if (data.length < 2) return undefined;
+  return {
+    data,
+    orient: "vertical",
+    align: "left",
+    selectedMode: false,
+    padding: 0,
+    itemWidth: pt(10),
+    itemHeight: pt(5),
+    itemGap: pt(2),
+    textStyle: { fontFamily, fontSize: pt(7), fontWeight: "bold", color: INK },
+  };
+}
+
+export interface FigureCompare {
+  name: string;
+  curve: CurvePayload;
+}
+
+export interface XrdFigureInput {
+  curve: CurvePayload;
+  peaks: PeakResult[];
+  compare: FigureCompare[];
+  mode: "overlay" | "stacked";
+  view: XDisplay;
+  font: FigureFont;
+  size: FigureSize;
+  showPeaks: boolean;
+  /** 采集轴(2θ)窗口;null = 全部数据。 */
+  range: [number, number] | null;
+  title: string;
+}
+
+export interface BuiltFigure {
+  option: echarts.EChartsOption;
+  width: number;
+  height: number;
+  widthMm: number;
+  heightMm: number;
+}
+
+function displayXOf(x: number, curve: CurvePayload, view: XDisplay): number {
+  return toDisplayX(x, view, curve.xAxisType ?? "two_theta", curve.wavelength ?? 1.5418);
+}
+
+/** 横轴刻度的"整齐"步长(目标 5–8 个区间)。
+ *
+ *  直接给 ECharts min=5、max=100 时,它会把 5 当作额外一个刻度插进来,
+ *  于是 5→20 比 20→40 短一截 —— 打印出来一眼就能看出刻度不匀。
+ *  步长用于判断 min 是否落在刻度网格上:不在网格上就隐藏 min 标签,
+ *  保留数据起点(不为了刻度把 0–5° 的空白画进去)。 */
+function niceStep(span: number): number {
+  if (!Number.isFinite(span) || span <= 0) return 0;
+  const rough = span / 8;
+  const magnitude = 10 ** Math.floor(Math.log10(rough));
+  const normalized = rough / magnitude;
+  return (
+    (normalized <= 1
+      ? 1
+      : normalized <= 2
+        ? 2
+        : normalized <= 2.5
+          ? 2.5
+          : normalized <= 5
+            ? 5
+            : 10) * magnitude
+  );
+}
+
+export function buildXrdFigure(input: XrdFigureInput): BuiltFigure {
+  const { curve, peaks, compare, mode, view, font, size, showPeaks, range, title } = input;
+  const { width, height, widthMm, heightMm } = FIGURE_SIZES[size];
+  const family = FIGURE_FONT_STACKS[font];
+  const page = figurePage(title, family, width);
+  const typography = figureTypography(family);
+  const mainName = xrdPublicationName(title, "Main Pattern");
+  // 用独立的系列键区分同名谱，图例仍显示用户原来的名称。
+  const compareNames = compare.map((_, index) => `compare-${index}`);
+  const legend = figureLegend(["spectrum", ...compareNames], family);
+  if (legend) {
+    const displayNames = new Map(compareNames.map((name, index) => [
+      name, xrdPublicationName(compare[index].name, `Reference ${index + 1}`),
+    ]));
+    displayNames.set("spectrum", mainName);
+    legend.formatter = (name) => displayNames.get(name) ?? name;
+  }
+  const lane = mode === "stacked" ? LANE : 0;
+  const mainShift = compare.length * lane;
+
+  // 横轴范围:默认取所有曲线的并集,保证对比曲线不会被裁掉。
+  let xMin = Infinity;
+  let xMax = -Infinity;
+  for (const source of [curve, ...compare.map((item) => item.curve)]) {
+    if (!source.x.length) continue;
+    const span = orderedRange(
+      displayXOf(source.x[0], source, view),
+      displayXOf(source.x[source.x.length - 1], source, view),
+    );
+    if (!span) continue;
+    xMin = Math.min(xMin, span[0]);
+    xMax = Math.max(xMax, span[1]);
+  }
+  if (range) {
+    const span = orderedRange(
+      toDisplayX(range[0], view, curve.xAxisType ?? "two_theta", curve.wavelength ?? 1.5418),
+      toDisplayX(range[1], view, curve.xAxisType ?? "two_theta", curve.wavelength ?? 1.5418),
+    );
+    if (span) {
+      xMin = span[0];
+      xMax = span[1];
+    }
+  }
+  if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMin === xMax) {
+    xMin = 0;
+    xMax = 1;
+  }
+  const tickStep = niceStep(xMax - xMin);
+  // min 落在刻度网格外时(如 5°/20° 步长),不显示 min 标签;刻度线本身
+  // 留在边框角上,不额外占用一段空白。
+  const showMinLabel =
+    tickStep <= 0 || Math.abs(xMin / tickStep - Math.round(xMin / tickStep)) < 1e-9;
+
+  // 主曲线按自身最大值归一到 100(与界面一致);纵轴不标数字,
+  // 所以绝对强度是多少并不影响读图。
+  const maxY = curve.y.reduce((max, value) => (value > max ? value : max), 0) || 1;
+  const mainData: [number, number][] = new Array(curve.x.length);
+  let yTop = 0;
+  for (let i = 0; i < curve.x.length; i += 1) {
+    const y = (curve.y[i] / maxY) * 100 + mainShift;
+    mainData[i] = [displayXOf(curve.x[i], curve, view), y];
+    if (y > yTop) yTop = y;
+  }
+
+  const compareSeries = compare.map((item, index) => {
+    const ownMax = item.curve.y.reduce((max, value) => (value > max ? value : max), 0) || 1;
+    const shift = index * lane;
+    const data: [number, number][] = new Array(item.curve.x.length);
+    for (let i = 0; i < item.curve.x.length; i += 1) {
+      const y = (item.curve.y[i] / ownMax) * 100 + shift;
+      data[i] = [displayXOf(item.curve.x[i], item.curve, view), y];
+      if (y > yTop) yTop = y;
+    }
+    return {
+      type: "line" as const,
+      name: compareNames[index],
+      data,
+      symbol: "none",
+      showSymbol: false,
+      silent: true,
+      lineStyle: {
+        color: PRINT_SERIES_COLORS[index % PRINT_SERIES_COLORS.length],
+        width: pt(1),
+      },
+    };
+  });
+
+  // 峰标只标有晶面归属的峰。ambiguous 用斜体 —— 与界面三态一致,
+  // 但出版图里不用彩色问号(黑白打印会失真)。
+  //
+  // 高镍谱里 (006)/(102)、(108)/(110) 天然挨得很近,两个标签会叠在一起。
+  // 这里按估算的文本宽度做两级避让:后一个标签升一层,不动峰位置。
+  const PEAK_LABEL_PX = pt(7.5);
+  // 用略窄于绘图区的宽度估算峰标间距，给自适应边距留出余量。
+  const plotWidth = width - pt(54);
+  const peakLabels = showPeaks
+    ? (() => {
+        const items = peaks
+          .filter((peak) => peak.hkl)
+          .map((peak) => {
+            const text = peak.hkl ?? "";
+            const displayX = displayXOf(peak.position, curve, view);
+            const px =
+              xMax > xMin
+                ? ((displayX - xMin) / (xMax - xMin)) * plotWidth
+                : plotWidth / 2;
+            // 为加粗后的 Times 数字/括号留一点额外余量。
+            const half = (text.length * PEAK_LABEL_PX * 0.55) / 2;
+            return { peak, text, px, half };
+          });
+        const lastRight = [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY];
+        const lift = new Map<number, number>();
+        for (const item of [...items].sort((a, b) => a.px - b.px)) {
+          const left = item.px - item.half;
+          const right = item.px + item.half;
+          let level = left < lastRight[0] + 1 ? 1 : 0;
+          if (level === 1 && left < lastRight[1] + 1) level = 0; // 两层都挤,只能接受
+          lastRight[level] = right;
+          lift.set(item.peak.index, -level * PEAK_LABEL_PX * 1.35);
+        }
+        return items.map(({ peak, text }) => ({
+          name: String(peak.index),
+          coord: [
+            displayXOf(peak.position, curve, view),
+            (peak.intensity / maxY) * 100 + mainShift,
+          ],
+          value: text,
+          label: {
+            fontStyle:
+              peak.hkl_confidence === "ambiguous" ? ("italic" as const) : ("normal" as const),
+            offset: [0, lift.get(peak.index) ?? 0],
+          },
+        }));
+      })()
+    : [];
+
+  const axisTick = {
+    show: true,
+    inside: true,
+    length: pt(3.5),
+    lineStyle: { color: INK, width: pt(1.1) },
+  };
+
+  const option: echarts.EChartsOption = {
+    animation: false,
+    backgroundColor: "#ffffff",
+    textStyle: { fontFamily: family },
+    grid: page.grid,
+    title: page.title,
+    legend,
+    xAxis: {
+      ...typography,
+      type: "value",
+      min: xMin,
+      max: xMax,
+      name: axisLabel(view),
+      nameLocation: "middle",
+      axisLine: { show: false, onZero: false },
+      axisTick,
+      axisLabel: {
+        ...typography.axisLabel,
+        showMinLabel,
+        formatter: view === "d" ? (value: number) => Math.abs(value).toFixed(2) : undefined,
+      },
+      splitLine: { show: false },
+    },
+    yAxis: {
+      ...typography,
+      id: XRD_INTENSITY_AXIS,
+      type: "value",
+      min: 0,
+      max: yTop > 0 ? yTop * 1.12 : 100,
+      name: "Intensity (a.u.)",
+      nameLocation: "middle",
+      axisLine: { show: false, onZero: false },
+      // a.u. 轴不标数值,刻度线也就没有意义 —— 只留边框和轴标题,
+      // 避免一排"没有数字的刻度"看起来像渲染坏了。
+      axisTick: { show: false },
+      axisLabel: { show: false },
+      splitLine: { show: false },
+    },
+    series: [
+      ...compareSeries,
+      {
+        type: "line",
+        name: "spectrum",
+        data: mainData,
+        symbol: "none",
+        showSymbol: false,
+        itemStyle: { color: INK },
+        lineStyle: { color: INK, width: pt(1) },
+        markPoint: peakLabels.length
+          ? {
+              symbol: "circle",
+              symbolSize: 1,
+              itemStyle: { color: "transparent" },
+              label: {
+                show: true,
+                position: "top",
+                distance: pt(3),
+                color: INK,
+                fontFamily: family,
+                fontSize: PEAK_LABEL_PX,
+                fontWeight: "bold",
+                formatter: (params: { value?: unknown }) => String(params.value ?? ""),
+              },
+              data: peakLabels,
+            }
+          : undefined,
+      },
+    ],
+  };
+
+  return { option, width, height, widthMm, heightMm };
+}
+
+/** 电化学出版图:与 XRD 版共用同一套白底/黑框/字号/加粗刻度,但纵轴
+ *  是真实量纲,必须带数字;支持右轴(库伦效率/相位)与对数轴(EIS)。
+ *
+ *  数据由调用方给成 [x, y][] 点列,null 表示缺失(不连线、不补 0)。 */
+export interface EcPubSeries {
+  name: string;
+  data: [number, number | null][];
+  /** 仅接受字面颜色;CSS 变量名(--xxx / var(...))会回落到出版调色板。 */
+  color?: string;
+  dashed?: boolean;
+  /** 空心点:不完整末圈等异常标记,出版图里保留这个语义。 */
+  hollow?: boolean;
+  /** 点线模式:在折线上画实心小圆点。 */
+  showSymbol?: boolean;
+  symbol?: "circle" | "diamond" | "triangle";
+  scatter?: boolean;
+  yAxisIndex?: 0 | 1;
+  kind?: "line" | "area";
+}
+
+export interface EcPubAxis {
+  name: string;
+  type?: "value" | "log";
+  min?: number;
+  max?: number;
+  minInterval?: number;
+  formatter?: (value: number) => string;
+}
+
+export interface EcFigureInput {
+  title: string;
+  series: EcPubSeries[];
+  x: EcPubAxis;
+  y: EcPubAxis;
+  y2?: EcPubAxis;
+  /** Nyquist 图:两轴同一比例尺(1 Ω 在横纵方向等长),否则半圆会被压扁。 */
+  equalAspect?: boolean;
+  size: FigureSize;
+  font: FigureFont;
+}
+
+function isLiteralColor(color: string | undefined): color is string {
+  return !!color && !color.startsWith("--") && !color.startsWith("var(");
+}
+
+export function buildEcFigure(input: EcFigureInput): BuiltFigure {
+  const { title, series, x, y, y2, equalAspect, size, font } = input;
+  const { width, height, widthMm, heightMm } = FIGURE_SIZES[size];
+  const family = FIGURE_FONT_STACKS[font];
+  const page = figurePage(title, family, width);
+  const typography = figureTypography(family);
+  // Nyquist 用固定的居中绘图区来确定阻抗比例尺，刻度布局不能再修改其宽高。
+  const impedanceInset = pt(48);
+  const grid: echarts.GridComponentOption = equalAspect
+    ? { ...page.grid, left: impedanceInset, right: impedanceInset, bottom: pt(28), outerBoundsMode: "none" }
+    : page.grid;
+
+  // Nyquist:先按数据范围求"每像素多少 Ω",再让两轴用同一个比例尺。
+  // 起点保留 0(阻抗图惯例),上限按较大的跨度补足,留 6% 边距。
+  let xMin = x.min;
+  let xMax = x.max;
+  let yMin = y.min;
+  let yMax = y.max;
+  if (equalAspect) {
+    let dataXMin = 0;
+    let dataXMax = 0;
+    let dataYMin = 0;
+    let dataYMax = 0;
+    for (const item of series) {
+      for (const [px, py] of item.data) {
+        if (py == null || !Number.isFinite(px) || !Number.isFinite(py)) continue;
+        if (px < dataXMin) dataXMin = px;
+        if (px > dataXMax) dataXMax = px;
+        if (py < dataYMin) dataYMin = py;
+        if (py > dataYMax) dataYMax = py;
+      }
+    }
+    xMin = dataXMin;
+    yMin = dataYMin;
+    const plotWidth = width - 2 * impedanceInset;
+    const plotHeight = height - page.top - pt(28);
+    const perPx =
+      Math.max((dataXMax - dataXMin) / plotWidth, (dataYMax - dataYMin) / plotHeight, 1e-9) * 1.06;
+    xMax = xMin + perPx * plotWidth;
+    yMax = yMin + perPx * plotHeight;
+  }
+
+  const tick = {
+    show: true,
+    inside: true,
+    length: pt(3.5),
+    lineStyle: { color: INK, width: pt(1.1) },
+  };
+
+  function axisOptions(axis: EcPubAxis, min = axis.min, max = axis.max, pad = false) {
+    const bounds = pad && axis.type !== "log" ? paddedValueBounds(axis.minInterval) : undefined;
+    return {
+      ...typography,
+      ...EC_AXIS_TITLE_LAYOUT,
+      nameTextStyle: { ...typography.nameTextStyle, textMargin: EC_AXIS_TITLE_MARGIN },
+      type: axis.type ?? "value",
+      name: ecPublicationAxis(axis.name),
+      nameLocation: "middle" as const,
+      min: min ?? bounds?.min,
+      max: max ?? bounds?.max,
+      minInterval: axis.minInterval,
+      axisLine: { show: false, onZero: false },
+      axisTick: tick,
+      axisLabel: {
+        ...typography.axisLabel,
+        formatter: axis.formatter,
+        showMinLabel: bounds && min == null ? false : undefined,
+        showMaxLabel: bounds && max == null ? false : undefined,
+      },
+      splitLine: { show: false },
+      ...(axis.type !== "log" && { scale: true }),
+    };
+  }
+
+  const names = ecPublicationNames(series.map((item) => item.name));
+  const printSeries = series.map((item, index): echarts.SeriesOption => {
+    const single = series.length === 1;
+    const color = isLiteralColor(item.color)
+      ? item.color
+      : single
+        ? INK
+        : PRINT_SERIES_COLORS[index % PRINT_SERIES_COLORS.length];
+    const base = {
+      name: names[index],
+      xAxisIndex: item.yAxisIndex ?? 0,
+      yAxisIndex: item.yAxisIndex ?? 0,
+      data: item.data,
+      silent: true,
+    };
+    if (item.scatter) {
+      return {
+        ...base,
+        type: "scatter",
+        symbol: item.hollow ? "emptyCircle" : item.symbol ?? "circle",
+        symbolSize: pt(2.6),
+        itemStyle: { color },
+      };
+    }
+    if (item.kind === "area") {
+      return {
+        ...base,
+        type: "line",
+        showSymbol: false,
+        stack: "total",
+        connectNulls: false,
+        lineStyle: { color, width: pt(1) },
+        areaStyle: { color, opacity: 0.35 },
+      };
+    }
+    return {
+      ...base,
+      type: "line",
+      showSymbol: !!(item.hollow || item.showSymbol || item.data.length === 1),
+      symbol: item.hollow ? "emptyCircle" : item.symbol ?? "circle",
+      symbolSize: pt(item.hollow ? 3.2 : 2.2),
+      connectNulls: false,
+      itemStyle: item.hollow
+        ? { color: "#ffffff", borderColor: color, borderWidth: pt(0.8) }
+        : { color },
+      lineStyle: {
+        color,
+        width: pt(1),
+        type: item.dashed ? ("dashed" as const) : ("solid" as const),
+      },
+    };
+  });
+
+  const bottomAxis = axisOptions(x, xMin, xMax, !equalAspect);
+  const topInset = page.top + pt(13);
+  const gap = pt(17);
+  const panelHeight = (height - topInset - gap - pt(29)) / 2;
+  const panel = { ...grid, left: pt(34), right: pt(34), height: panelHeight, bottom: undefined,
+    outerBoundsMode: "none" as const };
+  const panelY = (axis: EcPubAxis, gridIndex: number) => ({
+    ...axisOptions(axis), gridIndex, splitNumber: 3,
+    nameLocation: "end" as const, nameRotate: 0, nameGap: pt(3),
+    nameTextStyle: { ...typography.nameTextStyle, align: "left" as const },
+  });
+  if (y2) {
+    const bounds = sharedXBounds(series, x.minInterval);
+    bottomAxis.min = x.min ?? bounds.min;
+    bottomAxis.max = x.max ?? bounds.max;
+  }
+  const option: echarts.EChartsOption = {
+    animation: false,
+    backgroundColor: "#ffffff",
+    textStyle: { fontFamily: family },
+    grid: y2 ? [{ ...panel, top: topInset + panelHeight + gap }, { ...panel, top: topInset }] : grid,
+    title: page.title,
+    legend: figureLegend(names, family),
+    xAxis: y2 ? [bottomAxis, { ...bottomAxis, gridIndex: 1, show: false }] : bottomAxis,
+    yAxis: y2 ? [panelY(y, 0), panelY(y2, 1)] : axisOptions(y, yMin, yMax),
+    series: printSeries,
+  };
+
+  return { option, width, height, widthMm, heightMm };
+}
+
+/** Bode 和热图按工作区布局导出，在副本上统一轴标题的文案、字号和间距。 */
+export function ecSnapshotOption(snapshot: ReturnType<echarts.ECharts["getOption"]>): echarts.EChartsOption {
+  // getOption 的类型只有组件基类，但这里的快照来自两种已知的 ECharts 图。
+  const option = snapshot as echarts.EChartsOption;
+  function styleAxis<T extends echarts.XAXisComponentOption | echarts.YAXisComponentOption>(axis: T): T {
+    return {
+      ...axis,
+      ...EC_AXIS_TITLE_LAYOUT,
+      name: axis.name == null ? undefined : ecPublicationAxis(axis.name),
+      nameTextStyle: { ...axis.nameTextStyle, ...AXIS_TITLE_STYLE, textMargin: EC_AXIS_TITLE_MARGIN },
+      axisLabel: { ...axis.axisLabel, fontWeight: "bold" },
+    };
+  }
+  const { xAxis, yAxis, visualMap } = option;
+  return {
+    ...option,
+    xAxis: Array.isArray(xAxis) ? xAxis.map(styleAxis) : xAxis && styleAxis(xAxis),
+    yAxis: Array.isArray(yAxis) ? yAxis.map(styleAxis) : yAxis && styleAxis(yAxis),
+    visualMap: visualMap && (Array.isArray(visualMap) ? visualMap : [visualMap]).map((scale) => ({
+      ...scale, textStyle: { ...scale.textStyle, fontWeight: "bold" },
+    })),
+  };
+}
+
+function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption): void {
+  const grid = Array.isArray(option.grid) ? option.grid[0] : option.grid;
+  const legend = Array.isArray(option.legend) ? option.legend[0] : option.legend;
+  if (grid?.z !== FRAME_LAYER) {
+    // 热图/Bode 等快照沿用界面布局；没有出版图外框，不能套用图内图例规则。
+    chart.setOption(option);
+    return;
+  }
+  chart.setOption(legend ? { ...option, legend: { ...legend, show: false } } : option);
+  const displayList = () => chart.getZr().storage.getDisplayList(true);
+  const frame = displayList().find((el) => el.z === FRAME_LAYER && el instanceof echarts.graphic.Rect);
+  if (!(frame instanceof echarts.graphic.Rect)) {
+    if (legend) chart.setOption({ legend });
+    return;
+  }
+  let { x, width } = frame.shape;
+  const { y, height } = frame.shape;
+  // 首遍量出轴名和刻度所需空间。第二遍以较大的一侧为基准左右等分，
+  // 避免单纵轴、两侧数字宽度不同等情况把图框挤向一边。
+  const rightInset = chart.getWidth() - x - width;
+  const sideInset = Math.min(Math.max(x, rightInset), chart.getWidth() / 3);
+  if (grid.outerBoundsMode !== "none" && Math.abs(x - rightInset) > 0.5) {
+    x = sideInset;
+    width = chart.getWidth() - 2 * sideInset;
+    chart.setOption({ grid: {
+      left: sideInset, right: sideInset, top: y, bottom: chart.getHeight() - y - height,
+      outerBoundsMode: "none",
+    } });
+  }
+  if (!legend) return;
+  const display = displayList();
+  const inset = pt(5);
+  const itemWidth = legend.itemWidth ?? 0;
+  const itemHeight = legend.itemHeight ?? 0;
+  const itemGap = legend.itemGap ?? 0;
+  const names = legend.data ?? [];
+  const font = `${legend.textStyle?.fontWeight ?? "normal"} ${legend.textStyle?.fontSize}px ${legend.textStyle?.fontFamily}`;
+  const label = new echarts.graphic.Text({ style: { font, text: "" } });
+  let textWidth = 0;
+  let textHeight = 0;
+  for (const item of names) {
+    const name = typeof item === "string" ? item : item.name ?? "";
+    label.setStyle({ text: typeof legend.formatter === "function" ? legend.formatter(name) : name });
+    const rect = label.getBoundingRect();
+    textWidth = Math.max(textWidth, rect.width);
+    textHeight = Math.max(textHeight, rect.height);
+  }
+  // 给加粗的英文量名（如 Coulombic Efficiency）留足空间；5px 是图标与文字的内置间距。
+  const textLimit = Math.max(1, width * 0.62 - itemWidth - 5);
+  const legendWidth = Math.min(textWidth + 2, textLimit) + itemWidth + 5;
+  const legendHeight = names.length * Math.max(itemHeight, textHeight) + (names.length - 1) * itemGap;
+  const left = x + inset;
+  const right = Math.max(left, x + width - inset - legendWidth);
+  const top = y + inset;
+  const bottom = Math.max(top, y + height - inset - legendHeight);
+  const corners = [[right, top], [left, top], [right, bottom], [left, bottom]].map(([cx, cy]) => ({
+    x: cx,
+    y: cy,
+    score: 0,
+    bounds: new echarts.graphic.BoundingRect(cx - 2, cy - 2, legendWidth + 4, legendHeight + 4),
+  }));
+  // XRD 峰标位于峰顶上方，单看曲线本身会漏掉与图例的重叠。
+  for (const element of display) {
+    if (element.type !== "tspan") continue;
+    const bounds = element.getBoundingRect().clone();
+    if (element.transform) bounds.applyTransform(element.transform);
+    for (const corner of corners) {
+      if (corner.bounds.intersect(bounds)) corner.score += 1;
+    }
+  }
+  // 用各系列自己的坐标轴投影到像素，双纵轴、对数轴和反向视图均可参与避让。
+  const series = Array.isArray(option.series) ? option.series : [];
+  series.forEach((item, seriesIndex) => {
+    if ((item.type !== "line" && item.type !== "scatter") || !item.data) return;
+    const step = Math.max(1, Math.ceil(item.data.length / 800));
+    let previous: number[] | undefined;
+    for (let index = 0; index < item.data.length; index += step) {
+      const datum = item.data[index];
+      if (!Array.isArray(datum) || typeof datum[0] !== "number" || typeof datum[1] !== "number") {
+        previous = undefined;
+        continue;
+      }
+      const point = chart.convertToPixel({ seriesIndex }, [datum[0], datum[1]]);
+      if (!point.every(Number.isFinite)) {
+        previous = undefined;
+        continue;
+      }
+      const [px, py] = point;
+      const [ax, ay] = previous ?? point;
+      for (const corner of corners) {
+        const rect = corner.bounds;
+        if (Math.max(ax, px) >= rect.x && Math.min(ax, px) <= rect.x + rect.width &&
+            Math.max(ay, py) >= rect.y && Math.min(ay, py) <= rect.y + rect.height) {
+          corner.score += 1;
+        }
+      }
+      previous = item.type === "line" ? point : undefined;
+    }
+  });
+  const position = corners.reduce((best, corner) => corner.score < best.score ? corner : best);
+  const yAxis = Array.isArray(option.yAxis) ? option.yAxis[0] : option.yAxis;
+  const intensityMax = yAxis?.id === XRD_INTENSITY_AXIS && typeof yAxis.max === "number" ? yAxis.max : 0;
+  const needsHeadroom = position.score > 0 && intensityMax > 0;
+  // 强度是任意单位，只在四角都放不下时留出图内空白，并给两层峰标留余量。
+  const dataHeight = Math.max(height * 0.3, height - legendHeight - inset - pt(19));
+  chart.setOption({
+    ...(needsHeadroom && { yAxis: { id: XRD_INTENSITY_AXIS, max: intensityMax * height / dataHeight } }),
+    legend: {
+      ...legend,
+      show: true,
+      left: needsHeadroom ? right : position.x,
+      top: needsHeadroom ? top : position.y,
+      textStyle: textWidth > textLimit
+        ? { ...legend.textStyle, width: textLimit, overflow: "truncate" }
+        : legend.textStyle,
+    },
+  });
+}
+
+/** 矢量预览/导出:离屏 SVG 渲染器,不依赖 DOM。 */
+export function renderFigureSvg(option: echarts.EChartsOption, width: number, height: number): string {
+  const chart = echarts.init(null, undefined, {
+    renderer: "svg",
+    ssr: true,
+    width,
+    height,
+  });
+  try {
+    setFigureOption(chart, option);
+    return chart.renderToSVGString();
+  } finally {
+    chart.dispose();
+  }
+}
+
+/** 位图导出:按 600 dpi 输出(96 dpi 画布 × 6.25)。 */
+export function renderFigurePng(
+  option: echarts.EChartsOption, width: number, height: number, pixelRatio = 600 / 96,
+): string {
+  const host = document.createElement("div");
+  host.style.cssText = `position:fixed;left:-100000px;top:0;width:${width}px;height:${height}px;`;
+  document.body.appendChild(host);
+  const chart = echarts.init(host, undefined, { renderer: "canvas", width, height });
+  try {
+    setFigureOption(chart, option);
+    return chart.getDataURL({
+      type: "png",
+      pixelRatio,
+      backgroundColor: typeof option.backgroundColor === "string" ? option.backgroundColor : "#ffffff",
+    });
+  } finally {
+    chart.dispose();
+    host.remove();
+  }
+}
+
+/** 把 SVG 的像素宽高换成毫米(期刊按物理尺寸排版),保留 viewBox 缩放。 */
+export function withPhysicalSize(
+  svg: string,
+  widthMm: number,
+  heightMm: number,
+  widthPx: number,
+  heightPx: number,
+): string {
+  return svg.replace(/<svg([^>]*)>/, (_match, attrs: string) => {
+    const cleaned = attrs
+      .replace(/\swidth="[^"]*"/, "")
+      .replace(/\sheight="[^"]*"/, "")
+      .replace(/\sviewBox="[^"]*"/, "");
+    return `<svg${cleaned} width="${widthMm}mm" height="${heightMm}mm" viewBox="0 0 ${widthPx} ${heightPx}">`;
+  });
+}

@@ -55,8 +55,12 @@ if not "%CODE%"=="0" (
     exit /b %CODE%
 )
 
+rem Publish only the current version, never an older installer left in bundle\nsis.
+"%PYTHON_EXE%" -I -c "import json, os, shutil, filecmp, sys; from pathlib import Path; t = Path(os.environ['TAURI_DIR']); config = json.loads((t / 'tauri.conf.json').read_text(encoding='utf-8-sig')); name = '{}_{}_x64-setup.exe'.format(config['productName'], config['version']); src = t / 'target/release/bundle/nsis' / name; dst = Path(os.environ['ROOT']) / name; shutil.copy2(src, dst); sys.exit(0 if filecmp.cmp(src, dst, shallow=False) else 'Installer verification failed')"
+if errorlevel 1 exit /b 1
+
 echo.
-echo [OK] See the path reported by Tauri above for this build.
+echo [OK] Installer copied to the project root and verified.
 echo.
 echo Install that .exe on a machine without the repo, then launch
 echo "XRD Studio" from the Start Menu ^(or the install folder^).

@@ -365,11 +365,20 @@ Inspector 参数预设区、峰表双击左界/右界。
 
 ### 环境事实(不是缺口,但会影响判断)
 
-- 数据库 `SCHEMA_VERSION = 9`；v9 为项目增加固定归档目录。加列走 `db.py` 的 `_MIGRATIONS` 幂等迁移。
+- 数据库 `SCHEMA_VERSION = 12`；v9/v10 为项目/样品增加固定归档目录(`storage_folder`),
+  v12 为 `chi_datasets` 加 `deleted_at`/`updated_at`(回收站与重命名;SQLite 的 ADD COLUMN
+  不接受非常量默认值,`updated_at` 只能可空)。加列走 `db.py` 的 `_MIGRATIONS` 幂等迁移。
   迁移的 `version` 字段是**真门控**(读一次 `PRAGMA user_version`,小于目标才跑),
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
-  v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*` 建表走 `_SCHEMA`
-  的 `CREATE IF NOT EXISTS`。
+  v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
+  `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **「电化学数据」是一个统一工作区**:蓝电 `.cex`(`ec_cells`)与辰华 CV/EIS 文本
+  (`chi_datasets`)共用标签栏、文件夹侧栏和实验树分类,`selection.ecDocKind`(`cex`|`chi`)
+  决定显示哪一类;原独立的「电化学工作站」模式已移除。磁盘上 CEX 归档目录**仍叫
+  `蓝电数据`**(`data_store._CEX_FOLDER`,用户确认不迁移),别改名。文件分类统一走
+  `electrochem/classify.py`(.txt/.csv 只读前 4 KB);拖放按 `ec.classify` 分流,
+  `datasets.import` 会拒绝 CHI 文件。CHI 归档按 sha256 全库唯一、>10 MB 拒收,
+  `meta.rename/soft_delete/restore/purge`、`trash.list` 都接受 `table="chi_datasets"`。
 - **用户旧库在 `%LOCALAPPDATA%\XRDStudio`，新版工作库在软件目录的 `XRDStudio/library`。** 旧库曾收录实测谱
   (Rigaku SmartLab,Cu Kα1=1.540593,5–100°,步长 0.02°,4751 点),是验证识别
   算法的宝贵资产 —— 改动 `indexing.py` 后应在其上回归。

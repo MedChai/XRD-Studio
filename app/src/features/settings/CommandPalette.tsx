@@ -26,8 +26,6 @@ import { useSelectionStore } from "../../stores";
 import { t } from "../../i18n";
 import {
   exportData,
-  exportFigure,
-  exportFigureSvg,
   exportPeaks,
   exportBatch,
 } from "../../services/exports";
@@ -49,8 +47,6 @@ export function CommandPalette() {
   const loadDataset = useAnalysisStore((s) => s.loadDataset);
   const curve = useAnalysisStore((s) => s.curve);
   const peaks = useAnalysisStore((s) => s.peaks);
-  const figureExporter = usePlotStore((s) => s.figureExporter);
-  const figureSvgExporter = usePlotStore((s) => s.figureSvgExporter);
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -78,6 +74,13 @@ export function CommandPalette() {
       return datasetId == null || dataset == null
         ? null
         : { id: datasetId, name: dataset.name };
+    };
+    const openFigure = (format: "png" | "svg") => {
+      if (!curve || useSelectionStore.getState().cexActive) {
+        useUiStore.getState().showToast("error", t.command.exportPending);
+        return;
+      }
+      useUiStore.getState().setXrdExportFormat(format);
     };
     const cmds: Entry[] = [
       { id: "import", label: t.command.importData, icon: <Upload size={14} />, group: t.command.groupCommands, run: () => useUiStore.getState().setImportOpen(true) },
@@ -148,30 +151,14 @@ export function CommandPalette() {
         label: t.command.exportFigure,
         icon: <Download size={14} />,
         group: t.command.groupCommands,
-        run: () => {
-          const dataset = currentDataset();
-          const dataUrl = figureExporter?.();
-          if (!dataset || !dataUrl) {
-            useUiStore.getState().showToast("error", t.command.exportPending);
-            return;
-          }
-          void exportFigure(dataset.id, dataset.name, dataUrl).then(notifyExport);
-        },
+        run: () => openFigure("png"),
       },
       {
         id: "exportFigureSvg",
         label: t.command.exportFigureSvg,
         icon: <Download size={14} />,
         group: t.command.groupCommands,
-        run: () => {
-          const dataset = currentDataset();
-          const svg = figureSvgExporter?.();
-          if (!dataset || !svg) {
-            useUiStore.getState().showToast("error", t.command.exportPending);
-            return;
-          }
-          void exportFigureSvg(dataset.name, svg).then(notifyExport);
-        },
+        run: () => openFigure("svg"),
       },
       {
         id: "renameDataset",
@@ -243,7 +230,7 @@ export function CommandPalette() {
       },
     }));
     return [...cmds, ...samples_];
-  }, [samples, theme, setTheme, selectDataset, loadDataset, curve, peaks, figureExporter, figureSvgExporter]);
+  }, [samples, theme, setTheme, selectDataset, loadDataset, curve, peaks]);
 
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();

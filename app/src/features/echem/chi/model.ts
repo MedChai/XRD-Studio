@@ -5,16 +5,6 @@ export type FitModel = "cpe" | "cpe2" | "warburg";
 export type Weighting = "modulus" | "uniform";
 type ImpedancePoint = [frequency: number, real: number, imaginary: number];
 
-export interface ChiSummary {
-  id: number;
-  kind: Technique;
-  name: string;
-  folder: string;
-  sampleId: number | null;
-  sampleName: string | null;
-  pointCount: number;
-}
-
 export interface ChiFit {
   model: FitModel;
   circuit: string;
@@ -28,6 +18,8 @@ export interface ChiFit {
   warnings: string[];
   curve: ImpedancePoint[];
   matched: [index: number, real: number, imaginary: number][];
+  /** chi.fit 返回:文档已归档时拟合结果写回了数据库 */
+  saved?: boolean;
 }
 
 interface ChiMetadata {
@@ -42,10 +34,25 @@ interface ChiMetadata {
   amplitude?: number;
 }
 
-interface ChiFileBase extends ChiSummary {
+/** chi.open 返回的文档。id 是会话里的文档 id(字符串),chiId 是已归档的
+ *  chi_datasets.id;从文件夹打开且未归档时 chiId 为 null。 */
+interface ChiFileBase {
+  id: string;
+  kind: Technique;
+  name: string;
+  filename: string;
+  path: string;
+  chiId: number | null;
+  sampleId: number | null;
+  sampleName: string | null;
+  projectName: string | null;
+  /** 库中内容相同(SHA-256)的记录数。>1 只会出现在旧版重复导入的数据上 */
+  archivedCount: number;
+  pointCount: number;
   metadata: ChiMetadata;
   sha256: string;
   warnings: string[];
+  models: Record<FitModel, string>;
 }
 
 export interface CvFile extends ChiFileBase {
@@ -62,23 +69,26 @@ export interface EisFile extends ChiFileBase {
 
 export type ChiFile = CvFile | EisFile;
 
-export interface ChiList {
-  files: ChiSummary[];
-  models: Record<FitModel, string>;
-}
-
-export interface ImportResult {
-  imported: { id: number; kind: Technique }[];
-  duplicates: { id: number; name: string }[];
-  failures: { name: string; reason: string }[];
+/** 0.4.5 导入时未指定样品的旧数据(chi.legacy)。 */
+export interface ChiLegacyItem {
+  id: number;
+  kind: Technique;
+  name: string;
+  path: string;
+  pointCount: number;
+  fitted: boolean;
 }
 
 export const isDesktop = "__TAURI_INTERNALS__" in window;
 
 export async function chiCommand<T>(name: string, payload: Record<string, unknown> = {}): Promise<T> {
   const response = await engineCommand<T>(`chi.${name}`, payload);
-  if (!response.ok) throw new Error(response.error ?? "操作失败");
+  if (!response.ok) throw new Error(response.error || "操作失败");
   return response.data;
+}
+
+export function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 export function numberLabel(value: number, digits = 4): string {

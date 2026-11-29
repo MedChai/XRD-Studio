@@ -41,7 +41,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\_launcher.ps1"
 set "CODE=%ERRORLEVEL%"
 
 rem The launcher's stdout (PID / exit code) is informational - keep the
-rem window open only long enough to read a failure.
+rem window open only long enough to read a failure or restart notice.
+if "%CODE%"=="5" (
+    pause
+    endlocal & exit /b 0
+)
 if not "%CODE%"=="0" (
     echo.
     echo [i] Exit code %CODE%.

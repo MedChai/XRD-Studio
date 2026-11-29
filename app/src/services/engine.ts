@@ -899,8 +899,10 @@ async function mockCommand(
         } satisfies PeakResult,
       });
     }
-    case "cex.cells":
-      return ok({ cells: [], historyCount: 0 });
+    case "ec.items":
+      return ok({ items: [], historyCount: 0 });
+    case "chi.legacy":
+      return ok({ items: [] });
     default:
       return fail(`mock: 未实现命令 ${cmd}`);
   }

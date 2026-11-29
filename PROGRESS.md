@@ -220,7 +220,7 @@ app:      tsc zero-error · vite build passed
 rust:     cargo check 零警告
 fixtures: 18 个可再生基准文件(seed 20260915,含 cobalt_free_01)
 引擎命令: 45 个 _cmd_* 分发方法(含 presets/bounds/list/meta.paths)
-DB:       SCHEMA_VERSION = 7(幂等迁移,不重建表;历史见 CLAUDE.md)
+DB:       SCHEMA_VERSION = 12(幂等迁移,不重建表;历史见 CLAUDE.md)
 运行环境: Python 3.14.7 · Rust 1.98.1(MSVC) · Node 24 · Tauri 2.11
 ```
 
@@ -1038,3 +1038,122 @@ LAND 数据这批修复全是"数值错了但看起来正常"的类别:
 - README §8.1:层级补 Batch(可选层,同名复用)。
 - **全量验证**:pytest **465 passed** · ruff 零告警 · tsc 零错误 · vite build 通过。
 - `build-installer.bat` → PyInstaller onedir sidecar + NSIS 安装包。
+
+---
+
+## 十七、本轮(2026-11-27)「蓝电数据」→「电化学数据」:辰华 CV/EIS 并入
+
+### 17.1 方案
+
+- 原独立的「电化学工作站」(辰华 CHI)模式取消,功能并入蓝电数据区;类别统一改名
+  **「电化学数据」**。一个工作区、一条标签栏同时放蓝电 `.cex` 与辰华 CV/EIS 文档,
+  `selection.ecDocKind`(`cex`|`chi`)决定显示哪一类。
+- **磁盘归档目录不改名**:CEX 仍在 `projects/<项目>/<样品>/蓝电数据/`(用户确认,
+  不做迁移)。
+
+### 17.2 引擎
+
+- SCHEMA v12:`chi_datasets` 加 `deleted_at`/`updated_at`,幂等迁移。
+- 新增 `electrochem/classify.py`:按内容判类(.txt/.csv 只读前 4 KB),
+  结果为 cex / CV / EIS / chi_unsupported / unknown / folder / missing。
+- 新命令:`ec.classify`、`ec.scan_folder`、`ec.archive`、`ec.collect`、`ec.items`、
+  `chi.open/fit/close/export/legacy/legacy_delete`(详见 PLAN_ECHEM §4.1)。
+- CHI 归档:打开时取原始字节快照,sha256 全库唯一(重复则链接已有行),>10 MB 拒收。
+- `meta.rename/file_path/soft_delete/restore/purge`、`trash.list`、
+  `db.descendant_dataset_count` 支持 `chi_datasets`;`library.tree` 样品带
+  `electrochem_count`;`datasets.import` 拒收 CHI 文件并提示走电化学数据。
+
+### 17.3 前端
+
+- 新文件:`EcArchiveDialog`(两类文档共用「添加到样品」)、`EcFolderSidebar`
+  (替代已删除的 `CexFolderSidebar`)、`ChiLegacyPanel`(旧版无样品 CHI 记录)、
+  `chi/session.ts`(`useChiSession`)、`open.ts`。
+- TopBar 只剩一个「电化学数据」入口;工作区内 Ctrl+O / Ctrl+I / 导入按钮可开
+  `.cex/.txt/.csv`;拖放由引擎分类后分流(CV/EIS 进电化学,其余走 XRD 导入)。
+- 实验树、右键菜单、回收站、状态栏覆盖 `chi_datasets`;dQ/dV 与循环对比只对 CEX。
+- 「蓝电数据表」「导出蓝电数据」等 CEX 专属文案保留。
+
+### 17.4 验证
+
+- pytest 全部通过(无失败)· ruff 零告警 · tsc 零错误 · vite build 通过
+  (仅剩 stores 动态 import 的 chunk 提示,无害)。
+- **未做**:桌面端手动回归(打开/归档/拟合/删除/恢复),只在浏览器 mock 下走过;
+  未触碰用户真实库。
+
+---
+
+## 十八、本轮(2026-11-28)工作区对等 · 电化学目录记忆 · 出版级出图
+
+### 18.1 谱图 / 电化学数据 两个工作区对等
+
+- 顶栏中部放 `Segmented`(谱图 / 电化学数据),取代电化学页的「← 谱图」返回按钮。
+- 左侧栏视图上提到 `uiStore.libraryView`(`samples`|`cex`):切换工作区只换左侧栏
+  内容与右侧工作区,不再是"进入另一个页面"。实验树在电化学工作区仍保留 ——
+  归档 CHI 文档时仍要选样品。
+- 切回谱图时恢复当前分析数据集(`selectDataset(loadedDatasetId)`)。
+
+### 18.2 电化学数据记住上次目录
+
+- 新增 `features/echem/recent.ts`:localStorage 键 `xrd-ec-dir`。
+- 「打开文件」与「选择文件夹」都默认到上次目录;打开成功后记住目录。
+- 目录只在首次进入电化学工作区时**懒恢复**,不在启动时扫描磁盘。
+
+### 18.3 出版图导出(只做普通 XRD)
+
+- 新增 `features/plot/publication.ts` 与 `XrdExportDialog.tsx`;PlotHeader 的
+  「导出图」按钮打开对话框,带实时 SVG 预览。
+- 规格:白底、黑色四边框、刻度朝内、回字形无网格、纵轴不标数值、轴标题加粗、
+  Times New Roman;只画实测谱(可选叠加/堆叠对比谱)与 hkl 峰标。**不画**精修图
+  的 Calculated / Difference / Background / Bragg 棒 —— 用户明确要求只做普通 XRD。
+- 尺寸:单栏 85×65 mm(321×246 px @96 dpi)、双栏 170×110 mm(643×416 px)。
+- 格式:PNG 600 dpi(画布 ×6.25)或 SVG(写入物理 mm 尺寸 + 原像素 viewBox)。
+- 峰标只标有晶面归属的峰;`ambiguous` 用斜体;相邻标签按估算文本宽度做两级升降避让
+  (高镍 (006)/(102)、(108)/(110) 天然挨得很近)。
+- 字体在「设置 → 绘图」切换:Times New Roman(默认)/ Arial / 跟随界面,持久化。
+- **踩坑**:ECharts SVG 渲染器把 `font-family` 原样写进 `style`,字体名带双引号会
+  生成非法 XML(预览与 SVG 导出同时失败)。字体栈因此不带引号;多词族名在 CSS
+  中不带引号同样合法。
+
+### 18.4 验证
+
+- `npm run build`:tsc 零错误 · vite build 通过。
+- 用 headless Edge 对合成高镍谱人工目检:双栏、单栏、带对比曲线四张,确认边框/
+  刻度/字号/图例/峰标不重叠。
+
+### 18.5 版式修订(用户反馈:标题与整体版式)
+
+- 标题默认**居中于绘图区**;有对比曲线(图例在右上)时靠左,给图例让位。
+  居中用 `textAlign:"center"` + 绘图区中心,而不是 `left:"center"` —— 后者
+  居中于整张画布,会因左侧轴标题留白而看起来偏右。
+- 绘图区留白收紧:左 46→40pt、上 26→28pt、下 38→34pt(右侧保持 14pt)。
+- **去掉 XRD 纵轴刻度线**:a.u. 轴不标数值,刻度线没有意义,只留边框与
+  轴标题,避免一排"没有数字的刻度"看起来像渲染坏了。
+- 横/纵轴刻度数字统一**加粗**。
+- 横轴 min 不在刻度步长网格上时(如 5° 起点配 20° 步长)隐藏 min 标签,
+  消除 5→20 比 20→40 短的半格;刻度线本身留在边框角上,不额外插空白。
+
+### 18.6 电化学图也走同一套出版导出
+
+- 新增 `features/plot/PublicationDialog.tsx`:尺寸/格式/预览/保存的共用外壳,
+  图怎么画由调用方传 `build(size, font)`。
+- `publication.ts` 新增 `buildEcFigure`:单面板、可选右轴(库伦效率/相位)、
+  对数轴(EIS 频率)、Nyquist 等比例(两轴同一 Ω/px)。
+- `EcLineChart` 角上的 PNG/SVG 按钮改为打开出版图对话框 —— 蓝电循环曲线、
+  dQ/dV 曲线、dQ/dV 峰趋势、循环对比全部覆盖。
+- `ChiChart` 的 CV / Nyquist / 残差走对话框;Bode 是上下两个面板,当前
+  单面板规格放不下,暂保留原整图 PNG。
+- 拟合线黑色、拟合频段外的原始点灰色;其余系列按 Okabe–Ito 调色板。
+  界面颜色是 CSS 变量,不能直接带进导出图。
+
+### 18.7 v0.4.7：统一图表居中与导出入口
+
+- 电化学线性横轴按数据范围对称留白，不因整刻度把 210 圈铺到 250 圈；循环和工步仍用整数刻度。XRD 主图、范围概览、趋势图和电化学工作区的绘图区左右对齐。
+- 出版图先量轴标题和刻度所需空间，再以等宽左右边距绘图。预览、PNG、SVG 共用这一布局；Nyquist 保留等比例，Bode 和热图仍走快照。循环散点的圆、菱形和三角在导出中保留。
+- XRD 命令面板的 PNG / SVG 与工具栏统一进出版图对话框，不再使用旧的屏幕截图导出。
+- `start.bat` 发现更合适的发布版而旧窗口仍在运行时，会提示先关闭旧窗口，不会悄悄切回旧窗口。
+
+### 蓝电双量纲图分区（2026-11-29）
+
+- 循环图固定为上方库仑效率、下方充放电容量或比容量。时间图分为上方电流、下方电压；工步图分为上方能量、下方容量。分区仅改变显示，不修改任何读数。
+- 上下区共用所有系列的横轴范围，横向缩放联动；纵向缩放、点选记录按各自绘图区处理。电压–容量、同量纲循环对比等仍保留叠加。
+- 用合成数据在 Edge 检查全圈、5–210 圈、单圈、三种绘图样式及复位；检查出版图 SVG 与 PNG，并加入了单栏/双栏、缺失读数的渲染回归测试。

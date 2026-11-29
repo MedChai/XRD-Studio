@@ -97,6 +97,7 @@ $T = @{
     ModeRun     = J '6A21 5F0F FF1A 5DF2 6784 5EFA 5305'                         # mode: packaged build
     ModeDev     = J '6A21 5F0F FF1A 5F00 53D1 6A21 5F0F'                         # mode: development
     AlreadyRun  = J '5DF2 7ECF 6709 4E00 4E2A 5B9E 4F8B 5728 8FD0 884C'         # an instance is already running
+    UpdateReady = J '6709 65B0 7248 53EF 7528 3002 8BF7 5173 95ED 5F53 524D 7A97 53E3 FF0C 518D 53CC 51FB 0020 0073 0074 0061 0072 0074 002E 0062 0061 0074 3002'
     AlreadyHint = J '2D 20 5982 679C 7A97 53E3 6CA1 6709 51FA 73B0 FF0C 5148 8FD0 884C 20 0073 0074 006F 0070 002E 0062 0061 0074'
     Stopping    = J '6B63 5728 5173 95ED 5E94 7528 2026'                         # stopping app...
     Stopped     = J '5DF2 5173 95ED'                                             # stopped
@@ -404,6 +405,7 @@ try {
     # A direct launch can leave a process behind before WebView opens.
     # Outside an active launcher, only a real app window blocks startup.
     $runningApps = @(Get-AppWindows)
+    if ($Mode -eq 'start') { $env:XRD_DIST_EXE = Get-LatestPackagedProgram }
     if (-not $created -or $runningApps.Count -gt 0) {
         Rule
         SayWarn $T.AlreadyRun
@@ -414,6 +416,14 @@ try {
             SayWarn $T.DevBlocked
             Write-Host ''
             exit 4
+        }
+        if ($env:XRD_DIST_EXE -and $runningApps.Count -gt 0 -and
+            $runningApps[0].Path -and $runningApps[0].Path -ne $env:XRD_DIST_EXE) {
+            SayWarn $T.UpdateReady
+            Say ('Running: ' + $runningApps[0].Path)
+            Say ('Next:    ' + $env:XRD_DIST_EXE)
+            Write-Host ''
+            exit 5
         }
         $activated = $false
         if ($runningApps.Count -gt 0) {
@@ -428,7 +438,6 @@ try {
     }
 
     if ($Mode -eq 'start') {
-        $env:XRD_DIST_EXE = Get-LatestPackagedProgram
         $modeLbl = if ($env:XRD_DIST_EXE) { 'run' } else { 'dev' }
     }
 

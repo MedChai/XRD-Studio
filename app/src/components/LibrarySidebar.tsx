@@ -8,21 +8,23 @@ import { useEffect, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
-  BatteryCharging, Boxes, ChevronDown, ChevronRight, FlaskConical,
+  Activity, BatteryCharging, Boxes, ChevronDown, ChevronRight, FlaskConical,
   MoreHorizontal, Plus, Trash2,
 } from "lucide-react";
 import {
   useProjectStore,
   useSelectionStore,
   useAnalysisStore,
-  useCexLibraryStore,
+  useEcLibraryStore,
   useUiStore,
 } from "../stores";
 import type { DatasetNode, ProjectNode, TrashKind } from "../types/engine";
 import { cn } from "./cn";
 import { RowMenuItems } from "../features/library/TrashDialog";
-import { CexFolderSidebar } from "../features/echem/cex/CexFolderSidebar";
-import { chooseCexFiles, openArchivedCex } from "../features/echem/cex/session";
+import { EcFolderSidebar } from "../features/echem/EcFolderSidebar";
+import { openArchivedCex } from "../features/echem/cex/session";
+import { openArchivedChi } from "../features/echem/chi/session";
+import { chooseEcFiles } from "../features/echem/open";
 import {
   RowContextMenu,
   useRowContextMenu,
@@ -33,17 +35,18 @@ import { engineCommand } from "../services/engine";
 import { t } from "../i18n";
 
 export function LibrarySidebar() {
-  const [view, setView] = useState<"samples" | "cex">("samples");
+  const view = useUiStore((s) => s.libraryView);
+  const setView = useUiStore((s) => s.setLibraryView);
   return (
     <aside className="blur-surface flex h-full min-h-0 flex-col bg-[var(--bg-sidebar)]">
       <div role="group" aria-label="左栏视图" className="px-3 py-2.5">
         <Segmented value={view} onChange={setView} options={[
           { value: "samples", label: "样品库" },
-          { value: "cex", label: "蓝电数据" },
+          { value: "cex", label: "电化学数据" },
         ]} />
       </div>
       <SampleLibrarySidebar active={view === "samples"} />
-      <CexFolderSidebar active={view === "cex"} />
+      <EcFolderSidebar active={view === "cex"} />
     </aside>
   );
 }
@@ -156,9 +159,9 @@ function SampleLibrarySidebar({ active }: { active: boolean }) {
         </button>
         <button
           className="tr flex items-center gap-1.5 px-4 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
-          onClick={() => void chooseCexFiles()}
+          onClick={() => void chooseEcFiles()}
         >
-          <BatteryCharging size={13} /> 打开蓝电 CEX
+          <Activity size={13} /> 打开电化学数据
         </button>
         <button
           className="tr flex items-center gap-1.5 px-4 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
@@ -180,7 +183,7 @@ function SampleLibrarySidebar({ active }: { active: boolean }) {
       </div>
       <NewExperimentDialog open={createSampleOpen} onOpenChange={setCreateSampleOpen} />
       {/* portal 到 body 渲染:祖先的 backdrop-filter 不会把 fixed 菜单困在侧栏里 */}
-      <RowContextMenu state={ctxMenu} onClose={closeRowMenu} onAddCex={(id) => void chooseCexFiles(id)} />
+      <RowContextMenu state={ctxMenu} onClose={closeRowMenu} onAddCex={(id) => void chooseEcFiles(id)} />
     </div>
   );
 }
@@ -316,7 +319,7 @@ function RowMenu({
             id={id}
             name={name}
             onClose={() => setOpen(false)}
-            onAddCex={table === "samples" ? () => void chooseCexFiles(id) : undefined}
+            onAddCex={table === "samples" ? () => void chooseEcFiles(id) : undefined}
           />
         </Popover.Content>
       </Popover.Portal>
@@ -488,7 +491,7 @@ function ProjectGroup({
   );
 }
 
-/** 样品下的 CEX 归档与历史备份。 */
+/** 样品下的电化学数据(蓝电 CEX、辰华 CV/EIS)与蓝电历史备份。 */
 function EcCellsRow({
   sampleId,
   onRowContext,
@@ -496,15 +499,16 @@ function EcCellsRow({
   sampleId: number;
   onRowContext: RowContextOpen;
 }) {
-  const listing = useCexLibraryStore((s) => s.bySample[sampleId]);
-  const revision = useCexLibraryStore((s) => s.revision);
-  const loadCells = useCexLibraryStore((s) => s.loadCells);
+  const listing = useEcLibraryStore((s) => s.bySample[sampleId]);
+  const revision = useEcLibraryStore((s) => s.revision);
+  const loadItems = useEcLibraryStore((s) => s.loadItems);
   const selectedCellId = useSelectionStore((s) => s.cellId);
+  const selectedChiId = useSelectionStore((s) => s.chiId);
   const [backingUp, setBackingUp] = useState(false);
 
   useEffect(() => {
-    void loadCells(sampleId);
-  }, [sampleId, loadCells, revision]);
+    void loadItems(sampleId);
+  }, [sampleId, loadItems, revision]);
 
   async function backup() {
     const notify = useUiStore.getState().showToast;
@@ -525,54 +529,56 @@ function EcCellsRow({
     }
   }
 
-  if (!listing || (!listing.cells.length && !listing.historyCount)) return null;
+  if (!listing || (!listing.items.length && !listing.historyCount)) return null;
   return (
     <div>
       <div className="flex items-center gap-1 px-3 pb-0.5 pt-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--text-tertiary)]">
-        <BatteryCharging size={10} className="shrink-0" />
-        蓝电 CEX
+        <Activity size={10} className="shrink-0" />
+        电化学数据
       </div>
-      {listing.cells.map((c) => (
-        <div
-          key={c.id}
-          className={cn(
-            "tr group mx-2 my-0.5 flex w-[calc(100%-16px)] items-center gap-1 rounded-[var(--radius-card)] px-2 py-1 pl-7",
-            c.id === selectedCellId ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]",
-          )}
-          onContextMenu={(e) =>
-            onRowContext(e, { table: "ec_cells", id: c.id, name: c.name })
-          }
-        >
-          <button
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-            onClick={() => void openArchivedCex(sampleId, c.id)}
+      {listing.items.map((item) => {
+        const selected = item.table === "ec_cells" ? item.id === selectedCellId : item.id === selectedChiId;
+        const Icon = item.kind === "cex" ? BatteryCharging : Activity;
+        const detail = item.kind === "cex" ? `${item.cycleCount} 圈` : item.fitted ? "已拟合" : `${item.pointCount} 点`;
+        return (
+          <div
+            key={item.table + ":" + item.id}
+            className={cn(
+              "tr group mx-2 my-0.5 flex w-[calc(100%-16px)] items-center gap-1 rounded-[var(--radius-card)] px-2 py-1 pl-7",
+              selected ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]",
+            )}
+            onContextMenu={(e) =>
+              onRowContext(e, { table: item.table, id: item.id, name: item.name })
+            }
           >
-            <BatteryCharging
-              size={11}
-              className={cn(
-                "shrink-0",
-                c.id === selectedCellId
-                  ? "text-[var(--accent)]"
-                  : "text-[var(--text-tertiary)]",
-              )}
-            />
-            <span
-              className={cn(
-                "min-w-0 flex-1 truncate text-[12px]",
-                c.id === selectedCellId
-                  ? "text-[var(--accent)]"
-                  : "text-[var(--text-secondary)]",
-              )}
+            <button
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+              title={item.filename}
+              onClick={() => void (item.table === "ec_cells"
+                ? openArchivedCex(sampleId, item.id)
+                : openArchivedChi(sampleId, item.id))}
             >
-              {c.name}
-            </span>
-            <span className="tabular shrink-0 text-[11px] text-[var(--text-tertiary)]">
-              {c.cycleCount} 圈
-            </span>
-          </button>
-          <RowMenu table="ec_cells" id={c.id} name={c.name} />
-        </div>
-      ))}
+              <Icon
+                size={11}
+                className={cn("shrink-0", selected ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]")}
+              />
+              {item.kind !== "cex" && (
+                <span className="shrink-0 text-[10px] font-semibold text-[var(--text-tertiary)]">{item.kind}</span>
+              )}
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-[12px]",
+                  selected ? "text-[var(--accent)]" : "text-[var(--text-secondary)]",
+                )}
+              >
+                {item.name}
+              </span>
+              <span className="tabular shrink-0 text-[11px] text-[var(--text-tertiary)]">{detail}</span>
+            </button>
+            <RowMenu table={item.table} id={item.id} name={item.name} />
+          </div>
+        );
+      })}
       {listing.historyCount > 0 && (
         <button type="button" disabled={backingUp} className="mx-3 my-1 rounded px-2 py-1 text-left text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
           onClick={() => void backup()}>

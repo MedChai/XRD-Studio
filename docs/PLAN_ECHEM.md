@@ -178,6 +178,20 @@ xrd_engine/electrochem/          # 领域模块，对齐 high_ni/ 的组织方�
 | `ec.attribution_run` / `ec.attribution_get` | 归因计算/查询 |
 | `ec.export` | CSV 导出:`kind` ∈ cycles / peaks / attribution |
 
+2026-11-27 起「蓝电数据」并入统一的「电化学数据」工作区,新增命令:
+
+| 命令 | 作用 |
+|---|---|
+| `ec.classify` | 按内容判类:`cex` / `CV` / `EIS` / `chi_unsupported` / `unknown` / `folder` / `missing` |
+| `ec.scan_folder` | 文件夹侧栏:列子目录 + `.cex` + CV/EIS,带"已归档"标记 |
+| `ec.archive` | 加入样品:`items=[{cex_doc}\|{chi_doc,name}\|{path}\|{legacy_id}]`,按 `index` 回报 imported/duplicates/failures |
+| `ec.collect` | 收集文件夹下全部可归档文件 |
+| `ec.items` | 样品下 CEX + CHI 混排列表 + `historyCount` |
+| `chi.open` / `chi.close` | 按 `path` 或 `chi_id` 打开辰华 CV/EIS(打开时取原始字节快照) |
+| `chi.fit` | EIS 等效电路拟合(`model`/`min_hz`/`max_hz`/`weighting`),已归档则持久化 `saved` |
+| `chi.export` | CSV 导出 |
+| `chi.legacy` / `chi.legacy_delete` | 旧版未挂样品的 CHI 记录:列出 / 全部删除 |
+
 ~~`ec.peaks_detect` / `ec.peaks_tracks`~~ 并入 `ec.dqdv_compute` / `ec.dqdv_result`
 (峰与轨迹依赖 dQ/dV 曲线,单独触发只会造出"有峰没曲线"的中间态);
 ~~`ec.report_generate`~~ 未实现,导出以 CSV 为准。
@@ -195,7 +209,12 @@ ec_cycles     (id, cell_id, cycle_index, q_charge, q_discharge, ce,
                rate_group[main|slow|fast], incomplete)   -- UNIQUE(cell_id, cycle_index)
 ec_analyses   (id, cell_id, kind[dqdv|attribution], params_json, params_hash,
                result_json, is_active, created_at, updated_at)
+chi_datasets  (id, sample_id, kind[CV|EIS], name, source_path, stored_path,
+               sha256, point_count, fit_json, updated_at, deleted_at)
+                                                         -- v12 加软删除;sample_id 可空=旧版记录
 ```
+
+CEX 文件仍归档到 `projects/<项目>/<样品>/蓝电数据/`(目录名不随类别改名)。
 
 原计划的 `ec_curve`/`ec_peak`/`ec_track`/`ec_attribution` 四张表**收敛为
 `ec_analyses` 一行一结果**:曲线数组落 `data/<ULID>/dqdv_<hash>.npz`,峰/轨迹/
@@ -207,7 +226,8 @@ ec_analyses   (id, cell_id, kind[dqdv|attribution], params_json, params_hash,
 
 - **导入向导**：拖入文件 → 解析预览（列映射、圈数、QA 警告，可改映射）→ 填活性物质质量/额定容量 → 入库；
 - **cell 页四个标签**：循环总览（容量/CE vs 圈数）/ dQ/dV（单圈查看 + 逐圈瀑布图/热图，右侧参数面板）/ 峰追踪（轨迹表 + V_p、面积 vs 圈数图）/ 归因（堆叠图 + 结论文本）；
-- **侧栏**：电化学 cell 作为项目下的新实体类型，与 XRD 数据集并列；
+- **侧栏**：电化学 cell 作为项目下的新实体类型，与 XRD 数据集并列；(2026-11-27:分类改名「电化学数据」,
+  蓝电 CEX 与辰华 CV/EIS 同列,工作区标签栏混排,dQ/dV 与循环对比只对 CEX 生效)
 - 复用现有 i18n（zh 优先）、Toast、参数面板"已过期"徽标组件；
 - 图表风格对齐现有 XRDChart 的交互（缩放/滑块看峰）。
 

@@ -1,12 +1,15 @@
 /** Plot Header(§21):标题 + 少量工具,不做 20 个图标的 toolbar。 */
 
-import { Crosshair, Maximize2, X } from "lucide-react";
+import { Crosshair, ImageDown, Maximize2, X } from "lucide-react";
 import { IconButton, Segmented } from "../../components/controls";
-import { useAnalysisStore, usePlotStore } from "../../stores";
+import { useAnalysisStore, usePlotStore, useUiStore } from "../../stores";
 import { t } from "../../i18n";
+import { XrdExportDialog } from "./XrdExportDialog";
 
 export function PlotHeader() {
   const curve = useAnalysisStore((s) => s.curve);
+  const exportFormat = useUiStore((s) => s.xrdExportFormat);
+  const setExportFormat = useUiStore((s) => s.setXrdExportFormat);
   // 逐字段选择器(§15):全量解构会让 plotStore 任意字段变化都重渲染
   const mode = usePlotStore((s) => s.mode);
   const setMode = usePlotStore((s) => s.setMode);
@@ -56,6 +59,11 @@ export function PlotHeader() {
           onChange={setMode}
         />
       )}
+      {curve && (
+        <IconButton title={t.plot.exportFigure} onClick={() => setExportFormat("png")}>
+          <ImageDown size={15} />
+        </IconButton>
+      )}
       <IconButton title={t.plot.fitAll} onClick={fitAll} active={false}>
         <Maximize2 size={15} className={isFullView ? "opacity-40" : undefined} />
       </IconButton>
@@ -66,6 +74,9 @@ export function PlotHeader() {
       >
         <Crosshair size={15} />
       </IconButton>
+      {curve && exportFormat && (
+        <XrdExportDialog open key={exportFormat} initialFormat={exportFormat} onClose={() => setExportFormat(null)} />
+      )}
     </div>
   );
 }

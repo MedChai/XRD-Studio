@@ -17,9 +17,14 @@ import type {
   TrashItem,
   TrashKind,
   TrashListResult,
-  CexLibraryListing,
+  EcLibraryListing,
 } from "../types/engine";
 import { DISPLAY_MAX_POINTS, engineCommand } from "../services/engine";
+import {
+  persistFigureFont,
+  storedFigureFont,
+  type FigureFont,
+} from "../services/figure";
 import type { XView } from "../services/coords";
 import { t } from "../i18n";
 
@@ -42,15 +47,23 @@ export const DEFAULT_PIPELINE: PipelineParams = {
 
 interface AppState {
   theme: ThemeMode;
+  /** 导出图(出版图)的字体;不影响界面显示。 */
+  figureFont: FigureFont;
   setTheme: (t: ThemeMode) => void;
+  setFigureFont: (font: FigureFont) => void;
 }
 
 export const useAppStore = create<AppState>((set) => ({
   theme: (localStorage.getItem("xrd-theme") as ThemeMode) ?? "system",
+  figureFont: storedFigureFont(),
   setTheme: (theme) => {
     localStorage.setItem("xrd-theme", theme);
     applyTheme(theme);
     set({ theme });
+  },
+  setFigureFont: (figureFont) => {
+    persistFigureFont(figureFont);
+    set({ figureFont });
   },
 }));
 
@@ -124,7 +137,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       return false;
     }
     await get().load();
-    useCexLibraryStore.getState().invalidateCells();
+    useEcLibraryStore.getState().invalidate();
     return true;
   },
 
@@ -136,7 +149,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
     // 回收站列表也要刷新:侧栏的徽标数与回收站对话框的内容都依赖它
     await Promise.all([get().load(), get().loadTrash()]);
-    useCexLibraryStore.getState().invalidateCells();
+    useEcLibraryStore.getState().invalidate();
     // 删掉的若是当前选中的数据集,清空视图,避免继续显示一条已不存在的曲线
     const sel = useSelectionStore.getState();
     if (table === "datasets" && sel.datasetId === id) {
@@ -151,7 +164,12 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         useAnalysisStore.getState().clearDataset();
       }
     }
-    if (sel.cexActive && ((table === "ec_cells" && sel.cellId === id)
+    if (table === "chi_datasets") {
+      // 打开着的同一条记录一并关闭:否则重新拟合会写回一条已在回收站里的数据。
+      // 动态 import 避开 stores ↔ session 的循环依赖。
+      void import("../features/echem/chi/session").then(({ useChiSession }) =>
+        useChiSession.getState().closeArchived(id));
+    } else if (sel.cexActive && ((table === "ec_cells" && sel.cellId === id)
         || (sel.sampleId != null && !get().samples.some((sample) => sample.id === sel.sampleId)))) {
       sel.selectDataset(null, null);
     }
@@ -173,7 +191,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       return false;
     }
     await Promise.all([get().load(), get().loadTrash()]);
-    useCexLibraryStore.getState().invalidateCells();
+    useEcLibraryStore.getState().invalidate();
     const anc = r.data.restoredAncestors;
     useUiStore.getState().showToast(
       "success",
@@ -213,8 +231,12 @@ interface SelectionState {
   /** 选中的电化学 cell(ec_cells.id)。与 datasetId 互斥 —— 同一时刻
    *  主工作区要么是 XRD 谱图,要么是电化学页面。 */
   cellId: number | null;
+  /** 选中的已归档辰华数据(chi_datasets.id),与 cellId 互斥。 */
+  chiId: number | null;
+  /** 电化学工作区是否显示。蓝电与辰华共用一个工作区,名字沿用 cexActive。 */
   cexActive: boolean;
-  chiActive: boolean;
+  /** 工作区当前显示的文档类型。离开工作区时保留,返回时据此恢复。 */
+  ecDocKind: "cex" | "chi";
   /** "ds:<id>" 形式的曲线显隐集合;null 表示全选 */
   hiddenCurves: Set<string> | null;
   /** 联动中枢(§35):点击表格行 ↔ 点击图中峰 */
@@ -222,7 +244,7 @@ interface SelectionState {
   /** 传 null 表示清空选择(数据集被删除时) */
   selectDataset: (sampleId: number | null, datasetId: number | null) => void;
   selectCex: (sampleId?: number | null, cellId?: number | null) => void;
-  setChiActive: (active: boolean) => void;
+  selectChi: (sampleId?: number | null, chiId?: number | null) => void;
   toggleCurve: (key: string) => void;
   setSelectedPeak: (index: number | null) => void;
 }
@@ -231,8 +253,9 @@ export const useSelectionStore = create<SelectionState>((set) => ({
   sampleId: null,
   datasetId: null,
   cellId: null,
+  chiId: null,
   cexActive: false,
-  chiActive: false,
+  ecDocKind: "cex",
   hiddenCurves: null,
   selectedPeakIndex: null,
   selectDataset: (sampleId, datasetId) =>
@@ -248,11 +271,18 @@ export const useSelectionStore = create<SelectionState>((set) => ({
             .samples.find((s) => s.datasets.some((d) => d.id === datasetId))
             ?.id ?? null;
       }
-      return { sampleId: sid, datasetId, selectedPeakIndex: null, cellId: null, cexActive: false, chiActive: false };
+      return { sampleId: sid, datasetId, selectedPeakIndex: null, cellId: null, chiId: null, cexActive: false };
     }),
   selectCex: (sampleId = null, cellId = null) =>
-    set({ sampleId, cellId, datasetId: null, selectedPeakIndex: null, hiddenCurves: null, cexActive: true, chiActive: false }),
-  setChiActive: (chiActive) => set({ chiActive }),
+    set({
+      sampleId, cellId, chiId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
+      cexActive: true, ecDocKind: "cex",
+    }),
+  selectChi: (sampleId = null, chiId = null) =>
+    set({
+      sampleId, chiId, cellId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
+      cexActive: true, ecDocKind: "chi",
+    }),
   toggleCurve: (key) =>
     set((s) => {
       const cur = new Set(s.hiddenCurves ?? []);
@@ -298,10 +328,6 @@ interface PlotState {
   /** X 轴显示坐标(§4.1 视图层 2θ/d/Q 切换)。纯显示态:峰表结果与 zoom
    * 仍按采集轴存储(README §4.1),换算只作用于图上 x 映射与读数。 */
   xView: XView;
-  /** 当前 ECharts 实例提供的 PNG 导出函数。图表卸载时清空。 */
-  figureExporter: (() => string) | null;
-  /** SVG 导出:离屏用 svg renderer 重画同一 option,矢量可进矢量软件。 */
-  figureSvgExporter: (() => string) | null;
   setMode: (m: PlotState["mode"]) => void;
   setCrosshair: (v: boolean) => void;
   setShowLabels: (v: boolean) => void;
@@ -311,8 +337,6 @@ interface PlotState {
   setZoom: (z: PlotState["zoom"]) => void;
   setShowBackground: (v: boolean) => void;
   setXView: (v: XView) => void;
-  setFigureExporter: (fn: (() => string) | null) => void;
-  setFigureSvgExporter: (fn: (() => string) | null) => void;
   /** 叠加对比的曲线集合(S4 系列对比)。
    *
    * 与 `analysisStore.curve` 的分工:那条是**当前分析对象**(峰、指标都
@@ -343,8 +367,6 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   zoom: null,
   showBackground: false,
   xView: "two_theta",
-  figureExporter: null,
-  figureSvgExporter: null,
   compareCurves: [],
   compareOffsets: {} as Record<number, number>,
   setMode: (mode) => set({ mode }),
@@ -378,8 +400,6 @@ export const usePlotStore = create<PlotState>((set, get) => ({
     set({ compareOffsets }),
   setShowBackground: (showBackground) => set({ showBackground }),
   setXView: (xView) => set({ xView }),
-  setFigureExporter: (figureExporter) => set({ figureExporter }),
-  setFigureSvgExporter: (figureSvgExporter) => set({ figureSvgExporter }),
   fitAll: () => {
     const d = get().xDomain;
     if (d) set({ zoom: { from: d[0], to: d[1] } });
@@ -896,31 +916,39 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
   },
 }));
 
-interface CexLibraryState {
-  bySample: Record<number, CexLibraryListing>;
+/** 样品下的电化学数据(蓝电 + 辰华),实验树展开时懒加载。 */
+interface EcLibraryState {
+  bySample: Record<number, EcLibraryListing>;
   revision: number;
-  loadCells: (sampleId: number, force?: boolean) => Promise<void>;
-  invalidateCells: () => void;
+  loadItems: (sampleId: number, force?: boolean) => Promise<void>;
+  invalidate: () => void;
 }
 
-export const useCexLibraryStore = create<CexLibraryState>((set, get) => ({
+export const useEcLibraryStore = create<EcLibraryState>((set, get) => ({
   bySample: {},
   revision: 0,
-  loadCells: async (sampleId, force = false) => {
+  loadItems: async (sampleId, force = false) => {
     const { bySample, revision } = get();
     if (!force && bySample[sampleId]) return;
-    const result = await engineCommand<CexLibraryListing>("cex.cells", { sample_id: sampleId });
+    const result = await engineCommand<EcLibraryListing>("ec.items", { sample_id: sampleId });
     if (revision !== get().revision) return;
     if (result.ok) set((state) => ({ bySample: { ...state.bySample, [sampleId]: result.data } }));
     else useUiStore.getState().showToast("error", result.error);
   },
-  invalidateCells: () => set((state) => ({ bySample: {}, revision: state.revision + 1 })),
+  invalidate: () => set((state) => ({ bySample: {}, revision: state.revision + 1 })),
 }));
 
 interface UiState {
   importOpen: boolean;
   paletteOpen: boolean;
+  xrdExportFormat: "png" | "svg" | null;
+  setXrdExportFormat: (format: UiState["xrdExportFormat"]) => void;
   trendOpen: boolean;
+  /** 左栏显示哪一类内容:样品树 / 电化学文件夹。
+   *
+   *  与主工作区(selection.cexActive)是两件事:工作区切换会把它带过去,
+   *  用户也可以单独切换 —— 在电化学工作区里仍需要样品树打开已归档数据。 */
+  libraryView: "samples" | "cex";
   /** 正在编辑信息的实验(样品)。null = 弹窗关闭。 */
   editingSample: { id: number; name: string } | null;
   settingsOpen: boolean;
@@ -939,6 +967,7 @@ interface UiState {
   setImportOpen: (v: boolean) => void;
   setPaletteOpen: (v: boolean) => void;
   setTrendOpen: (v: boolean) => void;
+  setLibraryView: (v: UiState["libraryView"]) => void;
   setEditingSample: (v: { id: number; name: string } | null) => void;
   setSettingsOpen: (v: boolean) => void;
   setNewProjectOpen: (v: boolean) => void;
@@ -953,7 +982,10 @@ interface UiState {
 export const useUiStore = create<UiState>((set, get) => ({
   importOpen: false,
   paletteOpen: false,
+  xrdExportFormat: null,
+  setXrdExportFormat: (xrdExportFormat) => set({ xrdExportFormat }),
   trendOpen: false,
+  libraryView: "samples",
   editingSample: null,
   settingsOpen: false,
   newProjectOpen: false,
@@ -966,6 +998,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   setImportOpen: (importOpen) => set({ importOpen }),
   setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
   setTrendOpen: (trendOpen) => set({ trendOpen }),
+  setLibraryView: (libraryView) => set({ libraryView }),
   setEditingSample: (editingSample) => set({ editingSample }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setNewProjectOpen: (newProjectOpen) => set({ newProjectOpen }),

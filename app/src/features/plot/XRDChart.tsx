@@ -32,7 +32,7 @@ interface Props {
   onPeakClick?: (index: number) => void;
 }
 
-export const XRD_PLOT_INSETS = { left: 52, right: 20 };
+export const XRD_PLOT_INSETS = { left: 52, right: 52 };
 
 function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -201,32 +201,6 @@ function XRDChartInner({ onPeakClick }: Props) {
     if (!ref.current) return;
     const chart = echarts.init(ref.current, undefined, { renderer: "canvas" });
     chartRef.current = chart;
-    usePlotStore.getState().setFigureExporter(() =>
-      chart.getDataURL({
-        type: "png",
-        pixelRatio: 2,
-        backgroundColor: cssVar("--bg-panel"),
-      }),
-    );
-    // SVG:canvas renderer 画不出矢量,导出时离屏用 svg renderer
-    // 重画同一 option —— 导出是低频操作,多一次 init 可接受(F6)。
-    usePlotStore.getState().setFigureSvgExporter(() => {
-      const temp = document.createElement("div");
-      temp.style.width = `${chart.getWidth()}px`;
-      temp.style.height = `${chart.getHeight()}px`;
-      temp.style.position = "fixed";
-      temp.style.left = "-9999px";
-      document.body.appendChild(temp);
-      try {
-        const svgChart = echarts.init(temp, undefined, { renderer: "svg" });
-        svgChart.setOption(chart.getOption());
-        const svg = svgChart.renderToSVGString();
-        svgChart.dispose();
-        return svg;
-      } finally {
-        temp.remove();
-      }
-    });
 
     // 点击图中峰 ↔ 表格联动(§35)。
     // **peaks 必须从 store 现取**:这个 effect 只在挂载时跑一次,闭包捕获
@@ -321,8 +295,6 @@ function XRDChartInner({ onPeakClick }: Props) {
       zr.off("dblclick", onDblClick);
       zr.off("mousemove", onMove);
       zr.off("globalout", onLeave);
-      usePlotStore.getState().setFigureExporter(null);
-      usePlotStore.getState().setFigureSvgExporter(null);
       chart.dispose();
       chartRef.current = null;
     };

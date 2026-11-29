@@ -374,7 +374,7 @@ export interface ScanResult {
 
 /** 可删除/重命名的对象类型。用**表名**,与引擎命令参数一致,可直接透传。
  *  ec_cells(电化学电池数据)与 datasets 同层挂在样品下。 */
-export type TrashKind = "projects" | "samples" | "batches" | "datasets" | "ec_cells";
+export type TrashKind = "projects" | "samples" | "batches" | "datasets" | "ec_cells" | "chi_datasets";
 
 export interface TrashItem {
   kind: TrashKind;
@@ -414,17 +414,30 @@ export interface MetaFilePathResult {
   kind: "source" | "stored";
 }
 
-/** 已归档到样品的蓝电 CEX。 */
-export interface CexCellSummary {
-  id: number;
-  name: string;
-  filename: string;
-  massMg: number | null;
-  cycleCount: number;
-}
+/** 样品下的电化学数据(ec.items):蓝电电池与已归档的辰华 CV/EIS,同层并列。 */
+export type EcItem =
+  | {
+      table: "ec_cells";
+      kind: "cex";
+      id: number;
+      name: string;
+      filename: string;
+      massMg: number | null;
+      cycleCount: number;
+    }
+  | {
+      table: "chi_datasets";
+      kind: "CV" | "EIS";
+      id: number;
+      name: string;
+      filename: string;
+      pointCount: number;
+      fitted: boolean;
+    };
 
-export interface CexLibraryListing {
-  cells: CexCellSummary[];
+export interface EcLibraryListing {
+  items: EcItem[];
+  /** 旧版蓝电历史表格行数(只能导出备份) */
   historyCount: number;
 }
 

@@ -82,7 +82,7 @@ export function TrendPanel({ onClose }: { onClose: () => void }) {
       {
         animation: false,
         backgroundColor: "transparent",
-        grid: { top: 20, bottom: 46, left: 62, right: 24 },
+        grid: { top: 20, bottom: 46, left: 62, right: 62 },
         tooltip: {
           trigger: "item",
           backgroundColor: cssVar("--bg-elevated"),

@@ -22,8 +22,8 @@ import { PeakDrawer } from "./features/peaks/PeakDrawer";
 import { Inspector } from "./features/processing/Inspector";
 import { ImportSheet } from "./features/import/ImportSheet";
 import { CexWorkspace } from "./features/echem/cex/CexWorkspace";
-import { ChiWorkspace } from "./features/echem/chi/ChiWorkspace";
-import { chooseCexFiles, openCexFiles } from "./features/echem/cex/session";
+import { EcArchiveDialog } from "./features/echem/EcArchiveDialog";
+import { chooseEcFiles, routeDroppedPaths } from "./features/echem/open";
 import { CommandPalette } from "./features/settings/CommandPalette";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { TrendPanel } from "./features/trend/TrendPanel";
@@ -47,7 +47,6 @@ export default function App() {
   const curve = useAnalysisStore((s) => s.curve);
   const loadedDatasetId = useAnalysisStore((s) => s.loadedDatasetId);
   const cexActive = useSelectionStore((s) => s.cexActive);
-  const chiActive = useSelectionStore((s) => s.chiActive);
   const trendOpen = useUiStore((s) => s.trendOpen);
   const setTrendOpen = useUiStore((s) => s.setTrendOpen);
   const [dragging, setDragging] = useState(false);
@@ -68,9 +67,9 @@ export default function App() {
   useEffect(() => {
     void loadLibrary().then(() => {
       const { samples } = useProjectStore.getState();
-      const { datasetId, cexActive: cex, chiActive: chi } = useSelectionStore.getState();
+      const { datasetId, cexActive: cex } = useSelectionStore.getState();
       const first = samples[0]?.datasets[0];
-      if (first && datasetId == null && !cex && !chi) {
+      if (first && datasetId == null && !cex) {
         useSelectionStore.getState().selectDataset(samples[0].id, first.id);
         void useAnalysisStore.getState().loadDataset(first.id);
       }
@@ -86,7 +85,6 @@ export default function App() {
       // 谱图专属快捷键在电化学模式下禁用:撤销栈是标注的、fitAll 是
       // 谱图的 —— 电化学页里触发只会改到看不见的状态。
       const selection = useSelectionStore.getState();
-      if (selection.chiActive && e.key !== "Escape") return;
       const ecActive = selection.cexActive;
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -98,10 +96,10 @@ export default function App() {
         else useAnalysisStore.getState().undo();
       } else if (mod && e.key.toLowerCase() === "o" && isTauri) {
         e.preventDefault();
-        void chooseCexFiles();
+        void chooseEcFiles();
       } else if (mod && e.key === "i") {
         e.preventDefault();
-        if (selection.cexActive) void chooseCexFiles(selection.sampleId ?? undefined);
+        if (selection.cexActive) void chooseEcFiles(selection.sampleId ?? undefined);
         else useUiStore.getState().setImportOpen(true);
       } else if (mod && e.key === "0") {
         // Ctrl+0 = Fit All(与 macOS 惯例一致)
@@ -125,18 +123,11 @@ export default function App() {
     if (!isTauri) return;
     const { getCurrentWebview } = await import("@tauri-apps/api/webview");
     return getCurrentWebview().onDragDropEvent((event) => {
-      if (useSelectionStore.getState().chiActive) {
-        setDragging(false);
-        return;
-      }
       if (event.payload.type === "enter" || event.payload.type === "over") {
         setDragging(true);
       } else if (event.payload.type === "drop") {
         setDragging(false);
-        const cexPaths = event.payload.paths.filter((path) => /\.cex$/i.test(path));
-        const otherPaths = event.payload.paths.filter((path) => !/\.cex$/i.test(path));
-        if (cexPaths.length) void openCexFiles(cexPaths);
-        if (otherPaths.length) useUiStore.getState().setPendingDropPaths(otherPaths);
+        void routeDroppedPaths(event.payload.paths);
       } else {
         setDragging(false);
       }
@@ -156,7 +147,7 @@ export default function App() {
   return (
     <div className="flex h-full flex-col">
       <TopBar />
-      {chiActive ? <ChiWorkspace /> : <Group className="min-h-0 flex-1" defaultLayout={libraryLayout.defaultLayout}
+      <Group className="min-h-0 flex-1" defaultLayout={libraryLayout.defaultLayout}
         onLayoutChanged={libraryLayout.onLayoutChanged}>
         <Panel id="library" defaultSize={248} minSize={168} maxSize="42%" groupResizeBehavior="preserve-pixel-size">
           <LibrarySidebar />
@@ -178,14 +169,15 @@ export default function App() {
           </main>
           {!cexActive && <Inspector />}
         </Panel>
-      </Group>}
-      {!chiActive && <StatusBar />}
+      </Group>
+      <StatusBar />
 
       <ImportSheet />
       <NewProjectDialog />
       <RenameDialog />
       <TrashDialog />
       <SampleInfoDialog />
+      <EcArchiveDialog />
       <CommandPalette />
       <SettingsDialog />
       {trendOpen && <TrendPanel onClose={() => setTrendOpen(false)} />}
@@ -216,7 +208,7 @@ function DropOverlay() {
   return (
     <div className="absolute inset-2 z-30 flex flex-col items-center justify-center rounded-[var(--radius-panel)] border-2 border-dashed border-[var(--accent)] bg-[color-mix(in_srgb,var(--accent)_8%,transparent)]">
       <div className="text-[15px] font-medium text-[var(--accent)]">{t.empty.dropHere}</div>
-      <div className="mt-1 text-[12px] text-[var(--text-secondary)]">{t.import.formats} · 蓝电 .cex</div>
+      <div className="mt-1 text-[12px] text-[var(--text-secondary)]">{t.import.formats} · 电化学 .cex / CV · EIS</div>
     </div>
   );
 }

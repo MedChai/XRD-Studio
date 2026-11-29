@@ -19,6 +19,7 @@ import contextlib
 import csv
 import hashlib
 import json
+import os
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -27,11 +28,12 @@ from typing import Any
 import numpy as np
 
 from ..coords import DEFAULT_WAVELENGTH, convert
-from ..database.db import ALLOWED_TABLES, Database
+from ..database.db import _TABLE_DEPTH, ALLOWED_TABLES, Database
 from ..electrochem.cex_native import CexError
 from ..electrochem.cex_viewer import CexViewer
 from ..electrochem.chi import ChiError
 from ..electrochem.chi_workspace import ChiWorkspace
+from ..electrochem.classify import classify_path, is_chi_file
 from ..high_ni import HighNiProfile, analyze_high_ni, default_profile
 from ..high_ni.analysis import as_two_theta
 from ..importers.loader import (
@@ -55,7 +57,7 @@ from ..processing.pipeline import PipelineError, run_pipeline, validate_params
 from ..services.data_store import DataStore, sha256_of_file
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.4.5"
+ENGINE_VERSION = "0.4.6"
 
 
 class EngineError(Exception):
@@ -296,6 +298,9 @@ class Engine:
         paths = p.get("paths") or []
         if not paths:
             raise EngineError("没有指定要导入的文件")
+        # 全是辰华文件时直接报错:否则下面会先建出一个空的新样品。
+        if all(is_chi_file(path) for path in paths):
+            raise EngineError("所选文件是辰华电化学数据，请在「电化学数据」中打开")
         project_id = p.get("project_id")
         row = self.db.query_one(
             "SELECT id FROM projects WHERE id = ? AND deleted_at IS NULL",
@@ -369,6 +374,12 @@ class Engine:
         failures: list[dict] = []
 
         for path in paths:
+            # 辰华 CV 导出只有「电位, 电流」两列数字,文本解析器会把它当成
+            # 2θ/强度静默导入成一张「谱」。拦在命令层,手动选择、拖放、
+            # 文件夹导入都绕不过去。
+            if is_chi_file(path):
+                failures.append({"path": str(path), "reason": "这是辰华电化学数据，请在「电化学数据」中打开"})
+                continue
             result = load_file(
                 path,
                 x_axis_type=p.get("x_axis_type", "two_theta"),
@@ -1791,8 +1802,8 @@ class Engine:
         明确指定 stored 或 source 时只定位该份文件。省略 kind 保留旧客户端行为。
         """
         table = p.get("table")
-        if table not in ("datasets", "ec_cells"):
-            raise EngineError("只有数据集和电池有文件位置")
+        if table not in ("datasets", "ec_cells", "chi_datasets"):
+            raise EngineError("只有数据集和电化学数据有文件位置")
         row = self.db.query_one(
             f"SELECT source_path, stored_path FROM {table} WHERE id = ?",
             (p.get("id"),),
@@ -1844,10 +1855,13 @@ class Engine:
         if table not in ALLOWED_TABLES:
             raise EngineError("不支持删除的对象")
         row_id = p.get("id")
-        if self.db.query_one(
-            f"SELECT id FROM {table} WHERE id = ?", (row_id,)
-        ) is None:
+        target = self.db.query_one(f"SELECT * FROM {table} WHERE id = ?", (row_id,))
+        if target is None:
             raise EngineError("对象不存在")
+        # 未归档的旧版 CHI 数据没有样品,回收站按样品/项目路径列出,
+        # 软删除后它会从所有界面消失。这类数据只能在待归档列表里直接删除。
+        if table == "chi_datasets" and target["sample_id"] is None:
+            raise EngineError("未归档的数据请在「待归档」列表中删除")
         # 必须在删除**之前**统计:删完父级就不可见了,计数会恒为 0
         cascaded = self.db.descendant_dataset_count(table, row_id)
         if not self.db.soft_delete(table, row_id):
@@ -1902,7 +1916,9 @@ class Engine:
         ancestors: list[dict] = []
         cascade = p.get("cascade_parent", True)
 
-        if cascade and table == "datasets":
+        # 电化学对象与 dataset 同样直接挂在 sample 下。此前 ec_cells 不在这里,
+        # 样品也在回收站时恢复电池后仍看不到它。
+        if cascade and table in ("datasets", "ec_cells", "chi_datasets") and row["sample_id"] is not None:
             sample = self.db.query_one(
                 "SELECT * FROM samples WHERE id = ?", (row["sample_id"],)
             )
@@ -1953,17 +1969,23 @@ class Engine:
     def _purge_all(self) -> dict:
         """清空回收站。必须由深到浅处理,否则删了父级就找不到子级了。"""
         rows = self.db.trash_rows(limit=100000)
-        order = {"datasets": 0, "ec_cells": 0, "batches": 0, "samples": 1, "projects": 2}
-        ordered = sorted(rows, key=lambda r: order[r["kind"]])
+        # 用 _TABLE_DEPTH 而不是另写一张表:新增可删除对象时只需改一处,
+        # 否则漏加会在清空回收站时 KeyError。深的先删。
+        ordered = sorted(rows, key=lambda r: -_TABLE_DEPTH[r["kind"]])
         removed = sum(self._purge_entry(r["kind"], r["id"]) for r in ordered)
         return {"purged": len(ordered), "removedFiles": removed}
 
     def _purge_entry(self, table: str, row_id: int) -> int:
         with self.db.transaction() as conn:
-            ds_rows = self.db.dataset_ids_of(table, row_id) if table != "ec_cells" else []
+            # dataset_ids_of 对电化学表返回的是电池/CHI 的 id,不能当成
+            # dataset id 去清 XRD 缓存,这里只为 XRD 层级取。
+            electrochem = table in ("ec_cells", "chi_datasets")
+            ds_rows = [] if electrochem else self.db.dataset_ids_of(table, row_id)
             ds_ids = [row["id"] for row in ds_rows]
             if table == "ec_cells":
                 stored = self.db.purge_ec_cell(row_id)
+            elif table == "chi_datasets":
+                stored = self.db.purge_chi_dataset(row_id)
             elif table == "samples":
                 stored = self.db.purge_sample(row_id)
             elif table == "projects":
@@ -1996,23 +2018,178 @@ class Engine:
         clear_stage_cache()
         return removed
 
+    # ---------- 电化学数据(CEX + CHI 统一入口)----------
+
+    def _cmd_ec_classify(self, p: dict) -> dict:
+        """逐个识别路径类型,供拖放/文件选择分流。只读文件头,不解析全文。"""
+        paths = p.get("paths") or []
+        if len(paths) > 5000:
+            raise EngineError("一次识别的文件过多")
+        return {"items": [{"path": str(path), **classify_path(path)} for path in paths]}
+
+    def _archived_sources(self) -> dict[str, dict]:
+        """源路径 → 已归档位置。只比路径不算哈希,供文件夹视图标记「已归档」。"""
+        rows = self.db.query_all(
+            """SELECT c.source_path, s.name AS sample FROM ec_cells c
+               JOIN samples s ON s.id = c.sample_id JOIN projects p ON p.id = s.project_id
+               WHERE c.format = 'cex' AND c.deleted_at IS NULL
+                 AND s.deleted_at IS NULL AND p.deleted_at IS NULL
+               UNION ALL
+               SELECT h.source_path, s.name AS sample FROM chi_datasets h
+               JOIN samples s ON s.id = h.sample_id JOIN projects p ON p.id = s.project_id
+               WHERE h.deleted_at IS NULL AND s.deleted_at IS NULL AND p.deleted_at IS NULL"""
+        )
+        out: dict[str, dict] = {}
+        for row in rows:
+            key = os.path.normcase(os.path.abspath(row["source_path"] or ""))
+            out.setdefault(key, {"sample": row["sample"], "count": 0})["count"] += 1
+        return out
+
+    def _cmd_ec_scan_folder(self, p: dict) -> dict:
+        """列出一层:子文件夹 + .cex + 识别为 CV/EIS 的 .txt/.csv。
+
+        认不出的普通文本和辰华不支持的技术(LSV、i-t…)都不列出。
+        """
+        if not p.get("root"):
+            raise EngineError("请选择电化学数据文件夹")
+        try:
+            root = Path(p["root"]).resolve(strict=True)
+            folder = Path(p.get("folder") or root).resolve(strict=True)
+            if not folder.is_relative_to(root):
+                raise EngineError("子文件夹不在选定的电化学数据目录内")
+            with os.scandir(folder) as listing:
+                raw = list(listing)
+        except EngineError:
+            raise
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise EngineError(f"无法读取电化学数据文件夹：{exc}") from exc
+        archived = self._archived_sources()
+        entries = []
+        for entry in raw:
+            path = Path(entry.path)
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if path.resolve() != path or entry.name.startswith("."):
+                        continue
+                    entries.append({"path": str(path), "name": entry.name, "kind": "folder"})
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            info = classify_path(path)
+            if info["kind"] not in ("cex", "CV", "EIS"):
+                continue
+            item = {"path": str(path), "name": entry.name, "kind": info["kind"]}
+            hit = archived.get(os.path.normcase(str(path)))
+            if hit:
+                item["archived"] = hit
+            entries.append(item)
+        entries.sort(key=lambda row: (row["kind"] != "folder", row["name"].casefold(), row["name"]))
+        return {"path": str(folder), "name": folder.name or str(folder), "entries": entries}
+
+    def _cmd_ec_collect(self, p: dict) -> dict:
+        """递归收集文件夹里可归档的电化学文件(右键文件夹「全部添加到样品」)。"""
+        folder = Path(p.get("folder") or "")
+        if not folder.is_dir():
+            raise EngineError("文件夹不存在")
+        limit = 200
+        found, truncated = [], False
+        for current, dirs, files in os.walk(folder):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(files, key=str.casefold):
+                path = Path(current, name)
+                info = classify_path(path)
+                if info["kind"] in ("cex", "CV", "EIS"):
+                    if len(found) >= limit:
+                        truncated = True
+                        break
+                    found.append({"path": str(path), "name": name, "kind": info["kind"]})
+            if truncated:
+                break
+        return {"items": found, "truncated": truncated, "limit": limit}
+
+    def _cmd_ec_items(self, p: dict) -> dict:
+        """样品下的电化学数据:蓝电电池 + 已归档的 CHI,实验树用。"""
+        sample_id = p.get("sample_id")
+        cex = self.cex.cells({"sample_id": sample_id})
+        cells = [{"table": "ec_cells", "kind": "cex", **cell} for cell in cex["cells"]]
+        return {"items": cells + self.chi.items(sample_id), "historyCount": cex["historyCount"]}
+
+    def _cmd_ec_archive(self, p: dict) -> dict:
+        """归档一批电化学数据到样品。
+
+        items 每项四选一:{cex_doc} 已打开的 CEX 文档、{chi_doc} 已打开的 CHI 文档、
+        {path} 磁盘文件(文件夹批量添加,不打开标签页)、{legacy_id} 旧版未归档 CHI。
+        可选 name。结果按输入顺序带 index,便于前端逐项回显。
+        """
+        items = p.get("items") or []
+        if not items:
+            raise EngineError("请选择需要归档的电化学数据")
+        if len(items) > 200:
+            raise EngineError("一次最多归档 200 项")
+        sample_id = p.get("sample_id")
+        if CexViewer._active_sample(self.db, sample_id) is None:
+            raise EngineError("目标样品不存在或已在回收站中")
+        result: dict[str, list] = {"imported": [], "duplicates": [], "failures": []}
+        for index, item in enumerate(items):
+            name = item.get("name")
+            try:
+                if item.get("cex_doc"):
+                    doc = self.cex._document(item["cex_doc"])
+                    kind, row = self.cex._archive_one(
+                        doc, sample_id, name or Path(doc.info["filename"]).stem)
+                elif item.get("chi_doc"):
+                    kind, row = self.chi.archive_document(item["chi_doc"], sample_id, name)
+                elif item.get("legacy_id") is not None:
+                    kind, row = self.chi.legacy_archive(int(item["legacy_id"]), sample_id, name)
+                elif item.get("path"):
+                    kind, row = self._archive_path(Path(item["path"]), sample_id, name)
+                else:
+                    raise EngineError("归档项缺少数据来源")
+                result[kind].append({"index": index, **row})
+            except (EngineError, CexError, ChiError, OSError, ValueError) as exc:
+                result["failures"].append({"index": index, "reason": getattr(exc, "reason", str(exc))})
+        return result
+
+    def _archive_path(self, path: Path, sample_id: int, name: str | None) -> tuple[str, dict]:
+        info = classify_path(path)
+        if info["kind"] in ("CV", "EIS"):
+            return self.chi.archive_path(path, sample_id, name)
+        if info["kind"] != "cex":
+            raise EngineError("不是可归档的电化学数据")
+        # CEX 必须先拿到一致快照才能归档。用户已在标签页里打开同一文件时
+        # cex.open 会返回那个文档 —— 归档完不能把用户的标签页关掉。
+        before = set(self.cex.documents)
+        doc_info = self.cex.open({"path": str(path)})
+        try:
+            doc = self.cex._document(doc_info["id"])
+            return self.cex._archive_one(doc, sample_id, name or path.stem)
+        finally:
+            if doc_info["id"] not in before:
+                self.cex.close_document(doc_info["id"])
+
     # ---------- CHI 工作站 ----------
-
-    def _cmd_chi_list(self, p: dict) -> dict:
-        return self.chi.list(p)
-
-    def _cmd_chi_import(self, p: dict) -> dict:
-        return self.chi.import_files(p)
 
     def _cmd_chi_open(self, p: dict) -> dict:
         return self.chi.open(p)
+
+    def _cmd_chi_close(self, p: dict) -> dict:
+        self.chi.close_document(p.get("id"))
+        return {}
 
     def _cmd_chi_fit(self, p: dict) -> dict:
         return self.chi.fit(p)
 
     def _cmd_chi_export(self, p: dict) -> dict:
         target = self._export_target(p.get("path"), "chi_data.csv")
-        return self.chi.export(p["id"], target)
+        return self.chi.export(p.get("id"), target)
+
+    def _cmd_chi_legacy(self, p: dict) -> dict:
+        return self.chi.legacy()
+
+    def _cmd_chi_legacy_delete(self, p: dict) -> dict:
+        return self.chi.legacy_delete(p.get("ids") or [])
 
     # ---------- cex(蓝电原始数据)----------
 
@@ -2068,6 +2245,7 @@ class Engine:
     def close(self) -> None:
         try:
             self.cex.close()
+            self.chi.close()
         finally:
             self.db.close()
 

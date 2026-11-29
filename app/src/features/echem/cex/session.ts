@@ -1,16 +1,15 @@
+/** 蓝电 CEX 文档会话。与辰华 session 并列,共用一个电化学工作区:
+ *  选中哪类文档由 selection.ecDocKind 决定。归档统一走 EcArchiveDialog。 */
 import { create } from "zustand";
-import { useCexLibraryStore, useProjectStore, useSelectionStore, useUiStore } from "../../../stores";
-import { cexCommand, errorText, type CexDocument, type CexLink } from "./model";
-
-type ArchiveRequest = { ids: string[]; sampleId: number | null };
+import { useProjectStore, useSelectionStore, useUiStore } from "../../../stores";
+import { useChiSession } from "../chi/session";
+import { cexCommand, errorText, type CexDocument } from "./model";
 
 interface CexSession {
   documents: CexDocument[];
   active: string | null;
   comparing: boolean;
   pending: number;
-  archive: ArchiveRequest | null;
-  requestArchive: (archive: ArchiveRequest | null) => void;
   select: (id: string) => void;
   compare: () => void;
   close: (id: string) => void;
@@ -21,8 +20,6 @@ export const useCexSession = create<CexSession>((set, get) => ({
   active: null,
   comparing: false,
   pending: 0,
-  archive: null,
-  requestArchive: (archive) => set({ archive }),
   select: (id) => {
     const doc = get().documents.find((item) => item.id === id);
     if (doc) {
@@ -40,11 +37,17 @@ export const useCexSession = create<CexSession>((set, get) => ({
     set({ documents });
     if (state.active === id) {
       const next = documents[documents.length - 1];
-      if (next && !state.comparing) {
+      const selection = useSelectionStore.getState();
+      if (!selection.cexActive || selection.ecDocKind !== "cex") {
+        // 正在看辰华文档或不在工作区:只换掉蓝电这一侧的「当前」,不抢视图
+        set({ active: next?.id ?? null, comparing: state.comparing && documents.length > 0 });
+      } else if (next && !state.comparing) {
         get().select(next.id);
       } else {
         set({ active: next?.id ?? null, comparing: state.comparing && documents.length > 0 });
-        useSelectionStore.getState().selectCex();
+        const chi = useChiSession.getState();
+        if (!documents.length && chi.active) chi.select(chi.active);
+        else selection.selectCex();
       }
     }
     void cexCommand("close", { id }).catch(() => {});
@@ -63,8 +66,9 @@ function remember(doc: CexDocument) {
 
 let latestOpen = 0;
 
-export async function openCexFiles(paths: string[], archiveSampleId?: number | null) {
-  if (!paths.length) return;
+/** 从磁盘打开 CEX(文件夹视图、拖放、打开对话框)。返回已打开的文档 id。 */
+export async function openCexFiles(paths: string[]): Promise<string[]> {
+  if (!paths.length) return [];
   const request = ++latestOpen;
   useSelectionStore.getState().selectCex();
   useCexSession.setState((state) => ({ pending: state.pending + 1, comparing: false }));
@@ -76,39 +80,19 @@ export async function openCexFiles(paths: string[], archiveSampleId?: number | n
         const doc = await cexCommand<CexDocument>("open", { path });
         remember(doc);
         opened.push(doc.id);
-        if (opened.length === 1 && request === latestOpen && useSelectionStore.getState().cexActive) {
+        const selection = useSelectionStore.getState();
+        if (opened.length === 1 && request === latestOpen && selection.cexActive && selection.ecDocKind === "cex") {
           useCexSession.getState().select(doc.id);
         }
       } catch (error) {
         failures.push((path.split(/[\\/]/).pop() ?? path) + " · " + errorText(error));
       }
     }
-    if (archiveSampleId !== undefined && opened.length && request === latestOpen && useSelectionStore.getState().cexActive) {
-      useCexSession.getState().requestArchive({ ids: opened, sampleId: archiveSampleId });
-    }
     if (failures.length) toast(failures.join("\n"));
   } finally {
     useCexSession.setState((state) => ({ pending: state.pending - 1 }));
   }
-}
-
-export async function chooseCexFiles(sampleId?: number) {
-  if (!("__TAURI_INTERNALS__" in window)) {
-    toast("请在 Windows 桌面版打开蓝电 CEX 文件");
-    return;
-  }
-  try {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const paths = await open({
-      multiple: true,
-      directory: false,
-      title: sampleId != null ? "选择要添加到样品的蓝电文件" : "打开蓝电原始数据",
-      filters: [{ name: "蓝电原始数据", extensions: ["cex"] }],
-    });
-    if (paths) await openCexFiles(typeof paths === "string" ? [paths] : paths, sampleId);
-  } catch (error) {
-    toast(errorText(error));
-  }
+  return opened;
 }
 
 export async function openArchivedCex(sampleId: number, cellId: number) {
@@ -134,29 +118,4 @@ export async function openArchivedCex(sampleId: number, cellId: number) {
   } finally {
     useCexSession.setState((state) => ({ pending: state.pending - 1 }));
   }
-}
-
-export async function archiveCex(ids: string[], sampleId: number, names: Record<string, string>) {
-  const result = await cexCommand<{
-    imported: CexLink[];
-    duplicates: CexLink[];
-    failures: { id: string; reason: string }[];
-  }>("archive", { ids, sample_id: sampleId, names });
-  if (result.imported.length) {
-    const links = new Map(result.imported.map((link) => [link.id, link]));
-    useCexSession.setState((state) => ({
-      documents: state.documents.map((doc) => {
-        const link = links.get(doc.id);
-        return link ? { ...doc, cellId: link.cellId, sampleId: link.sampleId, name: link.name } : doc;
-      }),
-    }));
-    const project = useProjectStore.getState().samples.find((sample) => sample.id === sampleId);
-    if (project) useProjectStore.getState().setCurrentProject(project.project_id);
-    await Promise.all([
-      useCexLibraryStore.getState().loadCells(sampleId, true),
-      useProjectStore.getState().load(),
-    ]);
-    useCexSession.getState().select(result.imported[0].id);
-  }
-  return result;
 }

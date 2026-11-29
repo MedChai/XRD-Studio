@@ -8,12 +8,15 @@
  *  (横向拖动平移 x、纵向拖动平移 y),双击复位到全范围(= Fit All)。
  */
 
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import * as echarts from "echarts";
 import { Download } from "lucide-react";
 import { exportEcFigure, exportFigureSvg } from "../../services/exports";
 import { useUiStore } from "../../stores";
 import { t } from "../../i18n";
+import { ecSnapshotOption, renderFigurePng, renderFigureSvg } from "../plot/publication";
+import { paddedValueBounds, sharedXBounds } from "../plot/axisBounds";
+import { EcExportDialog } from "./EcExportDialog";
 
 function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -91,6 +94,7 @@ export function EcLineChart({
   const ref = useRef<HTMLDivElement | null>(null);
   /** 当前 echarts 实例 —— 导出按钮要拿它 getDataURL(effect 局部变量拿不到)。 */
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
   const interaction = useRef({ series, onRecord, onX });
 
   useEffect(() => {
@@ -104,15 +108,17 @@ export function EcLineChart({
     chartRef.current = chart;
 
     chart.getZr().on("dblclick", () => {
-      chart.dispatchAction({ type: "dataZoom", dataZoomIndex: 0, start: 0, end: 100 });
-      chart.dispatchAction({ type: "dataZoom", dataZoomIndex: 1, start: 0, end: 100 });
+      chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
     });
     chart.getZr().on("click", (event) => {
       const { series, onRecord, onX } = interaction.current;
       const mouse: [number, number] = [event.offsetX, event.offsetY];
-      if (!chart.containPixel({ gridIndex: 0 }, mouse)) return;
+      const gridIndex = chart.containPixel({ gridIndex: 0 }, mouse) ? 0
+        : series.some((item) => item.yAxisIndex === 1) && chart.containPixel({ gridIndex: 1 }, mouse) ? 1 : null;
+      if (gridIndex == null) return;
+      const axes = { xAxisIndex: gridIndex, yAxisIndex: gridIndex };
       if (onX) {
-        const [x] = chart.convertFromPixel({ xAxisIndex: 0, yAxisIndex: 0 }, mouse);
+        const [x] = chart.convertFromPixel(axes, mouse);
         if (Number.isFinite(x)) onX(x);
         return;
       }
@@ -120,8 +126,7 @@ export function EcLineChart({
       let nearest: { record: number; name: string } | undefined;
       let best = 24 ** 2;
       for (const item of series) {
-        if (!item.recordNumbers) continue;
-        const axes = { xAxisIndex: 0, yAxisIndex: item.yAxisIndex ?? 0 };
+        if (!item.recordNumbers || (item.yAxisIndex ?? 0) !== gridIndex) continue;
         const [x, y] = chart.convertFromPixel(axes, mouse);
         const [xAtNextPixel, yAtNextPixel] = chart.convertFromPixel(axes, [mouse[0] + 1, mouse[1] + 1]);
         const dx = Math.abs(xAtNextPixel - x);
@@ -151,16 +156,35 @@ export function EcLineChart({
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
+    const xAxis: echarts.XAXisComponentOption = {
+      type: "value", scale: true,
+      ...(y2Name ? sharedXBounds(series, xMinInterval) : paddedValueBounds(xMinInterval)),
+      minInterval: xMinInterval, name: xName, nameLocation: "middle", nameGap: 26,
+      nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
+      axisLine: { onZero: false, lineStyle: { color: cssVar("--plot-axis") } },
+      axisTick: { show: false },
+      axisLabel: {
+        color: cssVar("--text-secondary"), fontSize: 10, showMinLabel: false, showMaxLabel: false,
+        ...(formatX ? { formatter: formatX } : {}),
+      },
+      splitLine: { show: false },
+    };
+    const top = series.length > 1 ? 48 : 28;
+    const sides = { left: 64, right: 64, outerBoundsMode: "none" as const };
     chart.setOption(
       {
         animation: false,
         backgroundColor: "transparent",
-        grid: { top: series.length > 1 ? 48 : 28, bottom: 40, left: 64, right: y2Name ? 64 : 24 },
+        grid: y2Name ? [
+          { ...sides, top: "54%", bottom: 40 },
+          { ...sides, top, bottom: "52%" },
+        ] : { top, bottom: 40, left: 64, right: 64 },
+        axisPointer: y2Name ? { link: [{ xAxisIndex: [0, 1] }] } : undefined,
         legend: {
           show: series.length > 1,
           type: "scroll" as const,
-          left: 36,
-          right: 20,
+          left: "center",
+          width: "90%",
           top: 0,
           itemWidth: 14,
           itemHeight: 8,
@@ -182,32 +206,17 @@ export function EcLineChart({
         // (见下方 zr dblclick)。filterMode none —— 缩放一条轴不引起
         // 另一条轴按可见数据重算范围,横纵都保持手调值。
         dataZoom: [
-          { type: "inside", xAxisIndex: 0, filterMode: "none" },
+          { type: "inside", xAxisIndex: y2Name ? [0, 1] : 0, filterMode: "none" },
           { type: "inside", yAxisIndex: 0, filterMode: "none" },
+          ...(y2Name ? [{ type: "inside", yAxisIndex: 1, filterMode: "none" }] : []),
         ],
-        xAxis: {
-          type: "value",
-          // scale:true 不强制含 0:电压/圈数轴从数据范围起,
-          // 否则横轴总是从 0 开始(与 y 轴行为一致)。
-          scale: true,
-          minInterval: xMinInterval,
-          name: xName,
-          nameLocation: "middle",
-          nameGap: 26,
-          nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
-          axisLine: { lineStyle: { color: cssVar("--plot-axis") } },
-          axisTick: { show: false },
-          axisLabel: {
-            color: cssVar("--text-secondary"), fontSize: 10,
-            ...(formatX ? { formatter: formatX } : {}),
-          },
-          splitLine: { show: false },
-        },
+        xAxis: y2Name ? [xAxis, { ...xAxis, gridIndex: 1, show: false }] : xAxis,
         yAxis: [
           {
             type: "value",
             scale: true,
             name: y1Name,
+            ...(y2Name ? { nameLocation: "middle", nameGap: 40, splitNumber: 3 } : {}),
             nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
             axisLine: { show: false },
             axisTick: { show: false },
@@ -223,11 +232,11 @@ export function EcLineChart({
                 {
                   type: "value" as const,
                   scale: true,
-                  name: y2Name,
+                  gridIndex: 1, name: y2Name, nameLocation: "middle", nameGap: 40, splitNumber: 3,
                   nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
                   axisLine: { show: false },
                   axisTick: { show: false },
-                  splitLine: { show: false },
+                  splitLine: { lineStyle: { color: cssVar("--divider") } },
                   axisLabel: {
                     color: cssVar("--text-secondary"),
                     fontSize: 10,
@@ -262,7 +271,9 @@ export function EcLineChart({
         } : undefined;
         const common = {
           name: item.name,
+          xAxisIndex: item.yAxisIndex ?? 0,
           yAxisIndex: item.yAxisIndex ?? 0,
+          clip: true,
           data: item.data,
           symbol: item.hollow ? "emptyCircle" : item.symbol ?? "circle",
           symbolSize: item.hollow || item.data.length === 1 ? 7 : item.data.length > 1000 ? 3 : 5,
@@ -312,7 +323,30 @@ export function EcLineChart({
     <div className="relative w-full" style={{ height }}>
       <div ref={ref} className="h-full w-full" />
       {exportName && (
-        <EcChartExport chartRef={chartRef} name={exportName} metadata={figureMetadata} belowLegend={series.length > 1} />
+        <button
+          type="button"
+          title={t.plot.exportFigure}
+          onClick={() => setExportOpen(true)}
+          className={`absolute right-1 z-10 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)]/90 px-1.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] ${series.length > 1 ? "top-6" : "top-1"}`}
+        >
+          <Download size={13} />
+        </button>
+      )}
+      {exportOpen && exportName && (
+        <EcExportDialog
+          open
+          onClose={() => setExportOpen(false)}
+          name={exportName}
+          series={series}
+          mode={mode}
+          xName={xName}
+          y1Name={y1Name}
+          y2Name={y2Name}
+          y2Percent={y2Percent}
+          formatX={formatX}
+          xMinInterval={xMinInterval}
+          metadata={figureMetadata}
+        />
       )}
     </div>
   );
@@ -329,24 +363,18 @@ export function EcChartExport({ chartRef, name, metadata, belowLegend }: {
     if (!chart) return;
     const notify = useUiStore.getState().showToast;
     try {
-      const backgroundColor = cssVar("--bg-panel");
+      const option = ecSnapshotOption({ ...chart.getOption(), backgroundColor: cssVar("--bg-panel") });
+      const width = chart.getWidth();
+      const height = chart.getHeight();
       let result;
       if (format === "svg") {
-        const svgChart = echarts.init(null, undefined, {
-          renderer: "svg", ssr: true, width: chart.getWidth(), height: chart.getHeight(),
-        });
-        try {
-          svgChart.setOption({ ...chart.getOption(), backgroundColor });
-          const context = JSON.stringify(metadata ?? {}).replace(/[&<>]/g, (char) => (
-            { "&": "&amp;", "<": "&lt;", ">": "&gt;" }[char] ?? char
-          ));
-          const svg = svgChart.renderToSVGString().replace(/<svg[^>]*>/, (tag) => `${tag}\n<metadata>${context}</metadata>`);
-          result = await exportFigureSvg(name, svg);
-        } finally {
-          svgChart.dispose();
-        }
+        const context = JSON.stringify(metadata ?? {}).replace(/[&<>]/g, (char) => (
+          { "&": "&amp;", "<": "&lt;", ">": "&gt;" }[char] ?? char
+        ));
+        const svg = renderFigureSvg(option, width, height).replace(/<svg[^>]*>/, (tag) => `${tag}\n<metadata>${context}</metadata>`);
+        result = await exportFigureSvg(name, svg);
       } else {
-        result = await exportEcFigure(name, chart.getDataURL({ type: "png", pixelRatio: 2, backgroundColor }), metadata);
+        result = await exportEcFigure(name, renderFigurePng(option, width, height, 2), metadata);
       }
       if (!result.cancelled) {
         notify(result.ok ? "success" : "error", result.ok ? t.command.exportSuccess : (result.error ?? "导出失败"));

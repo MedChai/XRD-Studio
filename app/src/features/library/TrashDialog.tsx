@@ -25,13 +25,14 @@ const KIND_LABEL: Record<TrashKind, string> = {
   batches: t.trash.kindBatches,
   datasets: t.trash.kindDatasets,
   ec_cells: t.trash.kindEcCells,
+  chi_datasets: t.trash.kindChi,
 };
 
 function pathOf(item: TrashItem): string {
   const parts: string[] = [];
   if (item.projectName) parts.push(item.projectName);
   if (item.sampleName) parts.push(item.sampleName);
-  if (item.kind === "datasets" || item.kind === "ec_cells") parts.push(item.name);
+  if (item.kind === "datasets" || item.kind === "ec_cells" || item.kind === "chi_datasets") parts.push(item.name);
   return parts.join(" / ");
 }
 
@@ -246,7 +247,7 @@ export function RowMenuItems({
             onAddCex();
           }}
         >
-          添加蓝电数据
+          添加电化学数据
         </button>
       )}
       {/* 只有数据集能加入对比 —— 项目/实验/批次是容器,没有曲线可画 */}
@@ -266,7 +267,7 @@ export function RowMenuItems({
         </button>
       )}
       {/* 文件型对象才有磁盘位置。右键行与「⋯」菜单共用本组件 → 两处都有。 */}
-      {(table === "datasets" || table === "ec_cells") && (["stored", "source"] as const).map((kind) => (
+      {(table === "datasets" || table === "ec_cells" || table === "chi_datasets") && (["stored", "source"] as const).map((kind) => (
         <button
           key={kind}
           className="tr flex items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-[13px] text-[var(--text-primary)] hover:bg-[var(--hover)]"

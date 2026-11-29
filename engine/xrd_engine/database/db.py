@@ -13,11 +13,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # 从 v2 → v3 的增量迁移(向后兼容,已存在的库只加列不重建表)。
 # (schema_version, table, column, ddl) —— ddl 执行前会先判列是否存在。
 _MIGRATIONS: tuple[tuple[int, str, str, str], ...] = (
+    # v12:CHI 数据挂进实验树后需要回收站与重命名。SQLite 的 ADD COLUMN
+    # 不接受 datetime('now') 这类非常量默认值,updated_at 只能可空。
+    (12, "chi_datasets", "deleted_at", "ALTER TABLE chi_datasets ADD COLUMN deleted_at TEXT"),
+    (12, "chi_datasets", "updated_at", "ALTER TABLE chi_datasets ADD COLUMN updated_at TEXT"),
     (10, "samples", "storage_folder", "ALTER TABLE samples ADD COLUMN storage_folder TEXT"),
     (9, "projects", "storage_folder", "ALTER TABLE projects ADD COLUMN storage_folder TEXT"),
     (8, "analyses", "peaks_pipeline_hash", "ALTER TABLE analyses ADD COLUMN peaks_pipeline_hash TEXT"),
@@ -59,11 +63,14 @@ _MIGRATIONS: tuple[tuple[int, str, str, str], ...] = (
 # `python -O` 会移除 assert,那时非法表名会直接拼进 SQL,变成注入面;
 # 而且 assert 抛的 AssertionError 会被 api 层兜底成"引擎内部错误",
 # 用户看不到人话。这里用真异常,由调用方翻译成中文提示。
-ALLOWED_TABLES = ("projects", "samples", "datasets", "batches", "ec_cells")
+ALLOWED_TABLES = ("projects", "samples", "datasets", "batches", "ec_cells", "chi_datasets")
 
 # 可删除对象的层级(浅 → 深),purge 必须按此顺序深度优先处理
-# ec_cells 与 datasets 同层:都直接挂在 sample 下,互不为父子。
-_TABLE_DEPTH = {"projects": 0, "samples": 1, "batches": 2, "datasets": 3, "ec_cells": 3}
+# ec_cells / chi_datasets 与 datasets 同层:都直接挂在 sample 下,互不为父子。
+_TABLE_DEPTH = {
+    "projects": 0, "samples": 1, "batches": 2,
+    "datasets": 3, "ec_cells": 3, "chi_datasets": 3,
+}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -271,7 +278,9 @@ CREATE TABLE IF NOT EXISTS chi_datasets (
     stored_path TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     point_count INTEGER NOT NULL,
-    fit_json TEXT
+    fit_json TEXT,
+    updated_at TEXT,
+    deleted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_chi_sample_hash ON chi_datasets(sample_id, sha256);
 """
@@ -404,6 +413,8 @@ class Database:
                       ) AS dataset_count,
                       (SELECT COUNT(*) FROM ec_cells e
                        WHERE e.sample_id = s.id AND e.deleted_at IS NULL AND e.format = 'cex'
+                      ) + (SELECT COUNT(*) FROM chi_datasets h
+                       WHERE h.sample_id = s.id AND h.deleted_at IS NULL
                       ) AS electrochem_count
                FROM samples s
                JOIN projects p ON s.project_id = p.id
@@ -472,7 +483,9 @@ class Database:
     def descendant_dataset_count(self, table: str, row_id: int) -> int:
         """隐式随该行一起下线的 dataset 数量,用于给用户一个量级提示。"""
         self._check_table(table)
-        if table == "datasets":
+        # 电化学对象不含 dataset。此前 ec_cells 掉进末尾的 projects 分支,
+        # 把电池 id 当项目 id 统计,删除提示会出现不相干的数量。
+        if table in ("datasets", "ec_cells", "chi_datasets"):
             return 0
         if table == "batches":
             sql = """SELECT COUNT(*) AS n FROM datasets
@@ -522,6 +535,15 @@ class Database:
                JOIN samples s ON c.sample_id = s.id
                JOIN projects p ON s.project_id = p.id
                WHERE c.deleted_at IS NOT NULL
+               UNION ALL
+               SELECT 'chi_datasets' AS kind, h.id AS id, h.name AS name,
+                      h.deleted_at AS deleted_at,
+                      p.name AS project_name, s.name AS sample_name,
+                      h.stored_path AS stored_path, 0 AS child_count
+               FROM chi_datasets h
+               JOIN samples s ON h.sample_id = s.id
+               JOIN projects p ON s.project_id = p.id
+               WHERE h.deleted_at IS NOT NULL
                UNION ALL
                SELECT 'batches' AS kind, b.id AS id, b.name AS name,
                       b.deleted_at AS deleted_at,
@@ -574,6 +596,10 @@ class Database:
             return self.query_all(
                 "SELECT id, stored_path FROM ec_cells WHERE id = ?", (row_id,)
             )
+        if table == "chi_datasets":
+            return self.query_all(
+                "SELECT id, stored_path FROM chi_datasets WHERE id = ?", (row_id,)
+            )
         if table == "batches":
             return self.query_all(
                 "SELECT id, stored_path FROM datasets WHERE batch_id = ?", (row_id,)
@@ -599,6 +625,16 @@ class Database:
         self.execute("DELETE FROM ec_analyses WHERE cell_id = ?", (cell_id,))
         self.execute("DELETE FROM ec_cycles WHERE cell_id = ?", (cell_id,))
         self.execute("DELETE FROM ec_cells WHERE id = ?", (cell_id,))
+        return [row["stored_path"]]
+
+    def purge_chi_dataset(self, chi_id: int) -> list[str]:
+        """永久删除一条 CHI 数据,返回 stored_path 列表(拟合结果在同一行内)。"""
+        row = self.query_one(
+            "SELECT stored_path FROM chi_datasets WHERE id = ?", (chi_id,)
+        )
+        if row is None:
+            return []
+        self.execute("DELETE FROM chi_datasets WHERE id = ?", (chi_id,))
         return [row["stored_path"]]
 
     def purge_dataset(self, dataset_id: int) -> str | None:
@@ -656,9 +692,15 @@ class Database:
             )
         ]:
             paths.extend(self.purge_ec_cell(cell_id))
-        paths.extend(r["stored_path"] for r in self.query_all(
-            "SELECT stored_path FROM chi_datasets WHERE sample_id = ?", (sample_id,)
-        ))
+        # 显式删除而不依赖 ON DELETE CASCADE:旧库建表时外键子句可能不同,
+        # 且显式删除与 ec_cells 的处理方式一致。
+        for chi_id in [
+            r["id"]
+            for r in self.query_all(
+                "SELECT id FROM chi_datasets WHERE sample_id = ?", (sample_id,)
+            )
+        ]:
+            paths.extend(self.purge_chi_dataset(chi_id))
         # datasets 清完后 batches 已无引用者,但外键仍在,必须先删
         self.execute("DELETE FROM batches WHERE sample_id = ?", (sample_id,))
         self.execute("DELETE FROM samples WHERE id = ?", (sample_id,))

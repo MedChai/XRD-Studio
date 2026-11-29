@@ -106,6 +106,8 @@ function makeStore() {
   };
   const mod = loadSource("stores/index.ts", {
     "../services/engine": { engineCommand, DISPLAY_MAX_POINTS: 100 },
+    "../services/figure": loadSource("services/figure.ts", {}, window),
+    "../services/coords": loadSource("services/coords.ts", {}, window),
     "../i18n": { t: {} },
   }, window);
   return {
@@ -181,4 +183,94 @@ test("native d-axis zoom bounds round-trip in each display view", () => {
     const native = orderedRange(...range.map((v) => fromDisplayX(v, view, "d", 1.789)));
     assert.ok(Math.abs(native[0] - 1.2) < 1e-9 && Math.abs(native[1] - 4.8) < 1e-9);
   }
+});
+
+function loadPublication() {
+  return loadSource("features/plot/publication.ts", {
+    "../../services/coords": loadSource("services/coords.ts", {}, {}),
+    "../../services/figure": loadSource("services/figure.ts", {}, {}),
+    "./axisBounds": loadSource("features/plot/axisBounds.ts", {}, {}),
+    "./publicationLabels": loadSource("features/plot/publicationLabels.ts", {}, {}),
+  }, {});
+}
+
+test("cycle publication exports keep equal plot gutters, the real x extent, and marker shapes", () => {
+  const { buildEcFigure, renderFigureSvg } = loadPublication();
+  const figure = buildEcFigure({
+    title: "Cycle test", size: "single", font: "times",
+    x: { name: "循环序号", minInterval: 1 }, y: { name: "capacity" },
+    series: [{ name: "capacity", data: [[1, 2000], [210, 1891]], scatter: true, symbol: "diamond" }],
+  });
+  const { option, width, height } = figure;
+  const axis = option.xAxis;
+  const dataDomain = { min: 1, max: 210 };
+  const min = axis.min(dataDomain);
+  const max = axis.max(dataDomain);
+  assert.ok(Math.abs((1 - min) - (max - 210)) < 1e-9);
+  assert.ok(max > 210 && max < 220);
+  assert.equal(axis.minInterval, 1);
+  assert.equal(option.series[0].symbol, "diamond");
+  const svg = renderFigureSvg(option, width, height);
+  const frame = svg.match(/<path d="M([\d.]+) [\d.]+l([\d.]+) 0l0 [\d.]+l-[\d.]+ 0Z"[^>]*stroke="#111111"/);
+  assert.ok(frame, "SVG should contain the publication frame");
+  assert.ok(Math.abs(2 * Number(frame[1]) + Number(frame[2]) - width) < 1, "the frame is centered");
+  assert.doesNotMatch(svg, />250<\/text>/);
+});
+
+test("cycle exports keep efficiency above capacity and share cycle positions across missing readings", () => {
+  const { buildEcFigure, renderFigureSvg } = loadPublication();
+  const echarts = require("echarts");
+  for (const size of ["single", "double"]) {
+    for (const first of [1, 5, 210]) {
+      const { option, width, height } = buildEcFigure({
+        title: "Cycle test", size, font: "times",
+        x: { name: "循环序号", minInterval: 1 }, y: { name: "比容量 (mAh/g)" }, y2: { name: "库仑效率 (%)" },
+        series: [
+          { name: "充电", data: [[first, 81], [210, 35]], scatter: true },
+          { name: "库仑效率", yAxisIndex: 1, data: [[first, 100], [210, null]] },
+        ],
+      });
+      const chart = echarts.init(null, undefined, { renderer: "svg", ssr: true, width, height });
+      try {
+        chart.setOption(option);
+        const pixel = (seriesIndex, x, y) => chart.convertToPixel({ seriesIndex }, [x, y]);
+        assert.equal(pixel(0, first, 81)[0], pixel(1, first, 100)[0]);
+        assert.equal(pixel(0, 210, 35)[0], pixel(1, 210, 100)[0]);
+        assert.ok(pixel(0, first, 81)[1] > pixel(1, first, 100)[1]);
+        const svg = renderFigureSvg(option, width, height);
+        assert.match(svg, /Coulombic Efficiency \(%\)/);
+        assert.match(svg, /Specific Capacity \(mAh\/g\)/);
+      } finally { chart.dispose(); }
+    }
+  }
+});
+
+test("electrochemistry snapshots render 8.5 pt axis titles and preserve the original chart", () => {
+  const { buildEcFigure, ecSnapshotOption, renderFigureSvg } = loadPublication();
+  const { option: publication } = buildEcFigure({
+    title: "Reference", size: "single", font: "times", series: [],
+    x: { name: "频率 (Hz)" }, y: { name: "|Z| (Ω)" },
+  });
+  const source = {
+    animation: false, grid: { left: 70, right: 70 },
+    legend: { data: ["reference trace"] },
+    xAxis: { type: "log", name: "频率 (Hz)", nameLocation: "middle", nameGap: 28, nameTextStyle: { fontSize: 12 } },
+    yAxis: [{ type: "value", name: "|Z| (Ω)", nameLocation: "middle", nameGap: 48 }],
+    series: [{ type: "line", name: "reference trace", data: [[1, 2], [50, 40]] }],
+  };
+  const option = ecSnapshotOption(source);
+  assert.equal(publication.xAxis.nameTextStyle.fontSize, 8.5 * 96 / 72);
+  assert.ok(publication.xAxis.nameGap < 3 * 96 / 72);
+  assert.equal(option.xAxis.nameGap, publication.xAxis.nameGap);
+  assert.equal(option.yAxis[0].nameGap, publication.yAxis.nameGap);
+  assert.equal(source.xAxis.nameGap, 28);
+  assert.equal(source.xAxis.nameTextStyle.fontSize, 12);
+  assert.equal(source.yAxis[0].nameGap, 48);
+  const svg = renderFigureSvg(option, 400, 300);
+  assert.match(svg, /reference trace/);
+  const titles = [...svg.matchAll(/<text\b[^>]*font-size:([\d.]+)px[^>]*font-weight:bold[^>]*>[^<]+<\/text>/g)];
+  assert.equal(titles.filter(([, size]) => Math.abs(Number(size) - 8.5 * 96 / 72) < 1e-6).length, 2);
+  const previous = renderFigureSvg(source, 400, 300);
+  const titleY = (output, title) => Number(output.match(new RegExp(`transform="translate\\([\\d.]+ ([\\d.]+)\\)"[^>]*>${title}<`))?.[1]);
+  assert.ok(titleY(svg, "Frequency \\(Hz\\)") < titleY(previous, "频率 \\(Hz\\)"), "the x title moves closer to the plot");
 });

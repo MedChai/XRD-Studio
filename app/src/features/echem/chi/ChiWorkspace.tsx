@@ -1,144 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, FileDown, FolderOpen, Plus } from "lucide-react";
+/** 电化学工作区里的辰华 CV/EIS 文档视图:CV 选段与叠加对比,EIS 等效电路拟合。
+ *  文档来自 useChiSession;标签栏、空状态由统一的电化学工作区(CexWorkspace)负责。 */
+import { useMemo, useState } from "react";
+import { FileDown, Plus } from "lucide-react";
 import { Button } from "../../../components/controls";
-import { useProjectStore, useUiStore } from "../../../stores";
+import { useSelectionStore, useUiStore } from "../../../stores";
+import { chiArchiveItem, useEcArchive } from "../EcArchiveDialog";
 import { ChiChart, eisTraces, type Trace, type View } from "./ChiChart";
 import {
-  chiCommand, isDesktop, numberLabel, type ChiFile, type ChiFit, type ChiList, type ChiSummary,
-  type CvFile, type EisFile, type FitModel, type ImportResult, type Technique, type Weighting,
+  chiCommand, errorText, numberLabel,
+  type ChiFile, type ChiFit, type CvFile, type EisFile, type FitModel, type Weighting,
 } from "./model";
+import { afterFitSaved, useChiSession } from "./session";
 import "./chi.css";
 
-const models: Record<FitModel, string> = { cpe: "", cpe2: "", warburg: "" };
 const modelNames: Record<FitModel, string> = { cpe: "单支路", cpe2: "双支路", warburg: "单支路 + 扩散" };
-const fileFilters: ("all" | Technique)[] = ["all", "CV", "EIS"];
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-export function ChiWorkspace() {
-  const projectId = useProjectStore((s) => s.currentProjectId);
-  return <Workspace key={projectId ?? "unassigned"} projectId={projectId} />;
-}
-
-function Workspace({ projectId }: { projectId: number | null }) {
-  const samples = useProjectStore((s) => s.samples);
+export function ChiDocumentView({ file }: { file: ChiFile }) {
   const toast = useUiStore((s) => s.showToast);
-  const [archiveTo, setArchiveTo] = useState<number | null>(null);
-  const [list, setList] = useState<ChiList>({ files: [], models });
-  const [filter, setFilter] = useState<(typeof fileFilters)[number]>("all");
-  const [selected, setSelected] = useState<number | null>(null);
-  const [file, setFile] = useState<ChiFile | null>(null);
-  const [loading, setLoading] = useState(isDesktop);
-  const [busy, setBusy] = useState(false);
-  const [dropping, setDropping] = useState(false);
-  const [importResult, setImportResult] = useState<ImportResult | null>(null);
-  const [error, setError] = useState("");
-  const importing = useRef(false);
-  const disposed = useRef(false);
-
-  useEffect(() => {
-    disposed.current = false;
-    return () => { disposed.current = true; };
-  }, []);
-
-  const reload = useCallback(async (preferred?: number) => {
-    const next = await chiCommand<ChiList>("list", { project_id: projectId });
-    if (disposed.current) return;
-    setList(next);
-    setSelected((current) => {
-      const id = preferred ?? current;
-      return next.files.some((item) => item.id === id) ? id : next.files[0]?.id ?? null;
-    });
-  }, [projectId]);
-
-  useEffect(() => {
-    if (!isDesktop) return;
-    void reload().catch((cause) => setError(errorText(cause))).finally(() => setLoading(false));
-  }, [reload]);
-
-  useEffect(() => {
-    if (selected == null) return;
-    let cancelled = false;
-    void chiCommand<ChiFile>("open", { id: selected }).then(
-      (next) => { if (!cancelled) setFile(next); },
-      (cause) => { if (!cancelled) setError(errorText(cause)); },
-    );
-    return () => { cancelled = true; };
-  }, [selected]);
-
-  const importFiles = useCallback(async (paths: string[]) => {
-    if (!paths.length || importing.current || disposed.current) return;
-    importing.current = true;
-    setBusy(true);
-    setError("");
-    setImportResult(null);
-    try {
-      const next = await chiCommand<ImportResult>("import", { paths, sample_id: archiveTo });
-      if (disposed.current) return;
-      setImportResult(next);
-      setFilter("all");
-      await reload(next.imported[0]?.id ?? next.duplicates[0]?.id);
-      if (!next.imported.length && !next.duplicates.length && !next.failures.length) {
-        setError("文件夹中没有 TXT 或 CSV 文件");
-      }
-    } catch (cause) {
-      if (!disposed.current) setError(errorText(cause));
-    } finally {
-      importing.current = false;
-      if (!disposed.current) setBusy(false);
-    }
-  }, [archiveTo, reload]);
-
-  const choose = useCallback(async (directory = false) => {
-    if (!isDesktop || importing.current) return;
-    try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const paths = await open(directory ? { multiple: false, directory: true, title: "选择 CHI 数据文件夹" } : {
-        multiple: true, directory: false, title: "选择 CHI 的 CV 或 EIS 文本数据",
-        filters: [{ name: "CHI 文本导出", extensions: ["txt", "csv"] }],
-      });
-      if (paths != null) await importFiles(typeof paths === "string" ? [paths] : paths);
-    } catch (cause) {
-      setError(errorText(cause));
-    }
-  }, [importFiles]);
-
-  useEffect(() => {
-    if (!isDesktop) return;
-    let cancelled = false;
-    let detach: (() => void) | undefined;
-    void import("@tauri-apps/api/webview").then(async ({ getCurrentWebview }) => {
-      if (cancelled) return;
-      const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
-        const { payload } = event;
-        if (payload.type === "enter" || payload.type === "over") setDropping(true);
-        else {
-          setDropping(false);
-          if (payload.type === "drop") void importFiles(payload.paths);
-        }
-      });
-      if (cancelled) unlisten();
-      else detach = unlisten;
-    }).catch((cause) => { if (!cancelled) setError(errorText(cause)); });
-    const onKey = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && ["i", "o"].includes(event.key.toLowerCase())) {
-        event.preventDefault();
-        void choose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      cancelled = true;
-      detach?.();
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [choose, importFiles]);
+  const sampleId = useSelectionStore((s) => s.sampleId);
+  const setFit = useChiSession((s) => s.setFit);
 
   async function exportCsv() {
-    if (file?.id !== selected || !file) return;
     try {
       const { save } = await import("@tauri-apps/plugin-dialog");
       const path = await save({
-        defaultPath: file.name.replace(/\.[^.]+$/, "") + "_data.csv",
+        defaultPath: file.filename.replace(/\.[^.]+$/, "") + "_data.csv",
         filters: [{ name: "CSV", extensions: ["csv"] }],
       });
       if (!path) return;
@@ -149,90 +35,38 @@ function Workspace({ projectId }: { projectId: number | null }) {
     }
   }
 
-  const filtered = list.files.filter((item) => filter === "all" || item.kind === filter);
-  const current = file?.id === selected ? file : null;
-  const select = (id: number) => {
-    setError("");
-    setSelected(id);
-  };
-
+  const place = file.sampleName
+    ? [file.projectName, file.sampleName].filter(Boolean).join(" / ")
+    : "未添加到样品";
   return (
-    <main className="chi-workspace">
-      <header className="chi-toolbar">
-        <div>
-          <h1>电化学工作站</h1>
-          <span>辰华 CHI760E</span>
-        </div>
-        <div className="chi-actions">
-          <label>导入位置
-            <select value={archiveTo ?? ""} onChange={(event) => setArchiveTo(Number(event.target.value) || null)}>
-              <option value="">工作站数据</option>
-              {samples.filter((sample) => sample.project_id === projectId).map((sample) =>
-                <option key={sample.id} value={sample.id}>{sample.name}</option>)}
-            </select>
-          </label>
-          <Button disabled={busy || !isDesktop} onClick={() => void choose(true)}><FolderOpen size={14} /> 导入文件夹</Button>
-          <Button kind="primary" disabled={busy || !isDesktop} onClick={() => void choose()}><Plus size={15} /> 导入文件</Button>
-        </div>
-      </header>
-      <div className="chi-body">
-        <aside className="chi-files" aria-label="工作站文件">
-          <div className="chi-files-heading"><h2>测量数据</h2><span>{list.files.length}</span></div>
-          <div className="chi-tabs chi-filters" aria-label="实验类型">
-            {fileFilters.map((value) => <button key={value} type="button" aria-pressed={filter === value} onClick={() => {
-              setFilter(value);
-              const group = list.files.filter((item) => value === "all" || item.kind === value);
-              if (!group.length) setSelected(null);
-              else if (!group.some((item) => item.id === selected)) select(group[0].id);
-            }}>{value === "all" ? "全部" : value}</button>)}
+    <div className="chi-workspace">
+      <div className="chi-main">
+        <header className="chi-document">
+          <div>
+            <h2 title={file.path}>{file.name}</h2>
+            <p>
+              {file.kind === "CV" ? "循环伏安" : "交流阻抗"} <span>·</span> {place}
+              <span>·</span> {file.pointCount.toLocaleString()} 个实测点
+            </p>
           </div>
-          <div className="chi-file-list">
-            {filtered.map((item) =>
-              <button key={item.id} type="button" className="chi-file" aria-pressed={selected === item.id}
-                onClick={() => select(item.id)} title={`${item.folder} / ${item.name}`}>
-                <span className={`chi-file-kind ${item.kind.toLowerCase()}`}>{item.kind}</span>
-                <span className="chi-file-name"><strong>{item.name}</strong><small>{item.sampleName ?? item.folder}</small></span>
-              </button>,
+          <div className="flex shrink-0 gap-2">
+            <Button onClick={() => void exportCsv()}><FileDown size={14} /> 导出 CSV</Button>
+            {file.chiId == null && (
+              <Button kind="primary" onClick={() =>
+                useEcArchive.getState().open({ items: [chiArchiveItem(file)], sampleId })}>
+                <Plus size={14} /> 添加到样品
+              </Button>
             )}
-            {!filtered.length && <p>{loading ? "正在载入…" : "这个分类暂无数据"}</p>}
           </div>
-          {importResult && (
-            <div className="chi-import-result" role="status">
-              导入 {importResult.imported.length} 项，重复 {importResult.duplicates.length} 项
-              {!!importResult.failures.length && <details>
-                <summary>{importResult.failures.length} 项无法导入</summary>
-                {importResult.failures.map((failure, index) => <p key={index}>{failure.name} · {failure.reason}</p>)}
-              </details>}
-            </div>
-          )}
-        </aside>
-        <div className="chi-main">
-          {error && <p className="chi-error" role="alert">{error}</p>}
-          {current ? <>
-            <header className="chi-document">
-              <div>
-                <h2 title={current.name}>{current.name}</h2>
-                <p>{current.sampleName ?? current.folder} <span>·</span> {current.pointCount.toLocaleString()} 个实测点</p>
-              </div>
-              <Button onClick={() => void exportCsv()}><FileDown size={14} /> 导出 CSV</Button>
-            </header>
-            {current.kind === "CV"
-              ? <CvView key={current.id} file={current} files={list.files} />
-              : <EisView key={current.id} file={current} modelLabels={list.models}
-                  onFit={(fit) => setFile((previous) => previous?.id === current.id && previous.kind === "EIS"
-                    ? { ...previous, fit } : previous)} />}
-          </> : (
-            <div className="chi-empty">
-              <Activity size={44} strokeWidth={1.3} />
-              <h2>{busy ? "正在导入测量数据…" : selected != null && !error ? "正在读取测量数据…" : "打开 CV 或 EIS 数据"}</h2>
-              <p>{isDesktop ? "选择辰华导出的 TXT、CSV，或把文件拖到这里。" : "请在 Windows 桌面版打开工作站数据。"}</p>
-              <Button kind="primary" disabled={busy || !isDesktop} onClick={() => void choose()}><Plus size={15} /> 导入文件</Button>
-            </div>
-          )}
-        </div>
+        </header>
+        {file.kind === "CV"
+          ? <CvView key={file.id} file={file} />
+          : <EisView key={file.id} file={file} onFit={(fit) => {
+              setFit(file.id, fit);
+              if (fit.saved) afterFitSaved();
+            }} />}
       </div>
-      {dropping && <div className="chi-drop">松开以导入工作站数据</div>}
-    </main>
+    </div>
   );
 }
 
@@ -259,22 +93,13 @@ function FileInformation({ file }: { file: ChiFile }) {
   );
 }
 
-function CvView({ file, files }: { file: CvFile; files: ChiSummary[] }) {
+function CvView({ file }: { file: CvFile }) {
   const [segments, setSegments] = useState<number[]>([]);
-  const [comparison, setComparison] = useState<number | null>(null);
-  const [other, setOther] = useState<CvFile | null>(null);
-  const [compareError, setCompareError] = useState("");
-  const candidates = files.filter((item) => item.id !== file.id && item.kind === "CV");
-
-  useEffect(() => {
-    if (comparison == null) return;
-    let cancelled = false;
-    void chiCommand<CvFile>("open", { id: comparison }).then(
-      (next) => { if (!cancelled) setOther(next); },
-      (cause) => { if (!cancelled) setCompareError(errorText(cause)); },
-    );
-    return () => { cancelled = true; };
-  }, [comparison]);
+  const [comparison, setComparison] = useState<string | null>(null);
+  const documents = useChiSession((s) => s.documents);
+  // 叠加对比只在已打开的 CV 之间选,不再额外读文件
+  const candidates = documents.filter((item): item is CvFile => item.kind === "CV" && item.id !== file.id);
+  const other = candidates.find((item) => item.id === comparison) ?? null;
 
   const traces = useMemo<Trace[]>(() => {
     const scale = ([potential, current]: [number, number]): [number, number] => [potential, current * 1_000];
@@ -285,9 +110,9 @@ function CvView({ file, files }: { file: CvFile; files: ChiSummary[] }) {
           data: file.points.slice(file.segments[index].start, file.segments[index].end).map(scale),
         }))
       : [{ name: file.name, color: "--chi-raw", data: file.points.map(scale) }];
-    if (other && other.id === comparison) primary.push({ name: other.name, color: "--chi-compare", data: other.points.map(scale) });
+    if (other) primary.push({ name: other.name, color: "--chi-compare", data: other.points.map(scale) });
     return primary;
-  }, [segments, file, comparison, other]);
+  }, [segments, file, other]);
 
   return (
     <div className="chi-analysis">
@@ -309,16 +134,14 @@ function CvView({ file, files }: { file: CvFile; files: ChiSummary[] }) {
               {i + 1} {direction > 0 ? "正扫" : direction < 0 ? "反扫" : "恒电位"}
             </button>)}
           </div>
-          {!!candidates.length && <label className="chi-field">叠加对比
-            <select value={comparison ?? ""} onChange={(event) => {
-              setCompareError("");
-              setComparison(Number(event.target.value) || null);
-            }}>
+          {candidates.length ? <label className="chi-field">叠加对比
+            <select value={comparison ?? ""} onChange={(event) => setComparison(event.target.value || null)}>
               <option value="">选择另一条 CV</option>
-              {candidates.map((item) => <option value={item.id} key={item.id}>{item.folder} / {item.name}</option>)}
+              {candidates.map((item) => <option value={item.id} key={item.id}>
+                {item.sampleName ? item.sampleName + " / " : ""}{item.name}
+              </option>)}
             </select>
-          </label>}
-          {compareError && <p className="chi-warning">{compareError}</p>}
+          </label> : <p className="chi-field">再打开一条 CV 即可叠加对比</p>}
         </section>
         <FileInformation file={file} />
       </aside>
@@ -326,9 +149,7 @@ function CvView({ file, files }: { file: CvFile; files: ChiSummary[] }) {
   );
 }
 
-function EisView({ file, modelLabels, onFit }: {
-  file: EisFile; modelLabels: Record<FitModel, string>; onFit: (fit: ChiFit) => void;
-}) {
+function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void }) {
   const frequencyLimits = file.points.reduce<[number, number]>(([min, max], [f]) => [Math.min(min, f), Math.max(max, f)], [Infinity, 0]);
   const [view, setView] = useState<View>("nyquist");
   const [rawVisible, setRawVisible] = useState(true);
@@ -394,7 +215,7 @@ function EisView({ file, modelLabels, onFit }: {
               {(Object.keys(modelNames) as FitModel[]).map((key) => <option value={key} key={key}>{modelNames[key]}</option>)}
             </select>
           </label>
-          <div className="chi-circuit">{modelLabels[model]}</div>
+          <div className="chi-circuit">{file.models[model]}</div>
           <div className="chi-range">
             <label className="chi-field">最低频率 (Hz)
               <input type="number" step="any" value={lower} disabled={busy} onChange={(event) => setLower(event.target.value)} />
@@ -432,6 +253,7 @@ function EisView({ file, modelLabels, onFit }: {
             {fit.parameters.map(({ name, value, unit }) => <div key={name}><dt>{name}</dt><dd>{numberLabel(value)} {unit}</dd></div>)}
           </dl>
           {fit.warnings.map((warning) => <p className="chi-warning" key={warning}>{warning}</p>)}
+          {file.chiId == null && <p>未添加到样品：拟合结果只在本次打开期间保留。</p>}
         </section>}
         <FileInformation file={file} />
       </aside>

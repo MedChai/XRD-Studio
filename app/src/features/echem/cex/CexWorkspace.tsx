@@ -1,21 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
-import { ArrowLeft, BatteryCharging, Download, FolderOpen, Info, Layers, X } from "lucide-react";
+import { Activity, BatteryCharging, Download, FolderOpen, Info, Layers, X } from "lucide-react";
 import { Button } from "../../../components/controls";
 import { cn } from "../../../components/cn";
 import { COMPARE_COLORS } from "../../../services/engine";
-import { useAnalysisStore, useSelectionStore, useUiStore } from "../../../stores";
+import { useSelectionStore, useUiStore } from "../../../stores";
 import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
 import { CexDataPane, CexTable } from "./CexDataPane";
 import { CexCycleOverview } from "./CexCycleOverview";
-import { CexArchiveDialog, CexExportDialog, CexInfoDialog } from "./CexDialogs";
+import { CexExportDialog, CexInfoDialog } from "./CexDialogs";
 import { CexDqdvView } from "./CexDqdvView";
 import {
   CEX_COLUMNS, CEX_PLOTS, cexCommand, elapsed, errorText, formatValue, scaled, unitLabel,
   type CexColumn, type CexComparison, type CexDocument, type CexLocation,
   type CexPlotKind, type CexSeries, type Unit,
 } from "./model";
-import { chooseCexFiles, useCexSession } from "./session";
+import { useCexSession } from "./session";
+import { ChiDocumentView } from "../chi/ChiWorkspace";
+import { useChiSession } from "../chi/session";
+import { ChiLegacyPanel } from "../ChiLegacyPanel";
+import { cexArchiveItem, useEcArchive } from "../EcArchiveDialog";
+import { chooseEcFiles } from "../open";
 import { useCexPlot } from "./useCexPlot";
 
 const PLOT_AXES: Record<CexPlotKind, { x: string; y: string; u?: Unit; second?: string; secondUnit?: Unit }> = {
@@ -133,7 +138,6 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
   const orientation = sideBySide ? "horizontal" : "vertical";
   const layout = useDefaultLayout({ id: `xrd-cex-${orientation}`, onlySaveAfterUserInteractions: true });
   const lastSeek = useRef(0);
-  const requestArchive = useCexSession((s) => s.requestArchive);
   const current = useSelectionStore((s) => s.sampleId);
   const activeRange = dragRange ?? range;
   const selectedCycle = kind === "voltageCapacity"
@@ -208,7 +212,7 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
         <Button kind="ghost" onClick={() => setInfoOpen(true)}><Info size={14} />工作信息</Button>
         <Button kind="ghost" onClick={() => setExportOpen(true)}><Download size={14} />导出数据</Button>
         {doc.cellId == null && (
-          <Button kind="primary" onClick={() => requestArchive({ ids: [doc.id], sampleId: current })}>
+          <Button kind="primary" onClick={() => useEcArchive.getState().open({ items: [cexArchiveItem(doc)], sampleId: current })}>
             添加到样品
           </Button>
         )}
@@ -417,65 +421,90 @@ export function CexWorkspace() {
   const active = useCexSession((s) => s.active);
   const comparing = useCexSession((s) => s.comparing);
   const pending = useCexSession((s) => s.pending);
-  const archive = useCexSession((s) => s.archive);
-  const requestArchive = useCexSession((s) => s.requestArchive);
   const select = useCexSession((s) => s.select);
   const compare = useCexSession((s) => s.compare);
   const close = useCexSession((s) => s.close);
+  const chiDocs = useChiSession((s) => s.documents);
+  const chiActive = useChiSession((s) => s.active);
+  const chiPending = useChiSession((s) => s.pending);
+  const selectChi = useChiSession((s) => s.select);
+  const closeChi = useChiSession((s) => s.close);
+  const showingCex = useSelectionStore((s) => s.ecDocKind) === "cex";
   const doc = docs.find((item) => item.id === active);
+  const chiDoc = showingCex ? undefined : chiDocs.find((item) => item.id === chiActive);
+  const opening = pending + chiPending > 0;
+  const tabClass = (current: boolean) => cn(
+    "flex shrink-0 items-center rounded-[var(--radius-control)] border border-transparent",
+    current && "border-[var(--divider)] bg-[var(--selected)]",
+  );
+
+  const empty = (
+    <div className="flex flex-1 flex-col items-center justify-center gap-3 overflow-y-auto p-4 text-center text-[var(--text-secondary)]">
+      <Activity size={26} />
+      <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">电化学数据</h2>
+      <p className="text-[12px]">蓝电 .cex 充放电数据，辰华 CV / EIS 文本（.txt / .csv）</p>
+      <Button kind="primary" disabled={opening} onClick={() => void chooseEcFiles()}>
+        <FolderOpen size={14} />打开电化学数据
+      </Button>
+      <ChiLegacyPanel />
+    </div>
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex min-w-0 items-center gap-2 border-b border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 py-1.5">
-        <Button kind="ghost" title="返回谱图" onClick={() =>
-          useSelectionStore.getState().selectDataset(null, useAnalysisStore.getState().loadedDatasetId)}>
-          <ArrowLeft size={14} />谱图
-        </Button>
-        <nav aria-label="已打开的蓝电文件" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
-          {docs.map((item) => (
-            <div key={item.id} className={cn("flex shrink-0 items-center rounded-[var(--radius-control)] border border-transparent",
-              item.id === active && !comparing && "border-[var(--divider)] bg-[var(--selected)]")}>
-              <button className="flex max-w-42 items-center gap-1.5 py-1 pl-2 pr-1 text-[12px]"
-                aria-current={item.id === active && !comparing ? "page" : undefined}
-                onClick={() => { setDqdvOpen(false); select(item.id); }} title={item.path}>
-                <BatteryCharging size={13} className="shrink-0" />
-                <span className="truncate">{item.filename}</span>
-              </button>
-              <button className="m-0.5 rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--hover)]"
-                aria-label={"关闭 " + item.filename} onClick={() => close(item.id)}><X size={12} /></button>
-            </div>
-          ))}
+        <nav aria-label="已打开的电化学数据" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
+          {docs.map((item) => {
+            const current = showingCex && item.id === active && !comparing;
+            return (
+              <div key={item.id} className={tabClass(current)}>
+                <button className="flex max-w-42 items-center gap-1.5 py-1 pl-2 pr-1 text-[12px]"
+                  aria-current={current ? "page" : undefined}
+                  onClick={() => { setDqdvOpen(false); select(item.id); }} title={item.path}>
+                  <BatteryCharging size={13} className="shrink-0" />
+                  <span className="truncate">{item.filename}</span>
+                </button>
+                <button className="m-0.5 rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                  aria-label={"关闭 " + item.filename} onClick={() => close(item.id)}><X size={12} /></button>
+              </div>
+            );
+          })}
+          {chiDocs.map((item) => {
+            const current = !showingCex && item.id === chiActive;
+            return (
+              <div key={item.id} className={tabClass(current)}>
+                <button className="flex max-w-42 items-center gap-1.5 py-1 pl-2 pr-1 text-[12px]"
+                  aria-current={current ? "page" : undefined}
+                  onClick={() => { setDqdvOpen(false); selectChi(item.id); }} title={item.path}>
+                  <Activity size={13} className="shrink-0" />
+                  <span className="shrink-0 text-[10px] font-semibold text-[var(--text-secondary)]">{item.kind}</span>
+                  <span className="truncate">{item.filename}</span>
+                </button>
+                <button className="m-0.5 rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                  aria-label={"关闭 " + item.filename} onClick={() => closeChi(item.id)}><X size={12} /></button>
+              </div>
+            );
+          })}
         </nav>
-        {pending > 0 && <span role="status" className="shrink-0 text-[11px] text-[var(--text-secondary)]">正在打开…</span>}
-        <Button kind={dqdvOpen && !comparing ? "primary" : "secondary"} disabled={!doc?.counts.cycles}
-          aria-pressed={dqdvOpen && !comparing} onClick={() => {
-            if (comparing && doc) select(doc.id);
-            setDqdvOpen((open) => !open || comparing);
+        {opening && <span role="status" className="shrink-0 text-[11px] text-[var(--text-secondary)]">正在打开…</span>}
+        <Button kind={dqdvOpen && !comparing && showingCex ? "primary" : "secondary"} disabled={!doc?.counts.cycles}
+          aria-pressed={dqdvOpen && !comparing && showingCex} onClick={() => {
+            const away = comparing || !showingCex;
+            if (away && doc) select(doc.id);
+            setDqdvOpen((open) => !open || away);
           }}>dQ/dV</Button>
-        <Button kind={comparing ? "primary" : "secondary"} disabled={!docs.length}
+        <Button kind={comparing && showingCex ? "primary" : "secondary"} disabled={!docs.length}
           onClick={() => { setDqdvOpen(false); compare(); }}>
           <Layers size={14} />循环对比
         </Button>
       </div>
-      {comparing ? <ComparisonView docs={docs} /> : doc ? (
-        dqdvOpen && doc.counts.cycles
-          ? <CexDqdvView key={doc.id} primary={doc} docs={docs} />
-          : <CexDocumentView key={doc.id} doc={doc} />
-      ) : (
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 text-[var(--text-secondary)]">
-          <BatteryCharging size={26} />
-          <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">蓝电数据</h2>
-          <Button kind="primary" disabled={pending > 0} onClick={() => void chooseCexFiles()}>
-            <FolderOpen size={14} />打开 CEX
-          </Button>
-        </div>
-      )}
-      {archive && (
-        <CexArchiveDialog
-          key={archive.ids.join(",") + ":" + archive.sampleId}
-          ids={archive.ids} initialSampleId={archive.sampleId} onClose={() => requestArchive(null)}
-        />
-      )}
+      {showingCex ? (
+        comparing ? <ComparisonView docs={docs} /> : doc ? (
+          dqdvOpen && doc.counts.cycles
+            ? <CexDqdvView key={doc.id} primary={doc} docs={docs} />
+            : <CexDocumentView key={doc.id} doc={doc} />
+        ) : empty
+      ) : chiDoc ? <ChiDocumentView key={chiDoc.id} file={chiDoc} /> : empty}
     </div>
   );
 }

@@ -2,14 +2,13 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { Button } from "../../../components/controls";
-import { useProjectStore, useUiStore } from "../../../stores";
+import { useUiStore } from "../../../stores";
 import {
   CEX_COLUMNS, CEX_LEVELS, cexCommand, errorText,
   type CexDocument, type CexFormat, type CexLevel,
 } from "./model";
-import { archiveCex, openArchivedCex, useCexSession } from "./session";
 
-function CexDialog({
+export function CexDialog({
   title, description, onClose, children, busy,
 }: {
   title: string; description: string; onClose: () => void; children: ReactNode; busy?: boolean;
@@ -37,134 +36,6 @@ function CexDialog({
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
-  );
-}
-
-export function CexArchiveDialog({ ids, initialSampleId, onClose }: {
-  ids: string[]; initialSampleId: number | null; onClose: () => void;
-}) {
-  const projects = useProjectStore((s) => s.projects);
-  const samples = useProjectStore((s) => s.samples);
-  const currentProject = useProjectStore((s) => s.currentProjectId);
-  const documents = useCexSession((s) => s.documents);
-  const notify = useUiStore((s) => s.showToast);
-  const [project, setProject] = useState<number | null>(
-    samples.find((sample) => sample.id === initialSampleId)?.project_id ?? currentProject,
-  );
-  const [sample, setSample] = useState<number | null>(initialSampleId);
-  const available = samples.filter((row) => row.project_id === project);
-  const files = documents.filter((doc) => ids.includes(doc.id));
-  const [names, setNames] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [outcome, setOutcome] = useState<Awaited<ReturnType<typeof archiveCex>> | null>(null);
-  const pendingFiles = outcome
-    ? files.filter((doc) => outcome.failures.some((failure) => failure.id === doc.id)) : files;
-  const canSubmit = available.some((row) => row.id === sample) && pendingFiles.length > 0
-    && pendingFiles.every((doc) => !!nameFor(doc).trim());
-
-  function nameFor(doc: CexDocument) {
-    return names[doc.id] ?? doc.filename.replace(/\.cex$/i, "");
-  }
-
-  async function submit() {
-    if (busy || sample == null || !canSubmit) return;
-    setBusy(true);
-    setError("");
-    try {
-      const result = await archiveCex(
-        pendingFiles.map((doc) => doc.id), sample,
-        Object.fromEntries(pendingFiles.map((doc) => [doc.id, nameFor(doc)])),
-      );
-      const [first] = result.imported;
-      if (first) {
-        const detail = result.imported.length === 1 ? first.name : `${result.imported.length} 份 CEX`;
-        notify("success", `已将 ${detail} 添加到 ${first.sample}`);
-      }
-      const duplicates = [...(outcome?.duplicates ?? []), ...result.duplicates];
-      if (duplicates.length || result.failures.length) setOutcome({ ...result, duplicates });
-      else onClose();
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <CexDialog title="添加到样品" description={files.length === 1 ? files[0].filename : files.length + " 份原始 CEX"} {...{ onClose, busy }}>
-      <div className="my-4 grid grid-cols-2 gap-3">
-        <label className="flex min-w-0 flex-col gap-1 text-[12px]">
-          项目
-          <select
-            className="cex-input" value={project ?? ""} disabled={busy || !pendingFiles.length}
-            onChange={(event) => {
-              setProject(event.target.value ? Number(event.target.value) : null);
-              setSample(null);
-            }}
-          >
-            <option value="">选择项目</option>
-            {projects.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
-          </select>
-        </label>
-        <label className="flex min-w-0 flex-col gap-1 text-[12px]">
-          样品
-          <select
-            className="cex-input" value={sample ?? ""} disabled={busy || !pendingFiles.length || !available.length}
-            onChange={(event) => setSample(event.target.value ? Number(event.target.value) : null)}
-          >
-            <option value="">{available.length ? "选择样品" : "该项目暂无样品"}</option>
-            {available.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
-          </select>
-        </label>
-      </div>
-      {pendingFiles.length > 0 && (
-        <div className="mb-4 space-y-3">
-          {pendingFiles.map((doc) => {
-            const failure = outcome?.failures.find((item) => item.id === doc.id);
-            return (
-              <label key={doc.id} className="flex min-w-0 flex-col gap-1 text-[12px]">
-                <span className="truncate" title={doc.filename}>
-                  {files.length === 1 ? "数据名称" : `数据名称 · ${doc.filename}`}
-                </span>
-                <span className="flex items-center gap-2">
-                  <input className="cex-input min-w-0 flex-1" value={nameFor(doc)} disabled={busy}
-                    aria-invalid={!!failure}
-                    onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) void submit(); }}
-                    onChange={(event) => setNames({ ...names, [doc.id]: event.target.value })} />
-                  <span aria-hidden="true" className="text-[var(--text-secondary)]">.cex</span>
-                </span>
-                {failure && <span role="alert" className="break-all text-[var(--danger)]">{failure.reason}</span>}
-              </label>
-            );
-          })}
-        </div>
-      )}
-      {error && <p role="alert" className="text-[12px] text-[var(--danger)]">{error}</p>}
-      {!!outcome?.duplicates.length && (
-        <ul className="space-y-2 rounded-[var(--radius-input)] border border-[var(--divider)] p-3 text-[12px]">
-          {outcome.duplicates.map((link) => (
-            <li key={link.id} className="flex flex-wrap items-center justify-between gap-2">
-              <span>
-                {files.find((doc) => doc.id === link.id)?.filename} 已归档到 {link.project} / {link.sample}
-              </span>
-              <Button kind="ghost" onClick={() => {
-                onClose();
-                void openArchivedCex(link.sampleId, link.cellId);
-              }}>打开已有条目</Button>
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="mt-4 flex justify-end gap-2">
-        <Button kind="ghost" onClick={onClose} disabled={busy}>{pendingFiles.length ? "取消" : "关闭"}</Button>
-        {pendingFiles.length > 0 && (
-          <Button kind="primary" disabled={busy || !canSubmit} onClick={() => void submit()}>
-            {busy ? "正在添加…" : "添加到样品"}
-          </Button>
-        )}
-      </div>
-    </CexDialog>
   );
 }
 

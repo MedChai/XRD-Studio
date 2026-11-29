@@ -25,7 +25,7 @@ type TabId = (typeof TABS)[number]["id"];
 export function SettingsDialog() {
   const open = useUiStore((s) => s.settingsOpen);
   const setOpen = useUiStore((s) => s.setSettingsOpen);
-  const { theme, setTheme } = useAppStore();
+  const { theme, setTheme, figureFont, setFigureFont } = useAppStore();
   const [tab, setTab] = useState<TabId>("Appearance");
   const showToast = useUiStore((s) => s.showToast);
   const [dataPaths, setDataPaths] = useState<{
@@ -92,6 +92,26 @@ export function SettingsDialog() {
                 </div>
               </div>
             )}
+            {tab === "Plot" && (
+              <div className="flex flex-col gap-4">
+                <h3 className="text-[17px] font-semibold">{t.settings.plotTitle}</h3>
+                <label className="flex items-center justify-between gap-3 text-[13px]">
+                  {t.settings.figureFont}
+                  <Segmented
+                    options={[
+                      { value: "times", label: t.settings.fontTimes },
+                      { value: "arial", label: t.settings.fontArial },
+                      { value: "system", label: t.settings.fontSystem },
+                    ]}
+                    value={figureFont}
+                    onChange={(v) => setFigureFont(v as typeof figureFont)}
+                  />
+                </label>
+                <div className="text-[12px] leading-5 text-[var(--text-tertiary)]">
+                  {t.settings.figureFontHint}
+                </div>
+              </div>
+            )}
             {tab === "About" && (
               <div className="flex flex-col gap-2">
                 <h3 className="text-[17px] font-semibold">{t.app.name}</h3>
@@ -139,7 +159,7 @@ export function SettingsDialog() {
                 </div>
               </div>
             )}
-            {tab !== "Appearance" && tab !== "About" && tab !== "Data" && (
+            {tab !== "Appearance" && tab !== "About" && tab !== "Data" && tab !== "Plot" && (
               <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-tertiary)]">
                 {t.settings.pending(
                   TABS.find((x) => x.id === tab)?.label ?? tab,
