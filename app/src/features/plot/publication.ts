@@ -179,6 +179,22 @@ export interface XrdFigureInput {
   title: string;
 }
 
+/** 布局使用出版画布的逻辑像素，与预览缩放、设备 DPI 和 PNG 输出倍率无关。 */
+export interface FigureLayout {
+  legend?: { x: number; y: number; scale: number; width?: number };
+  peaks?: Record<string, { x: number; y: number }>;
+}
+
+export interface FigureTarget {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  text: string;
+  canWrap?: boolean;
+}
+
 export interface BuiltFigure {
   option: echarts.EChartsOption;
   width: number;
@@ -288,6 +304,7 @@ export function buildXrdFigure(input: XrdFigureInput): BuiltFigure {
       data[i] = [displayXOf(item.curve.x[i], item.curve, view), y];
       if (y > yTop) yTop = y;
     }
+    const color = PRINT_SERIES_COLORS[index % PRINT_SERIES_COLORS.length];
     return {
       type: "line" as const,
       name: compareNames[index],
@@ -295,10 +312,8 @@ export function buildXrdFigure(input: XrdFigureInput): BuiltFigure {
       symbol: "none",
       showSymbol: false,
       silent: true,
-      lineStyle: {
-        color: PRINT_SERIES_COLORS[index % PRINT_SERIES_COLORS.length],
-        width: pt(1),
-      },
+      itemStyle: { color },
+      lineStyle: { color, width: pt(1) },
     };
   });
 
@@ -656,9 +671,67 @@ export function ecSnapshotOption(snapshot: ReturnType<echarts.ECharts["getOption
   };
 }
 
-function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption): void {
+type LegendEdit = NonNullable<FigureLayout["legend"]>;
+const bounded = (value: number, low: number, high: number) => Math.min(Math.max(low, value), Math.max(low, high));
+
+// ECharts exposes the scene graph but not a public component-view getter. Its root
+// component tag is used only here; labels themselves are addressed by data ID, never
+// by matching SVG strings (identical hkl names and cropped peaks are both possible).
+function componentGroup(chart: echarts.ECharts, mainType: string) {
+  return chart.getZr().storage.getRoots().find((root) => {
+    const info = (root as { __ecComponentInfo?: { mainType: string; index: number } }).__ecComponentInfo;
+    return info?.mainType === mainType && info.index === 0;
+  });
+}
+
+function legendGeometry(chart: echarts.ECharts, edit?: LegendEdit, canWrap = false) {
+  const group = componentGroup(chart, "legend");
+  if (!(group instanceof echarts.graphic.Group)) return;
+  // The native legend's background rect includes padding and, for scroll legends,
+  // measures the visible viewport rather than offscreen (clipped) items.
+  const bg = group.childrenRef().find(el => el instanceof echarts.graphic.Rect);
+  if (!bg) return;
+  const rect = bg.getBoundingRect();
+  if (!(rect.width > 0 && rect.height > 0)) return;
+  const scale = Math.min(edit?.scale ?? 1, chart.getWidth() / rect.width, chart.getHeight() / rect.height);
+  const width = Math.min(chart.getWidth(), Math.max(rect.width * scale, canWrap ? edit?.width ?? 0 : 0));
+  const height = rect.height * scale;
+  const x = bounded(edit?.x ?? group.x + rect.x, 0, chart.getWidth() - width);
+  const y = bounded(edit?.y ?? group.y + rect.y, 0, chart.getHeight() - height);
+  return { group, rect, x, y, width, height, scale };
+}
+
+/** Reflow before scaling the whole group so icons, font, padding and line weights
+ * remain proportional. Let long individual names truncate; do not truncate all
+ * short entries to a common width (that would force one entry per row). */
+function wrappingLegend(legend: echarts.LegendComponentOption, edit: LegendEdit, canvasWidth: number) {
+  if (legend.orient === "vertical" || edit.width == null) return legend;
+  const width = bounded(edit.width, 1, canvasWidth) / edit.scale;
+  const padding = legend.padding ?? 5;
+  const horizontalPadding = Array.isArray(padding) ? (padding[1] ?? 0) + (padding[3] ?? padding[1] ?? 0) : 2 * padding;
+  const contentWidth = Math.max(1, width - horizontalPadding);
+  const labelWidth = Math.max(1, contentWidth - (legend.itemWidth ?? 25) - 7);
+  const text = new echarts.graphic.Text();
+  const data = legend.data?.map(item => {
+    const name = typeof item === "string" ? item : item.name ?? "";
+    const entry = typeof item === "string" ? { name } : item;
+    const style = { ...legend.textStyle, ...entry.textStyle };
+    const formatted = typeof legend.formatter === "function" ? legend.formatter(name) :
+      legend.formatter?.replace("{name}", name) ?? name;
+    text.setStyle({ text: formatted, font: `${style.fontWeight ?? "normal"} ${style.fontSize ?? 12}px ${style.fontFamily ?? "sans-serif"}` });
+    return { ...entry, textStyle: { ...entry.textStyle, width: text.getBoundingRect().width > labelWidth ? labelWidth : undefined, overflow: "truncate" as const } };
+  });
+  return { ...legend, type: "plain" as const, left: 0, right: undefined, width: contentWidth, data };
+}
+
+function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption, layout: FigureLayout): void {
   const grid = Array.isArray(option.grid) ? option.grid[0] : option.grid;
-  const legend = Array.isArray(option.legend) ? option.legend[0] : option.legend;
+  let legend = Array.isArray(option.legend) ? option.legend[0] : option.legend;
+  const edit = layout.legend;
+  if (legend && edit && edit.width != null) {
+    legend = wrappingLegend(legend, edit, chart.getWidth());
+    option = { ...option, legend: Array.isArray(option.legend) ? [legend, ...option.legend.slice(1)] : legend };
+  }
   if (grid?.z !== FRAME_LAYER) {
     // 热图/Bode 等快照沿用界面布局；没有出版图外框，不能套用图内图例规则。
     chart.setOption(option);
@@ -668,6 +741,30 @@ function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption):
   // already has its own band above the frame in both canvas and SVG renderers.
   const inFrame = legend && legend.orient !== "horizontal";
   chart.setOption(inFrame ? { ...option, legend: { ...legend, show: false } } : option);
+  if (edit && legend?.orient === "horizontal" && typeof legend.top === "number" && typeof grid.top === "number") {
+    const box = legendGeometry(chart, edit, true);
+    if (box) {
+      // Once the top-left crosses the *original* frame, return the legend band to
+      // the graph. Never test against the resized frame (would oscillate on drag).
+      const top = box.y >= grid.top ? legend.top : bounded(box.y + box.height + pt(5), legend.top,
+        Math.max(grid.top, chart.getHeight() * 0.55));
+      if (Math.abs(top - grid.top) > 0.1) {
+        const patch: echarts.EChartsOption = { grid: { top } };
+        const xa = Array.isArray(option.xAxis) ? option.xAxis[0] : option.xAxis;
+        const ya = Array.isArray(option.yAxis) ? option.yAxis[0] : option.yAxis;
+        if (grid.outerBoundsMode === "none" && typeof xa?.min === "number" && typeof xa.max === "number" &&
+            typeof ya?.min === "number" && typeof ya.max === "number") {
+          // Nyquist: keep both original domains visible AND one Ω per equal length.
+          const w = chart.getWidth() - Number(grid.left) - Number(grid.right);
+          const h = chart.getHeight() - top - Number(grid.bottom);
+          const units = Math.max((xa.max - xa.min) / w, (ya.max - ya.min) / h);
+          patch.xAxis = { max: xa.min + units * w };
+          patch.yAxis = { max: ya.min + units * h };
+        }
+        chart.setOption(patch);
+      }
+    }
+  }
   const displayList = () => chart.getZr().storage.getDisplayList(true);
   const frame = displayList().find((el) => el.z === FRAME_LAYER && el instanceof echarts.graphic.Rect);
   if (!(frame instanceof echarts.graphic.Rect)) {
@@ -688,7 +785,7 @@ function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption):
       outerBoundsMode: "none",
     } });
   }
-  if (!inFrame) return;
+  if (!inFrame || !legend) return;
   const display = displayList();
   const inset = pt(5);
   const itemWidth = legend.itemWidth ?? 0;
@@ -778,8 +875,61 @@ function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption):
   });
 }
 
-/** 矢量预览/导出:离屏 SVG 渲染器,不依赖 DOM。 */
-export function renderFigureSvg(option: echarts.EChartsOption, width: number, height: number): string {
+function applyLayout(chart: echarts.ECharts, option: echarts.EChartsOption, layout: FigureLayout): FigureTarget[] {
+  setFigureOption(chart, option, layout);
+  const targets: FigureTarget[] = [];
+  const legend = Array.isArray(option.legend) ? option.legend[0] : option.legend;
+  if (legend && legend.show !== false) {
+    const canWrap = legend.orient !== "vertical";
+    const box = legendGeometry(chart, layout.legend, canWrap);
+    if (box) {
+      const { group, rect, x, y, width, height, scale } = box;
+      group.attr({ scaleX: scale, scaleY: scale, x: x - scale * rect.x, y: y - scale * rect.y });
+      const labels: string[] = [];
+      group.traverse(el => { if (el instanceof echarts.graphic.Text && el.style.text) labels.push(String(el.style.text)); });
+      targets.push({ id: "legend", text: labels.join(", "), x, y, width, height, canWrap });
+    }
+  }
+  const axis = Array.isArray(option.yAxis) ? option.yAxis[0] : option.yAxis;
+  const markers = axis?.id === XRD_INTENSITY_AXIS && componentGroup(chart, "markPoint");
+  if (!(markers instanceof echarts.graphic.Group)) return targets;
+  // Materialize zrender's attached text transforms: a label's style.x/y are local
+  // (often both zero). Its own measured bounds + world transform give the same
+  // hit box in SVG SSR, WebView and the hi-DPI canvas export.
+  chart.getZr().storage.getDisplayList(true);
+  markers.traverse(host => {
+    const label = host.getTextContent();
+    if (!label || label.ignore || !label.style.text) return;
+    const { dataIndex, dataModel } = echarts.helper.getECData(host);
+    if (dataIndex == null || !dataModel) return;
+    const data = dataModel.getData();
+    const id = data.getName(dataIndex);
+    const anchor = data.getItemLayout(dataIndex) as [number, number];
+    if (!anchor || !anchor.every(Number.isFinite)) return;
+    const rect = label.getBoundingRect().clone();
+    if (label.transform) rect.applyTransform(label.transform);
+    const position = layout.peaks?.[id];
+    const x = bounded(position?.x ?? rect.x, 0, chart.getWidth() - rect.width);
+    const y = bounded(position?.y ?? rect.y, 0, chart.getHeight() - rect.height);
+    if (x !== rect.x || y !== rect.y) {
+      const offset = host.textConfig?.offset ?? [0, 0];
+      host.setTextConfig({ offset: [offset[0] + x - rect.x, offset[1] + y - rect.y] });
+    }
+    if (position) {
+      // Join the nearest edge, not the text centre; a leader never crosses its label.
+      const x2 = bounded(anchor[0], x, x + rect.width);
+      const y2 = bounded(anchor[1], y, y + rect.height);
+      if (Math.hypot(x2 - anchor[0], y2 - anchor[1]) > 1) chart.getZr().add(new echarts.graphic.Line({
+        shape: { x1: anchor[0], y1: anchor[1], x2, y2 },
+        style: { stroke: INK, lineWidth: pt(0.5) }, z: 4, silent: true,
+      }));
+    }
+    targets.push({ id, text: String(label.style.text), x, y, width: rect.width, height: rect.height });
+  });
+  return targets;
+}
+
+function renderSvg(option: echarts.EChartsOption, width: number, height: number, layout: FigureLayout) {
   const chart = echarts.init(null, undefined, {
     renderer: "svg",
     ssr: true,
@@ -787,23 +937,32 @@ export function renderFigureSvg(option: echarts.EChartsOption, width: number, he
     height,
   });
   try {
-    setFigureOption(chart, option);
-    return chart.renderToSVGString();
+    const targets = applyLayout(chart, option, layout);
+    return { svg: chart.renderToSVGString(), targets };
   } finally {
     chart.dispose();
   }
 }
 
+export function renderEditablePreview(figure: BuiltFigure, layout: FigureLayout): { svg: string; targets: FigureTarget[] } {
+  return renderSvg(figure.option, figure.width, figure.height, layout);
+}
+
+/** 矢量预览/导出:离屏 SVG 渲染器,不依赖 DOM。 */
+export function renderFigureSvg(option: echarts.EChartsOption, width: number, height: number): string {
+  return renderSvg(option, width, height, {}).svg;
+}
+
 /** 位图导出:按 600 dpi 输出(96 dpi 画布 × 6.25)。 */
 export function renderFigurePng(
-  option: echarts.EChartsOption, width: number, height: number, pixelRatio = 600 / 96,
+  option: echarts.EChartsOption, width: number, height: number, pixelRatio = 600 / 96, layout: FigureLayout = {},
 ): string {
   const host = document.createElement("div");
   host.style.cssText = `position:fixed;left:-100000px;top:0;width:${width}px;height:${height}px;`;
   document.body.appendChild(host);
   const chart = echarts.init(host, undefined, { renderer: "canvas", width, height });
   try {
-    setFigureOption(chart, option);
+    applyLayout(chart, option, layout);
     return chart.getDataURL({
       type: "png",
       pixelRatio,
