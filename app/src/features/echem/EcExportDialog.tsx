@@ -9,6 +9,7 @@ import { exportEcFigure, exportFigureSvg } from "../../services/exports";
 import { buildEcFigure } from "../plot/publication";
 import { PublicationDialog } from "../plot/PublicationDialog";
 import type { EcChartMode, EcSeries } from "./EcLineChart";
+import type { EcExportView } from "./ecExportView";
 
 export interface EcExportDialogProps {
   open: boolean;
@@ -16,6 +17,7 @@ export interface EcExportDialogProps {
   /** 文件名片段,同时作为图内标题。 */
   name: string;
   series: EcSeries[];
+  view: EcExportView;
   mode: EcChartMode;
   xName: string;
   y1Name: string;
@@ -33,6 +35,8 @@ export function EcExportDialog(props: EcExportDialogProps) {
   // 重建 series,预览没必要跟着重算。
   const [snapshot] = useState(() => ({
     series: props.series,
+    view: props.view,
+    accent: getComputedStyle(document.documentElement).getPropertyValue("--accent").trim(),
     mode: props.mode,
     xName: props.xName,
     y1Name: props.y1Name,
@@ -53,10 +57,11 @@ export function EcExportDialog(props: EcExportDialogProps) {
       build={(size, font) =>
         buildEcFigure({
           title: name,
+          view: snapshot.view,
           series: snapshot.series.map((item) => ({
             name: item.name,
             data: item.data,
-            color: item.color,
+            color: item.color ?? snapshot.accent,
             dashed: item.dashed,
             hollow: item.hollow,
             symbol: item.symbol,

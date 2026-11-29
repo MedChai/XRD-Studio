@@ -1,6 +1,28 @@
 type Extent = { min: number; max: number };
 
-/** 两个绘图区共用全部系列的横轴范围，包括只有一侧有读数的圈。 */
+/** 同一绘图区内分配纵向位置，不平移数据、不裁掉末圈异常点。按当前圈段
+ *  的实际跨度反推左右轴界，使主轴数据占图高 5%–45%，副轴占 55%–95%。 */
+export function dualBandBounds(series: { data: [number, number | null][]; yAxisIndex?: 0 | 1 }[]): [Extent, Extent] {
+  const extents: [Extent, Extent] = [{ min: Infinity, max: -Infinity }, { min: Infinity, max: -Infinity }];
+  for (const item of series) {
+    const e = extents[item.yAxisIndex ?? 0];
+    for (const [x, y] of item.data) {
+      if (!Number.isFinite(x) || y == null || !Number.isFinite(y)) continue;
+      e.min = Math.min(e.min, y);
+      e.max = Math.max(e.max, y);
+    }
+  }
+  function band({ min, max }: Extent, center: number) {
+    if (!Number.isFinite(min)) return { min: 0, max: 1 };
+    const span = max > min ? max - min : Math.max(Math.abs(min) * 0.05, 1e-6);
+    const height = span / 0.4;
+    const mid = min + (max - min) / 2;
+    return { min: mid - center * height, max: mid + (1 - center) * height };
+  }
+  return [band(extents[0], 0.25), band(extents[1], 0.75)];
+}
+
+/** 横轴包含所有系列，包括只有一侧有读数的圈。 */
 export function sharedXBounds(series: { data: [number, number | null][] }[], minInterval?: number) {
   let min = Infinity;
   let max = -Infinity;

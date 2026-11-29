@@ -14,7 +14,8 @@ import type { CurvePayload, PeakResult } from "../../types/engine";
 import { axisLabel, orderedRange, toDisplayX, type XDisplay } from "../../services/coords";
 import { FIGURE_FONT_STACKS, type FigureFont } from "../../services/figure";
 import { ecPublicationAxis, ecPublicationNames, xrdPublicationName } from "./publicationLabels";
-import { paddedValueBounds, sharedXBounds } from "./axisBounds";
+import type { EcExportView } from "../echem/ecExportView";
+import { dualBandBounds, paddedValueBounds, sharedXBounds } from "./axisBounds";
 
 export type FigureSize = "single" | "double";
 export type FigureFormat = "png" | "svg";
@@ -117,9 +118,9 @@ function figurePage(text: string, fontFamily: string, width: number) {
   return { grid, title, top };
 }
 
-function figureLegend(names: string[], fontFamily: string): echarts.LegendComponentOption | undefined {
+function figureLegend(names: string[], fontFamily: string, showSingle = false): echarts.LegendComponentOption | undefined {
   const data = [...new Set(names)];
-  if (data.length < 2) return undefined;
+  if (!data.length || (data.length === 1 && !showSingle)) return undefined;
   return {
     data,
     orient: "vertical",
@@ -130,6 +131,32 @@ function figureLegend(names: string[], fontFamily: string): echarts.LegendCompon
     itemHeight: pt(5),
     itemGap: pt(2),
     textStyle: { fontFamily, fontSize: pt(7), fontWeight: "bold", color: INK },
+  };
+}
+
+/** 电化学出版图的图例独占标题与外框之间的空间，不与双轴曲线争用四角。 */
+function ecLegendBand(names: string[], family: string, showSingle: boolean, width: number, top: number) {
+  const legend = figureLegend(names, family, showSingle);
+  if (!legend) return { legend, height: 0 };
+  const available = width - 2 * PAGE_MARGIN;
+  const gap = pt(5);
+  const symbolWidth = Number(legend.itemWidth) + 5; // ECharts 图标与文字间距
+  const fontSize = pt(7);
+  const text = new echarts.graphic.Text({ style: { text: "", font: `bold ${fontSize}px ${family}` } });
+  let rows = 1, used = 0, rowHeight = Number(legend.itemHeight);
+  const data = names.map(name => {
+    text.setStyle({ text: name });
+    const rect = text.getBoundingRect();
+    rowHeight = Math.max(rowHeight, rect.height);
+    const item = Math.min(available, symbolWidth + Math.ceil(rect.width) + 2);
+    if (used && used + gap + item > available) { rows++; used = 0; }
+    used += (used ? gap : 0) + item;
+    return rect.width > available - symbolWidth
+      ? { name, textStyle: { width: available - symbolWidth, overflow: "truncate" as const } } : name;
+  });
+  return {
+    legend: { ...legend, data, orient: "horizontal" as const, left: "center", top, width: available, itemGap: gap },
+    height: rows * Math.ceil(rowHeight) + (rows - 1) * gap + pt(5),
   };
 }
 
@@ -439,6 +466,7 @@ export interface EcFigureInput {
   x: EcPubAxis;
   y: EcPubAxis;
   y2?: EcPubAxis;
+  view?: EcExportView;
   /** Nyquist 图:两轴同一比例尺(1 Ω 在横纵方向等长),否则半圆会被压扁。 */
   equalAspect?: boolean;
   size: FigureSize;
@@ -450,24 +478,37 @@ function isLiteralColor(color: string | undefined): color is string {
 }
 
 export function buildEcFigure(input: EcFigureInput): BuiltFigure {
-  const { title, series, x, y, y2, equalAspect, size, font } = input;
-  const { width, height, widthMm, heightMm } = FIGURE_SIZES[size];
+  const { title, series, x, y, y2, view, equalAspect, size, font } = input;
+  const paper = FIGURE_SIZES[size];
+  const { width, widthMm } = paper;
   const family = FIGURE_FONT_STACKS[font];
   const page = figurePage(title, family, width);
+  const names = ecPublicationNames(series.map((item) => item.name));
+  const visible = series.map((item, index) => ({ item, index }))
+    .filter(({ item }) => view?.selected[item.name] !== false);
+  const band = ecLegendBand(visible.map(({ index }) => names[index]), family, series.length > 1, width, page.top);
+  const plotTop = page.top + band.height;
+  // For exceptionally large comparisons keep the selected column width and add
+  // only the height needed for overflow rows, rather than covering or collapsing the plot.
+  const extra = Math.max(0, Math.ceil(band.height - paper.height / 3));
+  const height = paper.height + extra;
+  const heightMm = paper.heightMm + extra * 25.4 / 96;
   const typography = figureTypography(family);
   // Nyquist 用固定的居中绘图区来确定阻抗比例尺，刻度布局不能再修改其宽高。
   const impedanceInset = pt(48);
   const grid: echarts.GridComponentOption = equalAspect
-    ? { ...page.grid, left: impedanceInset, right: impedanceInset, bottom: pt(28), outerBoundsMode: "none" }
-    : page.grid;
+    ? { ...page.grid, top: plotTop, left: impedanceInset, right: impedanceInset, bottom: pt(28), outerBoundsMode: "none" }
+    : { ...page.grid, top: plotTop };
 
   // Nyquist:先按数据范围求"每像素多少 Ω",再让两轴用同一个比例尺。
   // 起点保留 0(阻抗图惯例),上限按较大的跨度补足,留 6% 边距。
-  let xMin = x.min;
-  let xMax = x.max;
-  let yMin = y.min;
-  let yMax = y.max;
-  if (equalAspect) {
+  const sharedX = y2 && !view ? sharedXBounds(series, x.minInterval) : undefined;
+  const bands = y2 && !view ? dualBandBounds(series) : undefined;
+  let xMin = view?.x[0] ?? x.min ?? sharedX?.min;
+  let xMax = view?.x[1] ?? x.max ?? sharedX?.max;
+  let yMin = view?.y[0]?.[0] ?? y.min ?? bands?.[0].min;
+  let yMax = view?.y[0]?.[1] ?? y.max ?? bands?.[0].max;
+  if (equalAspect && !view) {
     let dataXMin = 0;
     let dataXMax = 0;
     let dataYMin = 0;
@@ -484,7 +525,7 @@ export function buildEcFigure(input: EcFigureInput): BuiltFigure {
     xMin = dataXMin;
     yMin = dataYMin;
     const plotWidth = width - 2 * impedanceInset;
-    const plotHeight = height - page.top - pt(28);
+    const plotHeight = height - plotTop - pt(28);
     const perPx =
       Math.max((dataXMax - dataXMin) / plotWidth, (dataYMax - dataYMin) / plotHeight, 1e-9) * 1.06;
     xMax = xMin + perPx * plotWidth;
@@ -500,6 +541,14 @@ export function buildEcFigure(input: EcFigureInput): BuiltFigure {
 
   function axisOptions(axis: EcPubAxis, min = axis.min, max = axis.max, pad = false) {
     const bounds = pad && axis.type !== "log" ? paddedValueBounds(axis.minInterval) : undefined;
+    // A fitted or zoomed boundary is a clipping limit, not necessarily a tick.
+    // Keep the exact domain, but don't measure/print fractional step numbers or
+    // full-precision boundary labels in the narrow publication margins.
+    const hideLimit = (value: number | undefined) => {
+      if (value == null) return !!bounds;
+      if (axis.type === "log" || axis.formatter) return false;
+      return (axis.minInterval === 1 && !Number.isInteger(value)) || String(value).length > 9;
+    };
     return {
       ...typography,
       ...EC_AXIS_TITLE_LAYOUT,
@@ -515,16 +564,15 @@ export function buildEcFigure(input: EcFigureInput): BuiltFigure {
       axisLabel: {
         ...typography.axisLabel,
         formatter: axis.formatter,
-        showMinLabel: bounds && min == null ? false : undefined,
-        showMaxLabel: bounds && max == null ? false : undefined,
+        showMinLabel: hideLimit(min) ? false : undefined,
+        showMaxLabel: hideLimit(max) ? false : undefined,
       },
       splitLine: { show: false },
       ...(axis.type !== "log" && { scale: true }),
     };
   }
 
-  const names = ecPublicationNames(series.map((item) => item.name));
-  const printSeries = series.map((item, index): echarts.SeriesOption => {
+  const printSeries = visible.map(({ item, index }): echarts.SeriesOption => {
     const single = series.length === 1;
     const color = isLiteralColor(item.color)
       ? item.color
@@ -533,41 +581,29 @@ export function buildEcFigure(input: EcFigureInput): BuiltFigure {
         : PRINT_SERIES_COLORS[index % PRINT_SERIES_COLORS.length];
     const base = {
       name: names[index],
-      xAxisIndex: item.yAxisIndex ?? 0,
+      xAxisIndex: 0,
       yAxisIndex: item.yAxisIndex ?? 0,
       data: item.data,
+      clip: true,
       silent: true,
+      symbol: item.hollow ? "emptyCircle" : item.symbol ?? "circle",
+      itemStyle: { color },
     };
-    if (item.scatter) {
+    const area = item.kind === "area";
+    if (item.scatter && !area) {
       return {
         ...base,
         type: "scatter",
-        symbol: item.hollow ? "emptyCircle" : item.symbol ?? "circle",
         symbolSize: pt(2.6),
-        itemStyle: { color },
-      };
-    }
-    if (item.kind === "area") {
-      return {
-        ...base,
-        type: "line",
-        showSymbol: false,
-        stack: "total",
-        connectNulls: false,
-        lineStyle: { color, width: pt(1) },
-        areaStyle: { color, opacity: 0.35 },
       };
     }
     return {
       ...base,
       type: "line",
-      showSymbol: !!(item.hollow || item.showSymbol || item.data.length === 1),
-      symbol: item.hollow ? "emptyCircle" : item.symbol ?? "circle",
+      showSymbol: !!(item.hollow || (!area && item.showSymbol) || item.data.length === 1),
       symbolSize: pt(item.hollow ? 3.2 : 2.2),
       connectNulls: false,
-      itemStyle: item.hollow
-        ? { color: "#ffffff", borderColor: color, borderWidth: pt(0.8) }
-        : { color },
+      ...(area && { stack: "total", areaStyle: { color, opacity: view ? 0.55 : 0.35 } }),
       lineStyle: {
         color,
         width: pt(1),
@@ -576,31 +612,20 @@ export function buildEcFigure(input: EcFigureInput): BuiltFigure {
     };
   });
 
-  const bottomAxis = axisOptions(x, xMin, xMax, !equalAspect);
-  const topInset = page.top + pt(13);
-  const gap = pt(17);
-  const panelHeight = (height - topInset - gap - pt(29)) / 2;
-  const panel = { ...grid, left: pt(34), right: pt(34), height: panelHeight, bottom: undefined,
-    outerBoundsMode: "none" as const };
-  const panelY = (axis: EcPubAxis, gridIndex: number) => ({
-    ...axisOptions(axis), gridIndex, splitNumber: 3,
-    nameLocation: "end" as const, nameRotate: 0, nameGap: pt(3),
-    nameTextStyle: { ...typography.nameTextStyle, align: "left" as const },
-  });
-  if (y2) {
-    const bounds = sharedXBounds(series, x.minInterval);
-    bottomAxis.min = x.min ?? bounds.min;
-    bottomAxis.max = x.max ?? bounds.max;
-  }
+  const leftAxis = axisOptions(y, yMin, yMax);
   const option: echarts.EChartsOption = {
     animation: false,
     backgroundColor: "#ffffff",
     textStyle: { fontFamily: family },
-    grid: y2 ? [{ ...panel, top: topInset + panelHeight + gap }, { ...panel, top: topInset }] : grid,
+    grid,
     title: page.title,
-    legend: figureLegend(names, family),
-    xAxis: y2 ? [bottomAxis, { ...bottomAxis, gridIndex: 1, show: false }] : bottomAxis,
-    yAxis: y2 ? [panelY(y, 0), panelY(y2, 1)] : axisOptions(y, yMin, yMax),
+    legend: band.legend,
+    xAxis: axisOptions(x, xMin, xMax, !equalAspect),
+    yAxis: y2 ? [
+      { ...leftAxis, position: "left" },
+      { ...axisOptions(y2, view?.y[1]?.[0] ?? y2.min ?? bands?.[1].min,
+        view?.y[1]?.[1] ?? y2.max ?? bands?.[1].max), position: "right", nameRotate: -90 },
+    ] : leftAxis,
     series: printSeries,
   };
 
@@ -639,7 +664,10 @@ function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption):
     chart.setOption(option);
     return;
   }
-  chart.setOption(legend ? { ...option, legend: { ...legend, show: false } } : option);
+  // Only XRD's in-frame legend needs corner placement. The horizontal EC legend
+  // already has its own band above the frame in both canvas and SVG renderers.
+  const inFrame = legend && legend.orient !== "horizontal";
+  chart.setOption(inFrame ? { ...option, legend: { ...legend, show: false } } : option);
   const displayList = () => chart.getZr().storage.getDisplayList(true);
   const frame = displayList().find((el) => el.z === FRAME_LAYER && el instanceof echarts.graphic.Rect);
   if (!(frame instanceof echarts.graphic.Rect)) {
@@ -660,7 +688,7 @@ function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption):
       outerBoundsMode: "none",
     } });
   }
-  if (!legend) return;
+  if (!inFrame) return;
   const display = displayList();
   const inset = pt(5);
   const itemWidth = legend.itemWidth ?? 0;

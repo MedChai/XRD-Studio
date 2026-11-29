@@ -15,7 +15,8 @@ import { exportEcFigure, exportFigureSvg } from "../../services/exports";
 import { useUiStore } from "../../stores";
 import { t } from "../../i18n";
 import { ecSnapshotOption, renderFigurePng, renderFigureSvg } from "../plot/publication";
-import { paddedValueBounds, sharedXBounds } from "../plot/axisBounds";
+import { dualBandBounds, paddedValueBounds, sharedXBounds } from "../plot/axisBounds";
+import { captureEcView, legendSelection, type EcExportView } from "./ecExportView";
 import { EcExportDialog } from "./EcExportDialog";
 
 function cssVar(name: string): string {
@@ -94,7 +95,7 @@ export function EcLineChart({
   const ref = useRef<HTMLDivElement | null>(null);
   /** 当前 echarts 实例 —— 导出按钮要拿它 getDataURL(effect 局部变量拿不到)。 */
   const chartRef = useRef<echarts.ECharts | null>(null);
-  const [exportOpen, setExportOpen] = useState(false);
+  const [exportView, setExportView] = useState<EcExportView | null>(null);
   const interaction = useRef({ series, onRecord, onX });
 
   useEffect(() => {
@@ -113,20 +114,19 @@ export function EcLineChart({
     chart.getZr().on("click", (event) => {
       const { series, onRecord, onX } = interaction.current;
       const mouse: [number, number] = [event.offsetX, event.offsetY];
-      const gridIndex = chart.containPixel({ gridIndex: 0 }, mouse) ? 0
-        : series.some((item) => item.yAxisIndex === 1) && chart.containPixel({ gridIndex: 1 }, mouse) ? 1 : null;
-      if (gridIndex == null) return;
-      const axes = { xAxisIndex: gridIndex, yAxisIndex: gridIndex };
+      if (!chart.containPixel({ gridIndex: 0 }, mouse)) return;
       if (onX) {
-        const [x] = chart.convertFromPixel(axes, mouse);
+        const [x] = chart.convertFromPixel({ xAxisIndex: 0, yAxisIndex: 0 }, mouse);
         if (Number.isFinite(x)) onX(x);
         return;
       }
       if (!onRecord) return;
       let nearest: { record: number; name: string } | undefined;
       let best = 24 ** 2;
+      const selected = legendSelection(chart);
       for (const item of series) {
-        if (!item.recordNumbers || (item.yAxisIndex ?? 0) !== gridIndex) continue;
+        if (!item.recordNumbers || selected[item.name] === false) continue;
+        const axes = { xAxisIndex: 0, yAxisIndex: item.yAxisIndex ?? 0 };
         const [x, y] = chart.convertFromPixel(axes, mouse);
         const [xAtNextPixel, yAtNextPixel] = chart.convertFromPixel(axes, [mouse[0] + 1, mouse[1] + 1]);
         const dx = Math.abs(xAtNextPixel - x);
@@ -170,16 +170,13 @@ export function EcLineChart({
       splitLine: { show: false },
     };
     const top = series.length > 1 ? 48 : 28;
-    const sides = { left: 64, right: 64, outerBoundsMode: "none" as const };
+    const bands = y2Name ? dualBandBounds(series) : undefined;
     chart.setOption(
       {
         animation: false,
         backgroundColor: "transparent",
-        grid: y2Name ? [
-          { ...sides, top: "54%", bottom: 40 },
-          { ...sides, top, bottom: "52%" },
-        ] : { top, bottom: 40, left: 64, right: 64 },
-        axisPointer: y2Name ? { link: [{ xAxisIndex: [0, 1] }] } : undefined,
+        grid: { top, bottom: 40, left: 64, right: 64, show: !!bands,
+          borderColor: cssVar("--plot-axis"), borderWidth: 1 },
         legend: {
           show: series.length > 1,
           type: "scroll" as const,
@@ -206,17 +203,17 @@ export function EcLineChart({
         // (见下方 zr dblclick)。filterMode none —— 缩放一条轴不引起
         // 另一条轴按可见数据重算范围,横纵都保持手调值。
         dataZoom: [
-          { type: "inside", xAxisIndex: y2Name ? [0, 1] : 0, filterMode: "none" },
-          { type: "inside", yAxisIndex: 0, filterMode: "none" },
-          ...(y2Name ? [{ type: "inside", yAxisIndex: 1, filterMode: "none" }] : []),
+          { type: "inside", xAxisIndex: 0, filterMode: "none" },
+          // 同一绘图区内左右轴按相同比例缩放，保留原有曲线之间的距离关系。
+          { type: "inside", yAxisIndex: bands ? [0, 1] : 0, filterMode: "none" },
         ],
-        xAxis: y2Name ? [xAxis, { ...xAxis, gridIndex: 1, show: false }] : xAxis,
+        xAxis,
         yAxis: [
           {
             type: "value",
             scale: true,
             name: y1Name,
-            ...(y2Name ? { nameLocation: "middle", nameGap: 40, splitNumber: 3 } : {}),
+            ...(bands ? { ...bands[0], position: "left", nameLocation: "middle", nameGap: 42 } : {}),
             nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
             axisLine: { show: false },
             axisTick: { show: false },
@@ -224,7 +221,7 @@ export function EcLineChart({
             axisLabel: {
               color: cssVar("--text-secondary"),
               fontSize: 10,
-              formatter: (v: number) => (Math.abs(v) >= 100 ? v.toFixed(0) : String(v)),
+              ...(bands ? { showMinLabel: false, showMaxLabel: false } : {}),
             },
           },
           ...(y2Name
@@ -232,12 +229,13 @@ export function EcLineChart({
                 {
                   type: "value" as const,
                   scale: true,
-                  gridIndex: 1, name: y2Name, nameLocation: "middle", nameGap: 40, splitNumber: 3,
+                  ...bands?.[1], position: "right", name: y2Name, nameLocation: "middle", nameGap: 42, nameRotate: -90,
                   nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
                   axisLine: { show: false },
                   axisTick: { show: false },
-                  splitLine: { lineStyle: { color: cssVar("--divider") } },
+                  splitLine: { show: false },
                   axisLabel: {
+                    showMinLabel: false, showMaxLabel: false,
                     color: cssVar("--text-secondary"),
                     fontSize: 10,
                     ...(y2Percent
@@ -271,7 +269,7 @@ export function EcLineChart({
         } : undefined;
         const common = {
           name: item.name,
-          xAxisIndex: item.yAxisIndex ?? 0,
+          xAxisIndex: 0,
           yAxisIndex: item.yAxisIndex ?? 0,
           clip: true,
           data: item.data,
@@ -326,16 +324,20 @@ export function EcLineChart({
         <button
           type="button"
           title={t.plot.exportFigure}
-          onClick={() => setExportOpen(true)}
+          onClick={() => {
+            const chart = chartRef.current;
+            if (chart) setExportView(captureEcView(chart, y2Name ? 2 : 1));
+          }}
           className={`absolute right-1 z-10 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)]/90 px-1.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] ${series.length > 1 ? "top-6" : "top-1"}`}
         >
           <Download size={13} />
         </button>
       )}
-      {exportOpen && exportName && (
+      {exportView && exportName && (
         <EcExportDialog
           open
-          onClose={() => setExportOpen(false)}
+          view={exportView}
+          onClose={() => setExportView(null)}
           name={exportName}
           series={series}
           mode={mode}

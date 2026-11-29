@@ -115,7 +115,7 @@ export function PublicationDialog({
     <Dialog.Root open={open} onOpenChange={(value) => { if (!value) onClose(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/25 backdrop-blur-[2px]" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[820px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-dialog)] bg-[var(--bg-panel)] p-5 shadow-[var(--shadow-dialog)]">
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[820px] max-w-[94vw] max-h-[94dvh] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[var(--radius-dialog)] bg-[var(--bg-panel)] p-5 shadow-[var(--shadow-dialog)]">
           <Dialog.Title className="text-[17px] font-semibold">{title}</Dialog.Title>
 
           <div className="mt-3 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-white p-2">
@@ -123,7 +123,7 @@ export function PublicationDialog({
               <img
                 src={preview}
                 alt={t.plot.exportTitle}
-                className="mx-auto block max-h-[60vh] max-w-full"
+                className="mx-auto block max-h-[60vh] max-w-full object-contain"
                 // 单栏印刷尺寸只有 85 mm,原尺寸预览太小;SVG 是矢量,放大不失真
                 style={{ width: size === "single" ? 520 : "100%" }}
               />

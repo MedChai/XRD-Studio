@@ -217,7 +217,7 @@ test("cycle publication exports keep equal plot gutters, the real x extent, and 
   assert.doesNotMatch(svg, />250<\/text>/);
 });
 
-test("cycle exports keep efficiency above capacity and share cycle positions across missing readings", () => {
+test("dual-axis publication uses one frame with efficiency above capacity across missing readings", () => {
   const { buildEcFigure, renderFigureSvg } = loadPublication();
   const echarts = require("echarts");
   for (const size of ["single", "double"]) {
@@ -233,6 +233,10 @@ test("cycle exports keep efficiency above capacity and share cycle positions acr
       const chart = echarts.init(null, undefined, { renderer: "svg", ssr: true, width, height });
       try {
         chart.setOption(option);
+        assert.equal(chart.getOption().grid.length, 1);
+        assert.equal(chart.getOption().xAxis.length, 1);
+        assert.deepEqual(option.yAxis.map((axis) => axis.position), ["left", "right"]);
+        assert.ok(option.yAxis.every((axis) => Number.isFinite(axis.min) && Number.isFinite(axis.max)));
         const pixel = (seriesIndex, x, y) => chart.convertToPixel({ seriesIndex }, [x, y]);
         assert.equal(pixel(0, first, 81)[0], pixel(1, first, 100)[0]);
         assert.equal(pixel(0, 210, 35)[0], pixel(1, 210, 100)[0]);
@@ -242,6 +246,97 @@ test("cycle exports keep efficiency above capacity and share cycle positions acr
         assert.match(svg, /Specific Capacity \(mAh\/g\)/);
       } finally { chart.dispose(); }
     }
+  }
+});
+
+test("publication uses the live bounds, series selection, units and styles", () => {
+  const { buildEcFigure, renderFigureSvg } = loadPublication();
+  const input = {
+    title: "Cycle test", size: "single", font: "times",
+    x: { name: "循环序号" }, y: { name: "比容量 (mAh/g)" },
+    y2: { name: "库仑效率 (%)", formatter: (value) => `${Math.round(value * 100)}%` },
+    view: { x: [12, 24], y: [[100, 200], [0.9, 1.1]], selected: { 放电: false } },
+    series: [
+      { name: "放电", color: "#333333", data: [[1, 111], [60, 179]] },
+      { name: "充电", color: "#0072b2", dashed: true, showSymbol: true, symbol: "diamond",
+        data: [[5, 50], [15, 130], [18, null], [20, 170], [26, 230]] },
+      { name: "库仑效率", color: "#d55e00", yAxisIndex: 1, scatter: true, hollow: true,
+        data: [[5, 0.98], [20, 1.03], [24, 1.15]] },
+    ],
+  };
+  const { option, width, height } = buildEcFigure(input);
+  assert.deepEqual([option.xAxis, ...option.yAxis].map(({ min, max }) => [min, max]), [input.view.x, ...input.view.y]);
+  assert.deepEqual(option.legend.data, ["Charge", "Coulombic Efficiency"]);
+  assert.deepEqual(option.series.map((s) => [s.name, s.type, s.symbol, s.xAxisIndex, s.yAxisIndex]), [
+    ["Charge", "line", "diamond", 0, 0], ["Coulombic Efficiency", "scatter", "emptyCircle", 0, 1],
+  ]);
+  assert.ok(option.series.every((s) => s.clip));
+  assert.equal(option.series[0].connectNulls, false);
+  assert.deepEqual(option.series[0].data, input.series[1].data);
+  const svg = renderFigureSvg(option, width, height);
+  assert.match(svg, /stroke="#0072b2"[^>]*stroke-dasharray=/);
+  assert.match(svg, /stroke="#d55e00"/);
+  assert.match(svg, /clip-path=/);
+  assert.match(svg, />100%<\/text>/);
+  assert.doesNotMatch(svg, /Discharge|#333333/);
+
+  const onlyCharge = buildEcFigure({ ...input, view: { ...input.view, selected: { 放电: false, 库仑效率: false } } });
+  assert.deepEqual(onlyCharge.option.legend.data, ["Charge"]);
+  const all = buildEcFigure({ ...input, view: { ...input.view, selected: {} } });
+  assert.equal(all.option.series.length, 3);
+  const hiddenView = { ...input.view, selected: { 放电: false, 充电: false, 库仑效率: false } };
+  const hidden = buildEcFigure({ ...input, view: hiddenView }).option;
+  assert.deepEqual(hidden.series, []);
+  assert.equal(hidden.legend, undefined);
+  const emptySvg = renderFigureSvg(hidden, width, height);
+  assert.doesNotMatch(emptySvg, /#0072b2|#d55e00|#333333/);
+  assert.match(emptySvg, /Specific Capacity \(mAh\/g\)/);
+  assert.match(emptySvg, /Coulombic Efficiency \(%\)/);
+
+  const single = buildEcFigure({ ...input, y2: undefined, series: [input.series[1]] }).option;
+  assert.deepEqual([single.xAxis.min, single.xAxis.max], input.view.x);
+  assert.deepEqual([single.yAxis.min, single.yAxis.max], input.view.y[0]);
+});
+
+test("exported EC legends stay between the title and frame; right and left axis titles read opposite ways", () => {
+  const { buildEcFigure, renderFigureSvg } = loadPublication();
+  for (const size of ["single", "double"]) {
+    const names = ["Charge", "Discharge", "Coulombic Efficiency", "Reference Charge", "Reference Discharge"];
+    const {option, width, height} = buildEcFigure({ size, font: "times", title: "Cycle comparison",
+      x: {name: "循环序号"}, y: {name: "比容量 (mAh/g)"}, y2: {name: "库仑效率 (%)"},
+      series: names.map((name, i) => ({ name, scatter: true, yAxisIndex: i === 2 ? 1 : 0,
+        data: [[5, 99], [50, 98], [210, 0]] })),
+    });
+    const svg = renderFigureSvg(option, width, height);
+    const frame = svg.match(/<path d="M[\d.]+ ([\d.]+)l[\d.]+ 0l0 [\d.]+l-[\d.]+ 0Z"[^>]*stroke="#111111"/);
+    const labels = [...svg.matchAll(/<text\b[^>]*transform="translate\([^ ]+ ([\d.]+)\)"[^>]*>([^<]+)<\/text>/g)];
+    const yOf = name => Number(labels.find(([, , label]) => label === name)?.[1]);
+    assert.ok(frame);
+    const ys = names.map(yOf);
+    assert.ok(Math.min(...ys) - yOf("Cycle comparison") >= 10);
+    assert.ok(Number(frame[1]) - Math.max(...ys) >= 5);
+    if (size === "single") assert.ok(new Set(ys).size > 1, "narrow columns wrap the legend");
+    assert.match(svg, /transform="matrix\(0,1,-1,0,[^"]+"[^>]*>Coulombic Efficiency \(%\)<\/text>/);
+    assert.match(svg, /transform="matrix\(0,-1,1,0,[^"]+"[^>]*>Specific Capacity \(mAh\/g\)<\/text>/);
+  }
+});
+
+test("step export keeps the full frame and legend when the live bounds have long decimals", () => {
+  const { buildEcFigure, renderFigureSvg } = loadPublication();
+  for (const size of ["single", "double"]) {
+    const view = { x: [-19.95, 859.95], y: [[-0.04572517485015, 0.83527148571836], [-1.8680017590522766, 1.5319982409477235]], selected: {} };
+    const {option, width, height} = buildEcFigure({ title: "Step chart", size, font: "times", view,
+      x: { name: "工步序号", minInterval: 1 }, y: { name: "容量 (mAh)" }, y2: { name: "能量 (mWh)" },
+      series: [{ name: "工步容量", data: [[1, 0.35], [839, 0.11]] },
+        { name: "工步能量", yAxisIndex: 1, data: [[1, 1.42], [839, 0.49]] }],
+    });
+    assert.deepEqual([option.xAxis, ...option.yAxis].map(a => [a.min, a.max]), [view.x, ...view.y]);
+    const svg = renderFigureSvg(option, width, height);
+    assert.doesNotMatch(svg, />-?\d+\.\d{8,}<\/text>/);
+    assert.match(svg, />Step Capacity<\/text>/);
+    assert.match(svg, />Step Energy<\/text>/);
+    const frame = svg.match(/<path d="M([\d.]+) [\d.]+l([\d.]+) 0l0 [\d.]+l-[\d.]+ 0Z"[^>]*stroke="#111111"/);
+    assert.ok(frame && Number(frame[2]) > width * 0.66, `usable frame width (${size}): ${frame?.[2]} of ${width}`);
   }
 });
 
