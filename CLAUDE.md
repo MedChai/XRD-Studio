@@ -365,7 +365,8 @@ Inspector 参数预设区、峰表双击左界/右界。
 
 ### 环境事实(不是缺口,但会影响判断)
 
-- 数据库 `SCHEMA_VERSION = 12`；v9/v10 为项目/样品增加固定归档目录(`storage_folder`),
+- 数据库 `SCHEMA_VERSION = 13`；v13 新增 `ec_watch_*` 源文件跟踪表，与归档独立。
+  v9/v10 为项目/样品增加固定归档目录(`storage_folder`),
   v12 为 `chi_datasets` 加 `deleted_at`/`updated_at`(回收站与重命名;SQLite 的 ADD COLUMN
   不接受非常量默认值,`updated_at` 只能可空)。加列走 `db.py` 的 `_MIGRATIONS` 幂等迁移。
   迁移的 `version` 字段是**真门控**(读一次 `PRAGMA user_version`,小于目标才跑),

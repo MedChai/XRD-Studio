@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # 从 v2 → v3 的增量迁移(向后兼容,已存在的库只加列不重建表)。
 # (schema_version, table, column, ddl) —— ddl 执行前会先判列是否存在。
@@ -283,6 +283,68 @@ CREATE TABLE IF NOT EXISTS chi_datasets (
     deleted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_chi_sample_hash ON chi_datasets(sample_id, sha256);
+
+-- v13: 电化学源文件跟踪，与归档表独立。已看版本可在下一次扫描提交后确认。
+CREATE TABLE IF NOT EXISTS ec_watch_roots (
+    id INTEGER PRIMARY KEY,
+    path_key TEXT UNIQUE NOT NULL,
+    path TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 0,
+    seen_revision INTEGER NOT NULL DEFAULT 0,
+    scanned_at TEXT,
+    removed_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ec_watch_active ON ec_watch_roots(active) WHERE active = 1;
+
+CREATE TABLE IF NOT EXISTS ec_watch_dirs (
+    root_id INTEGER NOT NULL REFERENCES ec_watch_roots(id),
+    key TEXT NOT NULL,
+    parent TEXT NOT NULL,
+    path TEXT NOT NULL,
+    PRIMARY KEY (root_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_ec_watch_dir_parent ON ec_watch_dirs(root_id, parent);
+
+CREATE TABLE IF NOT EXISTS ec_watch_files (
+    id INTEGER PRIMARY KEY,
+    root_id INTEGER NOT NULL REFERENCES ec_watch_roots(id),
+    key TEXT,
+    parent TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    since_version INTEGER NOT NULL,
+    seen_digest TEXT,
+    seen_version INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (root_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_ec_watch_file_parent ON ec_watch_files(root_id, parent)
+    WHERE key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ec_watch_unread ON ec_watch_files(root_id, key)
+    WHERE key IS NOT NULL AND (seen_digest IS NULL OR seen_digest <> digest);
+
+CREATE TABLE IF NOT EXISTS ec_watch_history (
+    file_id INTEGER NOT NULL REFERENCES ec_watch_files(id),
+    root_id INTEGER NOT NULL REFERENCES ec_watch_roots(id),
+    key TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    since_version INTEGER NOT NULL,
+    until_version INTEGER NOT NULL,
+    PRIMARY KEY (file_id, since_version)
+);
+CREATE INDEX IF NOT EXISTS idx_ec_watch_history_path ON ec_watch_history(root_id, key);
+
+CREATE TABLE IF NOT EXISTS ec_watch_gaps (
+    root_id INTEGER NOT NULL REFERENCES ec_watch_roots(id),
+    key TEXT NOT NULL,
+    path TEXT NOT NULL,
+    subtree INTEGER NOT NULL,
+    baseline INTEGER NOT NULL,
+    PRIMARY KEY (root_id, key)
+);
 """
 
 

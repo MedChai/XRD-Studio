@@ -34,6 +34,7 @@ from ..electrochem.cex_viewer import CexViewer
 from ..electrochem.chi import ChiError
 from ..electrochem.chi_workspace import ChiWorkspace
 from ..electrochem.classify import classify_path, is_chi_file
+from ..electrochem.folder_watch import FolderWatch, FolderWatchError
 from ..high_ni import HighNiProfile, analyze_high_ni, default_profile
 from ..high_ni.analysis import as_two_theta
 from ..importers.loader import (
@@ -254,6 +255,7 @@ class Engine:
         self.db = Database(self.store.db_path)
         self.cex = CexViewer(self.store, self.db)
         self.chi = ChiWorkspace(self.store, self.db)
+        self.folder_watch = FolderWatch(self.db)
         # 已解析曲线缓存(§9.3)。见 _load_dataset_curve 的说明。
         self._curve_cache: dict[int, tuple[tuple, Curve]] = {}
 
@@ -270,7 +272,7 @@ class Engine:
             return _fail(exc)
         except PipelineError as exc:
             return _fail(exc)
-        except (CexError, ChiError) as exc:
+        except (CexError, ChiError, FolderWatchError) as exc:
             return _fail(exc)
         except Exception as exc:
             # traceback 进日志文件,不给用户看(§68)
@@ -2020,6 +2022,38 @@ class Engine:
 
     # ---------- 电化学数据(CEX + CHI 统一入口)----------
 
+    def _cmd_ec_watch_state(self, p: dict) -> dict:
+        return self.folder_watch.state()
+
+    def _cmd_ec_watch_select(self, p: dict) -> dict:
+        return self.folder_watch.select(p.get("path"))
+
+    def _cmd_ec_watch_start(self, p: dict) -> dict:
+        return self.folder_watch.start(p.get("rootId"))
+
+    def _cmd_ec_watch_status(self, p: dict) -> dict:
+        return self.folder_watch.status(p.get("taskId"))
+
+    def _cmd_ec_watch_cancel(self, p: dict) -> dict:
+        return self.folder_watch.cancel(p.get("taskId"))
+
+    def _cmd_ec_watch_seen(self, p: dict) -> dict:
+        key, version = p.get("key"), p.get("version")
+        if not isinstance(key, str) or type(version) is not int:
+            raise EngineError("请选择要标记为已看的条目")
+        return self.folder_watch.mark_seen(p.get("rootId"), key, p.get("subtree") is True, version)
+
+    def _cmd_ec_watch_listing(self, p: dict) -> dict:
+        key = p.get("key", "")
+        if not isinstance(key, str):
+            raise EngineError("请选择要查看的文件夹")
+        listing = self.folder_watch.listing(p.get("rootId"), key)
+        archived = self._archived_sources()
+        for entry in listing["entries"]:
+            if entry["kind"] != "folder" and (hit := archived.get(os.path.normcase(entry["path"]))):
+                entry["archived"] = hit
+        return listing
+
     def _cmd_ec_classify(self, p: dict) -> dict:
         """逐个识别路径类型,供拖放/文件选择分流。只读文件头,不解析全文。"""
         paths = p.get("paths") or []
@@ -2243,6 +2277,7 @@ class Engine:
         return self.cex.backup_legacy(p.get("sample_id"), target)
 
     def close(self) -> None:
+        self.folder_watch.close()
         try:
             self.cex.close()
             self.chi.close()

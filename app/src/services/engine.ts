@@ -26,6 +26,7 @@ import type {
   TrashKind,
   TrashListResult,
 } from "../types/engine";
+import { mockEcFolder } from "./mockEcFolder";
 
 /**
  * 单次显示最多传给前端的点数。引擎仍用全量数据计算峰和指标，
@@ -394,6 +395,8 @@ async function mockCommand(
   payload: Record<string, unknown>,
 ): Promise<EngineResponse<unknown>> {
   await new Promise((r) => setTimeout(r, 15)); // 模拟引擎往返
+  const folder = mockEcFolder(cmd, payload);
+  if (folder) return folder;
   switch (cmd) {
     case "datasets.curve": {
       const dsId = Number(payload.id ?? 1);

@@ -309,6 +309,6 @@ def test_v12_migration_adds_columns_idempotently(tmp_path):
         db = Database(path)
         columns = {row["name"] for row in db.query_all("PRAGMA table_info(chi_datasets)")}
         assert {"deleted_at", "updated_at"} <= columns
-        assert db.query_one("PRAGMA user_version")[0] == SCHEMA_VERSION == 12
+        assert db.query_one("PRAGMA user_version")[0] == SCHEMA_VERSION
         assert db.query_one("SELECT deleted_at FROM chi_datasets")["deleted_at"] is None
         db.close()
