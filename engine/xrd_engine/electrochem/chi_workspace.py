@@ -209,7 +209,9 @@ class ChiWorkspace:
         doc.fit = fit
         if doc.chi_id is not None:
             self.db.execute(
-                "UPDATE chi_datasets SET fit_json = ?, updated_at = datetime('now') WHERE id = ?",
+                """UPDATE chi_datasets SET fit_json = ?, updated_at = datetime('now'),
+                          dirty = 1, sync_rev = sync_rev + 1
+                   WHERE id = ?""",
                 (json.dumps(fit, allow_nan=False), doc.chi_id),
             )
         return {**fit, "saved": doc.chi_id is not None}
@@ -338,7 +340,7 @@ class ChiWorkspace:
             with self.db.transaction() as conn:
                 changed = conn.execute(
                     """UPDATE chi_datasets SET sample_id = ?, name = ?, stored_path = ?,
-                              updated_at = datetime('now')
+                              updated_at = datetime('now'), dirty = 1, sync_rev = sync_rev + 1
                        WHERE id = ? AND sample_id IS NULL""",
                     (sample_id, name, stored, chi_id),
                 ).rowcount

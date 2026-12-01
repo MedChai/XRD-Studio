@@ -55,6 +55,10 @@ if not "%CODE%"=="0" (
     exit /b %CODE%
 )
 
+rem Ensure target\release also has the matching sidecar so start.bat launches the latest build.
+"%PYTHON_EXE%" -I -c "import os, shutil; from pathlib import Path; t = Path(os.environ['TAURI_DIR']); s = t / 'sidecar'; r = t / 'target/release'; r.mkdir(parents=True, exist_ok=True); shutil.copy2(s / 'xrd-engine.exe', r / 'xrd-engine.exe'); d = r / '_internal'; shutil.rmtree(d, ignore_errors=True); shutil.copytree(s / '_internal', d)"
+if errorlevel 1 exit /b 1
+
 rem Publish only the current version, never an older installer left in bundle\nsis.
 "%PYTHON_EXE%" -I -c "import json, os, shutil, filecmp, sys; from pathlib import Path; t = Path(os.environ['TAURI_DIR']); config = json.loads((t / 'tauri.conf.json').read_text(encoding='utf-8-sig')); name = '{}_{}_x64-setup.exe'.format(config['productName'], config['version']); src = t / 'target/release/bundle/nsis' / name; dst = Path(os.environ['ROOT']) / name; shutil.copy2(src, dst); sys.exit(0 if filecmp.cmp(src, dst, shallow=False) else 'Installer verification failed')"
 if errorlevel 1 exit /b 1

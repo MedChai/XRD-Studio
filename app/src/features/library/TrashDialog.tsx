@@ -210,6 +210,7 @@ export function RowMenuItems({
 }) {
   const setRenaming = useUiStore((s) => s.setRenaming);
   const setEditingSample = useUiStore((s) => s.setEditingSample);
+  const setTransferDialog = useUiStore((s) => s.setTransferDialog);
   const deleteItem = useProjectStore((s) => s.deleteItem);
   const showToast = useUiStore((s) => s.showToast);
   const inCompare = usePlotStore((s) =>
@@ -248,6 +249,22 @@ export function RowMenuItems({
           }}
         >
           添加电化学数据
+        </button>
+      )}
+      {(table === "projects" || table === "samples") && (
+        <button
+          className="tr flex items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-[13px] text-[var(--text-primary)] hover:bg-[var(--hover)]"
+          onClick={() => {
+            onClose();
+            setTransferDialog({
+              mode: "export",
+              scope: table === "projects" ? "project" : "sample",
+              targetId: id,
+              targetName: name,
+            });
+          }}
+        >
+          {t.library.exportPackage}
         </button>
       )}
       {/* 只有数据集能加入对比 —— 项目/实验/批次是容器,没有曲线可画 */}

@@ -54,11 +54,12 @@ from ..models.types import (
     SmoothingParams,
 )
 from ..processing.downsample import select_minmax_indices
-from ..processing.pipeline import PipelineError, run_pipeline, validate_params
+from ..processing.pipeline import PipelineError, clear_stage_cache, run_pipeline, validate_params
 from ..services.data_store import DataStore, sha256_of_file
+from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.4.6"
+ENGINE_VERSION = "0.5.0"
 
 
 class EngineError(Exception):
@@ -256,8 +257,26 @@ class Engine:
         self.cex = CexViewer(self.store, self.db)
         self.chi = ChiWorkspace(self.store, self.db)
         self.folder_watch = FolderWatch(self.db)
+        self.transfer = TransferManager(
+            self.store,
+            self.db,
+            app_version=ENGINE_VERSION,
+            on_library_mutated=self._invalidate_all_caches,
+        )
+        self.sync = SyncManager(
+            self.store,
+            self.db,
+            on_library_mutated=self._invalidate_all_caches,
+        )
         # 已解析曲线缓存(§9.3)。见 _load_dataset_curve 的说明。
         self._curve_cache: dict[int, tuple[tuple, Curve]] = {}
+
+    def _invalidate_all_caches(self) -> None:
+        from ..peaks.annotate import invalidate_fit_cache
+
+        self._curve_cache.clear()
+        invalidate_fit_cache(None)
+        clear_stage_cache()
 
     # ---------- dispatch ----------
 
@@ -272,7 +291,7 @@ class Engine:
             return _fail(exc)
         except PipelineError as exc:
             return _fail(exc)
-        except (CexError, ChiError, FolderWatchError) as exc:
+        except (CexError, ChiError, FolderWatchError, TransferError, SyncError) as exc:
             return _fail(exc)
         except Exception as exc:
             # traceback 进日志文件,不给用户看(§68)
@@ -418,7 +437,8 @@ class Engine:
                 if legacy and isinstance(load_file(self.store.abs_path(legacy["stored_path"])), ColumnMappingRequired):
                     self.db.execute(
                         """UPDATE datasets SET x_column=?, y_column=?, x_min=?, x_max=?, step=?,
-                           point_count=?, grid=? WHERE id=?""",
+                           point_count=?, grid=?, updated_at=datetime('now'),
+                           dirty=1, sync_rev=sync_rev+1 WHERE id=?""",
                         (*ds.source_columns, float(ds.curve.x[0]), float(ds.curve.x[-1]),
                          float(np.median(np.diff(ds.curve.x))), ds.curve.point_count, ds.original_grid, legacy["id"]),
                     )
@@ -653,7 +673,8 @@ class Engine:
             conn.execute("DELETE FROM peaks WHERE analysis_id = ?", (analysis_id,))
             conn.execute("DELETE FROM domain_results WHERE analysis_id = ?", (analysis_id,))
         conn.execute(
-            """UPDATE analyses SET pipeline_json = ?, preset_id = ?, updated_at = datetime('now')
+            """UPDATE analyses SET pipeline_json = ?, preset_id = ?, updated_at = datetime('now'),
+                      dirty = 1, sync_rev = sync_rev + 1
                WHERE id = ?""",
             (json.dumps(pipeline, ensure_ascii=False), preset_id, analysis_id),
         )
@@ -732,7 +753,11 @@ class Engine:
         靠这份快照按位置把 hkl 合回新检出的峰,标注才不会蒸发。
         """
         if not context:
-            self.db.execute("UPDATE analyses SET annotation_json = NULL WHERE id = ?", (analysis_id,))
+            self.db.execute(
+                """UPDATE analyses SET annotation_json = NULL, updated_at = datetime('now'),
+                          dirty = 1, sync_rev = sync_rev + 1 WHERE id = ?""",
+                (analysis_id,),
+            )
             return None
         payload = dict(context, model="high_ni_layered")
         payload["pipelineHash"] = _pipeline_hash(pipeline)
@@ -748,7 +773,8 @@ class Engine:
             for pk in peaks
         ]
         self.db.execute(
-            "UPDATE analyses SET annotation_json = ? WHERE id = ?",
+            """UPDATE analyses SET annotation_json = ?, updated_at = datetime('now'),
+                      dirty = 1, sync_rev = sync_rev + 1 WHERE id = ?""",
             (json.dumps(payload, ensure_ascii=False), analysis_id),
         )
         return payload
@@ -789,8 +815,11 @@ class Engine:
             )
 
         analysis = self.db.query_one("SELECT * FROM analyses WHERE id = ?", (analysis_id,))
-        self.db.execute("UPDATE analyses SET peaks_pipeline_hash = ? WHERE id = ?",
-                        (self._peak_geometry(analysis)[1], analysis_id))
+        self.db.execute(
+            """UPDATE analyses SET peaks_pipeline_hash = ?, updated_at = datetime('now'),
+                      dirty = 1, sync_rev = sync_rev + 1 WHERE id = ?""",
+            (self._peak_geometry(analysis)[1], analysis_id),
+        )
 
     def _annotate_pipeline_peaks(self, result: ProcessingResult, dataset_id: int) -> dict | None:
         """就地给 pipeline 输出的峰打上晶面标注,返回本次拟合上下文。
@@ -936,12 +965,15 @@ class Engine:
         peak = recompute_peak_after_bound_edit(
             result.curve.x, y_metric, peak, float(p["left"]), float(p["right"])
         )
-        self.db.execute(
-            """UPDATE peaks SET left_bound=?, right_bound=?, area=?,
-                      manual_override=1, updated_at=datetime('now')
-               WHERE id=?""",
-            (peak.left_bound, peak.right_bound, peak.area, row["id"]),
-        )
+        with self.db.transaction() as conn:
+            conn.execute(
+                """UPDATE peaks SET left_bound=?, right_bound=?, area=?,
+                          manual_override=1, updated_at=datetime('now'),
+                          dirty=1, sync_rev=sync_rev+1
+                   WHERE id=?""",
+                (peak.left_bound, peak.right_bound, peak.area, row["id"]),
+            )
+            self.db.mark_analysis_dirty(row["analysis_id"], conn=conn)
         return {"peak": peak.to_dict()}
 
     def _cmd_peaks_annotate(self, p: dict) -> dict:
@@ -1002,7 +1034,8 @@ class Engine:
                     self.db.execute(
                         """UPDATE peaks SET hkl = ?, hkl_confidence = ?,
                                   dominance = ?, hkl_candidates = ?,
-                                  updated_at = datetime('now')
+                                  updated_at = datetime('now'),
+                                  dirty = 1, sync_rev = sync_rev + 1
                            WHERE id = ?""",
                         (
                             peak.hkl, peak.hkl_confidence,
@@ -1470,7 +1503,7 @@ class Engine:
                 "source": "refine_cell",
             }
 
-        with self.db.transaction():
+        with self.db.transaction() as conn:
             self.db.execute(
                 "DELETE FROM domain_results WHERE analysis_id = ? AND domain = ?",
                 (analysis["id"], "high_ni_layered"),
@@ -1488,6 +1521,7 @@ class Engine:
                     dataset["file_hash"],
                 ),
             )
+            self.db.mark_analysis_dirty(analysis["id"], conn=conn)
         return result
 
     # ---------- presets(§8.2 支撑场景 S5)----------
@@ -1637,6 +1671,8 @@ class Engine:
         if not fields:
             return {"updated": 0}
         fields.append("updated_at = datetime('now')")
+        fields.append("dirty = 1")
+        fields.append("sync_rev = sync_rev + 1")
         values.append(sample_id)
         cur = self.db.execute(
             f"UPDATE samples SET {', '.join(fields)} WHERE id = ?",
@@ -1793,7 +1829,8 @@ class Engine:
         ) is None:
             raise EngineError("对象不存在或已在回收站中")
         self.db.execute(
-            f"UPDATE {table} SET name = ?, updated_at = datetime('now') WHERE id = ?",
+            f"""UPDATE {table} SET name = ?, updated_at = datetime('now'),
+                       dirty = 1, sync_rev = sync_rev + 1 WHERE id = ?""",
             (name, row_id),
         )
         return {"id": row_id, "name": name}
@@ -1978,7 +2015,7 @@ class Engine:
         return {"purged": len(ordered), "removedFiles": removed}
 
     def _purge_entry(self, table: str, row_id: int) -> int:
-        with self.db.transaction() as conn:
+        with self.db.transaction():
             # dataset_ids_of 对电化学表返回的是电池/CHI 的 id,不能当成
             # dataset id 去清 XRD 缓存,这里只为 XRD 层级取。
             electrochem = table in ("ec_cells", "chi_datasets")
@@ -1995,7 +2032,7 @@ class Engine:
             else:
                 stored = [path for ds_id in ds_ids if (path := self.db.purge_dataset(ds_id)) is not None]
                 if table == "batches":
-                    conn.execute("DELETE FROM batches WHERE id=?", (row_id,))
+                    self.db.purge_batch(row_id)
         return self._remove_files(stored, ds_ids)
 
     def _remove_files(self, stored: list[str], ds_ids: list[int]) -> int:
@@ -2275,6 +2312,52 @@ class Engine:
     def _cmd_cex_backup_legacy(self, p: dict) -> dict:
         target = self._export_target(p.get("path"), "cex_legacy_backup.zip", bool(p.get("overwrite")))
         return self.cex.backup_legacy(p.get("sample_id"), target)
+
+    # ---------- 归档包导出导入（.xrdpkg）----------
+
+    def _cmd_transfer_export_start(self, p: dict) -> dict:
+        return self.transfer.export_start(p)
+
+    def _cmd_transfer_inspect(self, p: dict) -> dict:
+        return self.transfer.inspect_package(str(p.get("path") or ""))
+
+    def _cmd_transfer_import_start(self, p: dict) -> dict:
+        return self.transfer.import_start(p)
+
+    def _cmd_transfer_status(self, p: dict) -> dict:
+        return self.transfer.status(str(p.get("taskId") or ""))
+
+    def _cmd_transfer_cancel(self, p: dict) -> dict:
+        return self.transfer.cancel(str(p.get("taskId") or ""))
+
+    # ---------- 多端数据同步（WebDAV / S3）----------
+
+    def _cmd_sync_config_get(self, p: dict) -> dict:
+        return self.sync.config_get()
+
+    def _cmd_sync_config_set(self, p: dict) -> dict:
+        return self.sync.config_set(p)
+
+    def _cmd_sync_test(self, p: dict) -> dict:
+        return self.sync.test_connection(p or None)
+
+    def _cmd_sync_state(self, p: dict) -> dict:
+        return self.sync.state()
+
+    def _cmd_sync_start(self, p: dict) -> dict:
+        return self.sync.start(p)
+
+    def _cmd_sync_status(self, p: dict) -> dict:
+        return self.sync.status(str(p.get("taskId") or ""))
+
+    def _cmd_sync_cancel(self, p: dict) -> dict:
+        return self.sync.cancel(str(p.get("taskId") or ""))
+
+    def _cmd_sync_conflicts_list(self, p: dict) -> dict:
+        return self.sync.conflicts_list()
+
+    def _cmd_sync_conflict_resolve(self, p: dict) -> dict:
+        return self.sync.conflict_resolve(int(p.get("id")), str(p.get("choice") or ""))
 
     def close(self) -> None:
         self.folder_watch.close()

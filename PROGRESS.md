@@ -7,6 +7,13 @@
 
 ---
 
+## 2026-12-01：0.5.0 数据导出导入与多端同步（`MedChai/feat-data-export-import`）
+
+- **数据库底座升级（`SCHEMA_VERSION = 14`）**：为 12 张业务实体表（项目/实验/批次/XRD 数据集/分析/峰/高镍结果/预设/材料档案/蓝电 CEX/电化学分析/辰华 CHI）补齐全局 `uuid`、`dirty`、`sync_rev` 与自动触发器，新增 `sync_meta`、`sync_tombstones`（彻底删除墓碑）、`sync_conflicts`；同步密钥经 Windows DPAPI 加密独立保存在 `sync_secrets.dat`。
+- **`.xrdpkg` 归档包导出与导入**：支持整库全量备份（可选包含回收站）、单项目导出、单实验导出（包含 XRD 原始文件、分析参数、峰表/晶面标注及已归档蓝电 CEX / 辰华 CHI）；导入前执行 `transfer.inspect` 预检并提示重复数据，支持「作为新项目导入」「合并到已有项目」「整库替换恢复（自动先备份当前库到 `backups/`）」，并支持直接拖入 `.xrdpkg` 触发导入。
+- **WebDAV / S3 多端增量同步**：纯标准库实现 `WebDAVRemote` 与 `S3Remote`（AWS SigV4，支持 Path-Style / Virtual-Hosted-Style，兼容 MinIO / RustFS / 自建 WebDAV）；按 `blobs/<sha256>` 哈希去重传文件，按 `ops/` 增量先拉后推，双端并发修改同一分析或拟合结果时进入 `sync_conflicts` 由用户选择保留本机或采用远端；顶栏新增同步状态指示与冲突解决弹窗，设置新增「数据同步」页。
+- **版本与安装包**：全仓版本号升至 `0.5.0`，`build-installer.bat` 构建完成同时镜像 sidecar 至 `target/release/`（保障 `start.bat` 打开最新版）并生成根目录安装包 `XRD Studio_0.5.0_x64-setup.exe`。
+
 ## 2026-11-29：出版图手动排版（试用分支）
 
 - 在 XRD、电化学曲线的「导出图」预览中拖动图例；拖右下角等比缩放，横排图例还可拖左右边缘改变换行宽度。电化学图例移入框内后，原先预留的顶部空间交还给曲线。

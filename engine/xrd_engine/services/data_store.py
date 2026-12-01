@@ -62,7 +62,7 @@ class DataStore:
     def __init__(self, data_root: str | Path):
         self.root = Path(data_root).resolve()
         self._lock = threading.Lock()
-        for sub in ("database", "projects", "data", "cache", "exports", "logs"):
+        for sub in ("database", "projects", "data", "cache", "exports", "logs", "backups"):
             (self.root / sub).mkdir(parents=True, exist_ok=True)
 
     # --- 路径 ---
@@ -118,6 +118,46 @@ class DataStore:
                     **metadata,
                 }
                 (dest_dir / "metadata.json").write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except Exception:
+                self.remove_stored(dest.relative_to(self.root).as_posix())
+                raise
+
+        return dest.relative_to(self.root).as_posix(), file_hash
+
+    def import_from_blob(
+        self,
+        blob_path: str | Path,
+        filename: str,
+        source_path: str,
+        metadata: dict,
+        *,
+        project_folder: str,
+    ) -> tuple[str, str]:
+        """从已存在的暂存文件（如同步下载或归档包解出的 blob）复制并按原文件名落入项目目录。"""
+        src = Path(blob_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"暂存文件不存在:{src}")
+        name = Path(filename).name
+        if not name or name in (".", ".."):
+            raise ValueError("文件名无效")
+
+        with self._lock:
+            ulid = generate_ulid()
+            dest = self.project_file(project_folder, ulid, name)
+            dest.parent.mkdir(parents=True, exist_ok=False)
+            try:
+                shutil.copy2(src, dest)
+                file_hash = sha256_of_file(dest)
+                meta = {
+                    "original_filename": name,
+                    "source_path": source_path,
+                    "file_hash": file_hash,
+                    "imported_at": datetime.now().isoformat(timespec="seconds"),
+                    **metadata,
+                }
+                (dest.parent / "metadata.json").write_text(
                     json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
             except Exception:

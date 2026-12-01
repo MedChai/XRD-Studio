@@ -22,6 +22,9 @@ import type {
   RestoreResult,
   SampleNode,
   SoftDeleteResult,
+  SyncConfig,
+  SyncConflictItem,
+  SyncState,
   TrashItem,
   TrashKind,
   TrashListResult,
@@ -645,8 +648,8 @@ async function mockCommand(
     }
     case "projects.list": {
       const projects: ProjectNode[] = [
-        { id: 1, name: mockRenamed.get("projects:1") ?? "LFP Study", description: "" },
-        { id: 2, name: mockRenamed.get("projects:2") ?? "NCM Study", description: "" },
+        { id: 1, uuid: "mock-proj-1", name: mockRenamed.get("projects:1") ?? "LFP Study", description: "" },
+        { id: 2, uuid: "mock-proj-2", name: mockRenamed.get("projects:2") ?? "NCM Study", description: "" },
       ];
       return ok({
         projects: projects.filter((p) => !isTrashed("projects", p.id)),
@@ -906,10 +909,123 @@ async function mockCommand(
       return ok({ items: [], historyCount: 0 });
     case "chi.legacy":
       return ok({ items: [] });
+    case "transfer.export_start":
+      return ok({ taskId: "mock-export-1" });
+    case "transfer.import_start":
+      return ok({ taskId: "mock-import-1" });
+    case "transfer.status":
+      return ok({
+        taskId: String(payload.taskId ?? "mock-task"),
+        kind: String(payload.taskId ?? "").includes("import") ? "import" : "export",
+        status: "done",
+        phase: "完成",
+        done: 1,
+        total: 1,
+        bytesProcessed: 1024,
+        error: "",
+        detail: "",
+        result: { path: "mock_backup.xrdpkg", projects: 1, samples: 1, datasets: 1, ec_cells: 0, chi_datasets: 0 },
+      });
+    case "transfer.cancel":
+      return ok({ taskId: String(payload.taskId ?? ""), status: "cancelled" });
+    case "transfer.inspect":
+      return ok({
+        path: String(payload.path ?? "mock_backup.xrdpkg"),
+        manifest: {
+          formatVersion: 1,
+          appVersion: "0.5.0",
+          scope: "library",
+          exportedAt: new Date().toISOString(),
+          includeTrash: false,
+          counts: { projects: 1, samples: 1, datasets: 2, ec_cells: 1, chi_datasets: 0 },
+          blobBytes: 204800,
+        },
+        projects: [{ uuid: "mock-proj-1", name: "LFP Study" }],
+        conflicts: { projects: [], duplicateXrd: 0, duplicateCex: 0, duplicateChi: 0 },
+      });
+    case "sync.config_get":
+      return ok(mockSyncConfig);
+    case "sync.config_set": {
+      mockSyncConfig = {
+        ...mockSyncConfig,
+        protocol: (payload.protocol as SyncConfig["protocol"]) ?? mockSyncConfig.protocol,
+        endpoint: String(payload.endpoint ?? mockSyncConfig.endpoint),
+        bucket: String(payload.bucket ?? mockSyncConfig.bucket),
+        prefix: String(payload.prefix ?? mockSyncConfig.prefix),
+        username: String(payload.username ?? mockSyncConfig.username),
+        hasPassword: payload.clearPassword ? false : (Boolean(payload.password) || mockSyncConfig.hasPassword),
+        region: String(payload.region ?? mockSyncConfig.region),
+        pathStyle: payload.pathStyle !== undefined ? Boolean(payload.pathStyle) : mockSyncConfig.pathStyle,
+        verifyTls: payload.verifyTls !== undefined ? Boolean(payload.verifyTls) : mockSyncConfig.verifyTls,
+        autoSync: (payload.autoSync as SyncConfig["autoSync"]) ?? mockSyncConfig.autoSync,
+        selectedProjectUuids: (payload.selectedProjectUuids as string[]) ?? mockSyncConfig.selectedProjectUuids,
+      };
+      return ok(mockSyncConfig);
+    }
+    case "sync.test":
+      return ok({ ok: true, protocol: mockSyncConfig.protocol, repoInitialized: true, remoteOps: 0 });
+    case "sync.state":
+      return ok({
+        configured: mockSyncConfig.protocol !== "none" && Boolean(mockSyncConfig.endpoint),
+        protocol: mockSyncConfig.protocol,
+        autoSync: mockSyncConfig.autoSync,
+        dirtyCount: 0,
+        openConflicts: mockSyncConflicts.length,
+        lastSyncAt: mockSyncConfig.lastSyncAt,
+        lastRemoteSeq: mockSyncConfig.lastRemoteSeq,
+        runningTask: null,
+      } satisfies SyncState);
+    case "sync.start":
+      return ok({ taskId: "mock-sync-1" });
+    case "sync.status":
+      return ok({
+        taskId: String(payload.taskId ?? "mock-sync-1"),
+        status: "done",
+        phase: "完成",
+        done: 1,
+        total: 1,
+        bytesTransferred: 0,
+        error: "",
+        detail: "",
+        result: {
+          pulled: { ops: 0, datasets: 0, ec_cells: 0, chi_datasets: 0, conflicts: 0 },
+          pushed: { blobs: 0, opSeq: null },
+          lastSyncAt: new Date().toISOString(),
+          dirtyCount: 0,
+        },
+      });
+    case "sync.cancel":
+      return ok({ taskId: String(payload.taskId ?? ""), status: "cancelled" });
+    case "sync.conflicts_list":
+      return ok({ conflicts: mockSyncConflicts });
+    case "sync.conflict_resolve": {
+      const id = Number(payload.id);
+      const idx = mockSyncConflicts.findIndex((c) => c.id === id);
+      if (idx >= 0) mockSyncConflicts.splice(idx, 1);
+      return ok({ id, choice: String(payload.choice ?? "local") });
+    }
     default:
       return fail(`mock: 未实现命令 ${cmd}`);
   }
 }
+
+let mockSyncConfig: SyncConfig = {
+  protocol: "none",
+  endpoint: "",
+  bucket: "",
+  prefix: "xrd-studio",
+  username: "",
+  hasPassword: false,
+  region: "us-east-1",
+  pathStyle: true,
+  verifyTls: true,
+  autoSync: "manual",
+  selectedProjectUuids: [],
+  deviceId: "mock-device-1",
+  lastSyncAt: null,
+  lastRemoteSeq: 0,
+};
+const mockSyncConflicts: SyncConflictItem[] = [];
 
 function ok<T>(data: T): EngineResponse<T> {
   return { ok: true, data };

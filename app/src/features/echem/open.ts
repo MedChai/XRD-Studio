@@ -13,6 +13,7 @@ import { lastEcDir, rememberEcFiles } from "./recent";
 export const EC_EXTENSIONS = ["cex", "txt", "csv"];
 const isCex = (path: string) => /\.cex$/i.test(path);
 const isText = (path: string) => /\.(txt|csv)$/i.test(path);
+const isXrdPkg = (path: string) => /\.xrdpkg$/i.test(path);
 
 export async function ecCommand<T>(name: string, payload: Record<string, unknown> = {}): Promise<T> {
   const response = await engineCommand<T>(`ec.${name}`, payload);
@@ -69,9 +70,14 @@ export async function chooseEcFiles(sampleId?: number) {
   }
 }
 
-/** 拖放分流:蓝电与辰华 CV/EIS 打开为电化学数据,其余交给 XRD 导入。 */
+/** 拖放分流:归档包打开导入预览、蓝电与辰华 CV/EIS 打开为电化学数据,其余交给 XRD 导入。 */
 export async function routeDroppedPaths(paths: string[]) {
-  const rest = paths.filter((path) => !isCex(path));
+  const pkgs = paths.filter(isXrdPkg);
+  if (pkgs.length > 0) {
+    useUiStore.getState().setTransferDialog({ mode: "import", path: pkgs[0] });
+  }
+  const nonPkg = paths.filter((path) => !isXrdPkg(path));
+  const rest = nonPkg.filter((path) => !isCex(path));
   let chi: string[] = [];
   let other = rest;
   if (rest.some(isText)) {
@@ -84,7 +90,7 @@ export async function routeDroppedPaths(paths: string[]) {
       // 识别失败时按原行为当作 XRD 文件处理
     }
   }
-  const ec = [...paths.filter(isCex), ...chi];
+  const ec = [...nonPkg.filter(isCex), ...chi];
   if (ec.length) await openEcFiles(ec);
   if (other.length) useUiStore.getState().setPendingDropPaths(other);
 }

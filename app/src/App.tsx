@@ -27,6 +27,8 @@ import { chooseEcFiles, routeDroppedPaths } from "./features/echem/open";
 import { CommandPalette } from "./features/settings/CommandPalette";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { TrendPanel } from "./features/trend/TrendPanel";
+import { TransferDialog } from "./features/transfer/TransferDialog";
+import { SyncStatusDialog } from "./features/sync/SyncStatusDialog";
 import {
   applyTheme,
   useAnalysisStore,
@@ -34,6 +36,7 @@ import {
   usePlotStore,
   useProjectStore,
   useSelectionStore,
+  useSyncStore,
   useUiStore,
 } from "./stores";
 import { Button } from "./components/controls";
@@ -76,6 +79,16 @@ export default function App() {
     });
     // 回收站徽标要在启动时就有数
     void useProjectStore.getState().loadTrash();
+    // 启动时刷新同步状态；如用户开启了「启动时自动同步」则静默拉取推送一次
+    void useSyncStore
+      .getState()
+      .refreshState()
+      .then(() => {
+        const st = useSyncStore.getState().syncState;
+        if (st?.configured && st.autoSync === "startup") {
+          void useSyncStore.getState().startSync(true);
+        }
+      });
   }, [loadLibrary]);
 
   // 全局键盘(§44/§73)
@@ -180,6 +193,8 @@ export default function App() {
       <EcArchiveDialog />
       <CommandPalette />
       <SettingsDialog />
+      <TransferDialog />
+      <SyncStatusDialog />
       {trendOpen && <TrendPanel onClose={() => setTrendOpen(false)} />}
       <Toast />
     </div>

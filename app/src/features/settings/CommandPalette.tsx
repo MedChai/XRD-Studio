@@ -3,11 +3,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
+  Archive,
   Download,
   FolderPlus,
   Maximize2,
   Moon,
   Pencil,
+  RefreshCw,
   Search,
   Sun,
   TrendingUp,
@@ -20,6 +22,7 @@ import {
   useAppStore,
   usePlotStore,
   useProjectStore,
+  useSyncStore,
   useUiStore,
 } from "../../stores";
 import { useSelectionStore } from "../../stores";
@@ -200,6 +203,34 @@ export function CommandPalette() {
         icon: <Trash2 size={14} />,
         group: t.command.groupCommands,
         run: () => useUiStore.getState().setTrashOpen(true),
+      },
+      {
+        id: "exportPackageLibrary",
+        label: t.command.exportPackageLibrary,
+        icon: <Archive size={14} />,
+        group: t.command.groupCommands,
+        run: () => useUiStore.getState().setTransferDialog({ mode: "export", scope: "library" }),
+      },
+      {
+        id: "importPackage",
+        label: t.command.importPackage,
+        icon: <Upload size={14} />,
+        group: t.command.groupCommands,
+        run: () => useUiStore.getState().setTransferDialog({ mode: "import" }),
+      },
+      {
+        id: "syncNow",
+        label: t.command.syncNow,
+        icon: <RefreshCw size={14} />,
+        group: t.command.groupCommands,
+        run: () => {
+          const st = useSyncStore.getState().syncState;
+          if (!st?.configured) {
+            useUiStore.getState().setSettingsOpen(true, "Sync");
+          } else {
+            void useSyncStore.getState().startSync(false);
+          }
+        },
       },
       {
         id: "theme",

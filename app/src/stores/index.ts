@@ -13,6 +13,9 @@ import type {
   RestoreResult,
   SampleNode,
   SoftDeleteResult,
+  SyncConflictItem,
+  SyncState,
+  SyncTaskStatus,
   ThemeMode,
   TrashItem,
   TrashKind,
@@ -938,6 +941,16 @@ export const useEcLibraryStore = create<EcLibraryState>((set, get) => ({
   invalidate: () => set((state) => ({ bySample: {}, revision: state.revision + 1 })),
 }));
 
+export interface TransferDialogRequest {
+  mode: "export" | "import";
+  scope?: "library" | "project" | "sample";
+  targetId?: number;
+  targetName?: string;
+  path?: string;
+}
+
+export type SettingsTabId = "General" | "Appearance" | "Data" | "Sync" | "Plot" | "About";
+
 interface UiState {
   importOpen: boolean;
   paletteOpen: boolean;
@@ -952,6 +965,9 @@ interface UiState {
   /** 正在编辑信息的实验(样品)。null = 弹窗关闭。 */
   editingSample: { id: number; name: string } | null;
   settingsOpen: boolean;
+  settingsTab: SettingsTabId;
+  transferDialog: TransferDialogRequest | null;
+  syncModalOpen: boolean;
   newProjectOpen: boolean;
   trashOpen: boolean;
   /** 重命名弹窗的目标;null 表示关闭 */
@@ -969,7 +985,9 @@ interface UiState {
   setTrendOpen: (v: boolean) => void;
   setLibraryView: (v: UiState["libraryView"]) => void;
   setEditingSample: (v: { id: number; name: string } | null) => void;
-  setSettingsOpen: (v: boolean) => void;
+  setSettingsOpen: (v: boolean, tab?: SettingsTabId) => void;
+  setTransferDialog: (v: TransferDialogRequest | null) => void;
+  setSyncModalOpen: (v: boolean) => void;
   setNewProjectOpen: (v: boolean) => void;
   setTrashOpen: (v: boolean) => void;
   setRenaming: (v: UiState["renaming"]) => void;
@@ -988,6 +1006,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   libraryView: "samples",
   editingSample: null,
   settingsOpen: false,
+  settingsTab: "Appearance",
+  transferDialog: null,
+  syncModalOpen: false,
   newProjectOpen: false,
   trashOpen: false,
   renaming: null,
@@ -1000,7 +1021,10 @@ export const useUiStore = create<UiState>((set, get) => ({
   setTrendOpen: (trendOpen) => set({ trendOpen }),
   setLibraryView: (libraryView) => set({ libraryView }),
   setEditingSample: (editingSample) => set({ editingSample }),
-  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setSettingsOpen: (settingsOpen, tab) =>
+    set((s) => ({ settingsOpen, settingsTab: tab ?? s.settingsTab })),
+  setTransferDialog: (transferDialog) => set({ transferDialog }),
+  setSyncModalOpen: (syncModalOpen) => set({ syncModalOpen }),
   setNewProjectOpen: (newProjectOpen) => set({ newProjectOpen }),
   setTrashOpen: (trashOpen) => set({ trashOpen }),
   setRenaming: (renaming) => set({ renaming }),
@@ -1021,5 +1045,119 @@ export const useUiStore = create<UiState>((set, get) => ({
     const prev = get()._toastTimer;
     if (prev != null) window.clearTimeout(prev);
     set({ toast: null, _toastTimer: null });
+  },
+}));
+
+// ---------------- syncStore ----------------
+
+interface SyncStoreState {
+  syncState: SyncState | null;
+  task: SyncTaskStatus | null;
+  conflicts: SyncConflictItem[];
+  syncing: boolean;
+  refreshState: () => Promise<void>;
+  refreshConflicts: () => Promise<void>;
+  startSync: (silent?: boolean) => Promise<void>;
+  cancelSync: () => Promise<void>;
+  resolveConflict: (id: number, choice: "local" | "remote") => Promise<void>;
+}
+
+let syncPollTimer: number | null = null;
+
+async function afterRemoteLibraryMutated(pulledDatasets: number, pulledEc: number, pulledChi: number) {
+  if (pulledDatasets > 0 || pulledEc > 0 || pulledChi > 0) {
+    await useProjectStore.getState().load();
+    await useProjectStore.getState().loadTrash();
+    useEcLibraryStore.getState().invalidate();
+    const curDs = useAnalysisStore.getState().loadedDatasetId;
+    const status = useAnalysisStore.getState().status;
+    if (curDs != null && status === "idle") {
+      await useAnalysisStore.getState().loadDataset(curDs);
+    }
+  }
+}
+
+export const useSyncStore = create<SyncStoreState>((set, get) => ({
+  syncState: null,
+  task: null,
+  conflicts: [],
+  syncing: false,
+  refreshState: async () => {
+    const r = await engineCommand<SyncState>("sync.state");
+    if (r.ok) {
+      set({
+        syncState: r.data,
+        syncing: r.data.runningTask != null,
+        task: r.data.runningTask ?? get().task,
+      });
+    }
+  },
+  refreshConflicts: async () => {
+    const r = await engineCommand<{ conflicts: SyncConflictItem[] }>("sync.conflicts_list");
+    if (r.ok) set({ conflicts: r.data.conflicts });
+  },
+  startSync: async (silent = false) => {
+    if (get().syncing) return;
+    set({ syncing: true });
+    const startRes = await engineCommand<{ taskId: string }>("sync.start");
+    if (!startRes.ok) {
+      set({ syncing: false });
+      if (!silent) useUiStore.getState().showToast("error", startRes.error);
+      return;
+    }
+    const taskId = startRes.data.taskId;
+    const poll = async () => {
+      const st = await engineCommand<SyncTaskStatus>("sync.status", { taskId });
+      if (!st.ok) {
+        set({ syncing: false });
+        return;
+      }
+      set({ task: st.data });
+      if (st.data.status === "queued" || st.data.status === "running") {
+        syncPollTimer = window.setTimeout(() => void poll(), 250);
+        return;
+      }
+      syncPollTimer = null;
+      set({ syncing: false });
+      await get().refreshState();
+      await get().refreshConflicts();
+      if (st.data.status === "done") {
+        const p = st.data.result.pulled;
+        const pushedOps = st.data.result.pushed?.opSeq != null ? 1 : 0;
+        const pulledCount = (p?.datasets ?? 0) + (p?.ec_cells ?? 0) + (p?.chi_datasets ?? 0);
+        await afterRemoteLibraryMutated(p?.datasets ?? 0, p?.ec_cells ?? 0, p?.chi_datasets ?? 0);
+        if ((p?.conflicts ?? 0) > 0) {
+          useUiStore.getState().showToast("error", t.sync.conflictCount(p?.conflicts ?? 0));
+          useUiStore.getState().setSyncModalOpen(true);
+        } else if (!silent) {
+          useUiStore.getState().showToast("success", t.sync.syncDone(pulledCount, pushedOps));
+        }
+      } else if (st.data.status === "error" && !silent) {
+        useUiStore.getState().showToast("error", st.data.error || "同步失败");
+      }
+    };
+    if (syncPollTimer != null) window.clearTimeout(syncPollTimer);
+    void poll();
+  },
+  cancelSync: async () => {
+    const taskId = get().task?.taskId;
+    if (!taskId) return;
+    await engineCommand("sync.cancel", { taskId });
+  },
+  resolveConflict: async (id, choice) => {
+    const r = await engineCommand("sync.conflict_resolve", { id, choice });
+    if (!r.ok) {
+      useUiStore.getState().showToast("error", r.error);
+      return;
+    }
+    useUiStore.getState().showToast("success", t.sync.resolved);
+    await get().refreshConflicts();
+    await get().refreshState();
+    await useProjectStore.getState().load();
+    useEcLibraryStore.getState().invalidate();
+    const curDs = useAnalysisStore.getState().loadedDatasetId;
+    if (curDs != null && choice === "remote") {
+      await useAnalysisStore.getState().loadDataset(curDs);
+    }
   },
 }));

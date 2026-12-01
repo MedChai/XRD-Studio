@@ -1,10 +1,11 @@
 Metadata-Version: 2.4
 Name: xrd-engine
-Version: 0.3.0
+Version: 0.4.8
 Summary: XRD Studio 分析引擎
 Requires-Python: >=3.11
-Requires-Dist: numpy>=1.26
+Requires-Dist: numpy>=2.0
 Requires-Dist: scipy>=1.11
+Requires-Dist: openpyxl>=3.1
 Provides-Extra: dev
 Requires-Dist: pytest>=8.0; extra == "dev"
 Requires-Dist: pytest-cov>=5.0; extra == "dev"

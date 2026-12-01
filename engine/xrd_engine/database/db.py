@@ -12,12 +12,38 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
+
+SYNC_TABLES: tuple[str, ...] = (
+    "projects",
+    "samples",
+    "batches",
+    "datasets",
+    "analyses",
+    "peaks",
+    "domain_results",
+    "analysis_presets",
+    "material_profiles",
+    "ec_cells",
+    "ec_analyses",
+    "chi_datasets",
+)
 
 # 从 v2 → v3 的增量迁移(向后兼容,已存在的库只加列不重建表)。
 # (schema_version, table, column, ddl) —— ddl 执行前会先判列是否存在。
 _MIGRATIONS: tuple[tuple[int, str, str, str], ...] = (
+    # v14: 跨端导出导入与 WebDAV/S3 同步底座（全局 UUID、脏标记、逻辑修订号）。
+    *(
+        entry
+        for table in SYNC_TABLES
+        for entry in (
+            (14, table, "uuid", f"ALTER TABLE {table} ADD COLUMN uuid TEXT"),
+            (14, table, "dirty", f"ALTER TABLE {table} ADD COLUMN dirty INTEGER NOT NULL DEFAULT 1"),
+            (14, table, "sync_rev", f"ALTER TABLE {table} ADD COLUMN sync_rev INTEGER NOT NULL DEFAULT 0"),
+        )
+    ),
     # v12:CHI 数据挂进实验树后需要回收站与重命名。SQLite 的 ADD COLUMN
     # 不接受 datetime('now') 这类非常量默认值,updated_at 只能可空。
     (12, "chi_datasets", "deleted_at", "ALTER TABLE chi_datasets ADD COLUMN deleted_at TEXT"),
@@ -75,16 +101,20 @@ _TABLE_DEPTH = {
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     name TEXT NOT NULL,
     storage_folder TEXT,
     description TEXT DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-    deleted_at TEXT
+    deleted_at TEXT,
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
     name TEXT NOT NULL,
     storage_folder TEXT,
@@ -101,11 +131,14 @@ CREATE TABLE IF NOT EXISTS samples (
     links_json TEXT DEFAULT '[]',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-    deleted_at TEXT
+    deleted_at TEXT,
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS datasets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     sample_id INTEGER NOT NULL REFERENCES samples(id),
     name TEXT NOT NULL,
     original_filename TEXT NOT NULL,
@@ -125,11 +158,14 @@ CREATE TABLE IF NOT EXISTS datasets (
     imported_at TEXT NOT NULL DEFAULT (datetime('now')),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-    deleted_at TEXT
+    deleted_at TEXT,
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS analyses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     dataset_id INTEGER NOT NULL REFERENCES datasets(id),
     preset_id INTEGER REFERENCES analysis_presets(id),
     pipeline_json TEXT NOT NULL DEFAULT '{}',
@@ -137,11 +173,14 @@ CREATE TABLE IF NOT EXISTS analyses (
     annotation_json TEXT,
     peaks_pipeline_hash TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS peaks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     analysis_id INTEGER NOT NULL REFERENCES analyses(id),
     position REAL NOT NULL,
     intensity REAL NOT NULL,
@@ -155,31 +194,40 @@ CREATE TABLE IF NOT EXISTS peaks (
     dominance REAL,
     hkl_candidates TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS batches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     sample_id INTEGER NOT NULL REFERENCES samples(id),
     name TEXT NOT NULL,
     source_path TEXT DEFAULT '',
     notes TEXT DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-    deleted_at TEXT
+    deleted_at TEXT,
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS analysis_presets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
     name TEXT NOT NULL,
     pipeline_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS material_profiles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
     name TEXT NOT NULL,
     family TEXT NOT NULL DEFAULT 'high_ni_layered',
@@ -192,11 +240,14 @@ CREATE TABLE IF NOT EXISTS material_profiles (
     reference_dataset_id INTEGER REFERENCES datasets(id),
     thresholds_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS domain_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     analysis_id INTEGER NOT NULL REFERENCES analyses(id),
     profile_id INTEGER REFERENCES material_profiles(id),
     domain TEXT NOT NULL,
@@ -204,7 +255,9 @@ CREATE TABLE IF NOT EXISTS domain_results (
     warnings_json TEXT NOT NULL DEFAULT '[]',
     source_hash TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_samples_project ON samples(project_id);
@@ -222,6 +275,7 @@ CREATE INDEX IF NOT EXISTS idx_domain_results_analysis
 -- 旧表格的循环统计、分析记录和磁盘缓存供历史备份读取。
 CREATE TABLE IF NOT EXISTS ec_cells (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     sample_id INTEGER NOT NULL REFERENCES samples(id),
     name TEXT NOT NULL,
     original_filename TEXT NOT NULL,
@@ -234,7 +288,9 @@ CREATE TABLE IF NOT EXISTS ec_cells (
     imported_at TEXT NOT NULL DEFAULT (datetime('now')),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-    deleted_at TEXT
+    deleted_at TEXT,
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ec_cycles (
@@ -255,6 +311,7 @@ CREATE TABLE IF NOT EXISTS ec_cycles (
 
 CREATE TABLE IF NOT EXISTS ec_analyses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     cell_id INTEGER NOT NULL REFERENCES ec_cells(id),
     kind TEXT NOT NULL,
     params_json TEXT NOT NULL DEFAULT '{}',
@@ -262,7 +319,9 @@ CREATE TABLE IF NOT EXISTS ec_analyses (
     result_json TEXT NOT NULL DEFAULT '{}',
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_ec_cells_sample ON ec_cells(sample_id);
@@ -271,6 +330,7 @@ CREATE INDEX IF NOT EXISTS idx_ec_analyses_cell ON ec_analyses(cell_id, kind);
 
 CREATE TABLE IF NOT EXISTS chi_datasets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT,
     sample_id INTEGER REFERENCES samples(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('CV', 'EIS')),
     name TEXT NOT NULL,
@@ -280,7 +340,9 @@ CREATE TABLE IF NOT EXISTS chi_datasets (
     point_count INTEGER NOT NULL,
     fit_json TEXT,
     updated_at TEXT,
-    deleted_at TEXT
+    deleted_at TEXT,
+    dirty INTEGER NOT NULL DEFAULT 1,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_chi_sample_hash ON chi_datasets(sample_id, sha256);
 
@@ -345,7 +407,46 @@ CREATE TABLE IF NOT EXISTS ec_watch_gaps (
     baseline INTEGER NOT NULL,
     PRIMARY KEY (root_id, key)
 );
+
+-- v14: 多端同步状态、删除墓碑与并发冲突队列（非涉密配置）
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    entity_uuid TEXT NOT NULL,
+    deleted_at TEXT NOT NULL DEFAULT (datetime('now')),
+    device_id TEXT NOT NULL DEFAULT '',
+    synced INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sync_tombstones_unsynced ON sync_tombstones(synced);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    entity_uuid TEXT NOT NULL,
+    title TEXT NOT NULL,
+    local_json TEXT NOT NULL,
+    remote_json TEXT NOT NULL,
+    remote_device TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_open
+    ON sync_conflicts(resolved_at) WHERE resolved_at IS NULL;
 """
+
+
+def _uuid_expr() -> str:
+    return (
+        "lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || "
+        "substr(hex(randomblob(2)), 2) || '-' || "
+        "substr('89ab', 1 + (abs(random()) % 4), 1) || "
+        "substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))"
+    )
 
 
 class Database:
@@ -388,6 +489,34 @@ class Database:
                 }
                 if col not in cols:
                     conn.execute(ddl)
+            # v14: 为存量行补齐 uuid、chi_datasets.updated_at、唯一索引与自动填充触发器
+            for table in SYNC_TABLES:
+                missing = conn.execute(
+                    f"SELECT id FROM {table} WHERE uuid IS NULL OR uuid = ''"
+                ).fetchall()
+                if missing:
+                    conn.executemany(
+                        f"UPDATE {table} SET uuid = ? WHERE id = ?",
+                        [(str(uuid4()), row["id"]) for row in missing],
+                    )
+                conn.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uuid ON {table}(uuid)"
+                )
+                conn.execute(
+                    f"""CREATE TRIGGER IF NOT EXISTS trg_{table}_uuid
+                        AFTER INSERT ON {table}
+                        WHEN NEW.uuid IS NULL OR NEW.uuid = ''
+                        BEGIN
+                            UPDATE {table} SET uuid = {_uuid_expr()} WHERE id = NEW.id;
+                        END"""
+                )
+            conn.execute(
+                "UPDATE chi_datasets SET updated_at = datetime('now') WHERE updated_at IS NULL"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('device_id', ?)",
+                (str(uuid4()),),
+            )
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
@@ -518,7 +647,8 @@ class Database:
         self._check_table(table)
         cur = self.execute(
             f"""UPDATE {table} SET deleted_at = datetime('now'),
-                       updated_at = datetime('now')
+                       updated_at = datetime('now'),
+                       dirty = 1, sync_rev = sync_rev + 1
                WHERE id = ? AND deleted_at IS NULL""",
             (row_id,),
         )
@@ -528,11 +658,58 @@ class Database:
         """从回收站恢复一行。返回是否真的改动了行。"""
         self._check_table(table)
         cur = self.execute(
-            f"""UPDATE {table} SET deleted_at = NULL, updated_at = datetime('now')
+            f"""UPDATE {table} SET deleted_at = NULL, updated_at = datetime('now'),
+                       dirty = 1, sync_rev = sync_rev + 1
                WHERE id = ? AND deleted_at IS NOT NULL""",
             (row_id,),
         )
         return cur.rowcount > 0
+
+    # --- 同步元数据与墓碑 ---
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        row = self.query_one("SELECT value FROM sync_meta WHERE key = ?", (key,))
+        return row["value"] if row is not None else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.execute(
+            """INSERT INTO sync_meta (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (key, value),
+        )
+
+    def get_device_id(self) -> str:
+        val = self.get_meta("device_id")
+        if not val:
+            val = str(uuid4())
+            self.set_meta("device_id", val)
+        return val
+
+    def record_tombstone(
+        self,
+        entity_type: str,
+        entity_uuid: str | None,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        if not entity_uuid:
+            return
+        device_id = self.get_device_id()
+        sql = """INSERT INTO sync_tombstones (entity_type, entity_uuid, device_id, synced)
+                 VALUES (?, ?, ?, 0)"""
+        if conn is not None:
+            conn.execute(sql, (entity_type, entity_uuid, device_id))
+        else:
+            self.execute(sql, (entity_type, entity_uuid, device_id))
+
+    def mark_analysis_dirty(self, analysis_id: int, *, conn: sqlite3.Connection | None = None) -> None:
+        sql = """UPDATE analyses SET updated_at = datetime('now'),
+                        dirty = 1, sync_rev = sync_rev + 1
+                 WHERE id = ?"""
+        if conn is not None:
+            conn.execute(sql, (analysis_id,))
+        else:
+            self.execute(sql, (analysis_id,))
 
     @staticmethod
     def _check_table(table: str) -> str:
@@ -677,29 +854,35 @@ class Database:
             (row_id,),
         )
 
-    def purge_ec_cell(self, cell_id: int) -> list[str]:
+    def purge_ec_cell(self, cell_id: int, *, record_tombstone: bool = True) -> list[str]:
         """永久删除一个 ec_cell 及其分析结果,返回 stored_path 列表。"""
         row = self.query_one(
-            "SELECT stored_path FROM ec_cells WHERE id = ?", (cell_id,)
+            "SELECT uuid, stored_path FROM ec_cells WHERE id = ?", (cell_id,)
         )
         if row is None:
             return []
-        self.execute("DELETE FROM ec_analyses WHERE cell_id = ?", (cell_id,))
-        self.execute("DELETE FROM ec_cycles WHERE cell_id = ?", (cell_id,))
-        self.execute("DELETE FROM ec_cells WHERE id = ?", (cell_id,))
+        with self.transaction() as conn:
+            if record_tombstone:
+                self.record_tombstone("ec_cells", row["uuid"], conn=conn)
+            conn.execute("DELETE FROM ec_analyses WHERE cell_id = ?", (cell_id,))
+            conn.execute("DELETE FROM ec_cycles WHERE cell_id = ?", (cell_id,))
+            conn.execute("DELETE FROM ec_cells WHERE id = ?", (cell_id,))
         return [row["stored_path"]]
 
-    def purge_chi_dataset(self, chi_id: int) -> list[str]:
+    def purge_chi_dataset(self, chi_id: int, *, record_tombstone: bool = True) -> list[str]:
         """永久删除一条 CHI 数据,返回 stored_path 列表(拟合结果在同一行内)。"""
         row = self.query_one(
-            "SELECT stored_path FROM chi_datasets WHERE id = ?", (chi_id,)
+            "SELECT uuid, stored_path FROM chi_datasets WHERE id = ?", (chi_id,)
         )
         if row is None:
             return []
-        self.execute("DELETE FROM chi_datasets WHERE id = ?", (chi_id,))
+        with self.transaction() as conn:
+            if record_tombstone:
+                self.record_tombstone("chi_datasets", row["uuid"], conn=conn)
+            conn.execute("DELETE FROM chi_datasets WHERE id = ?", (chi_id,))
         return [row["stored_path"]]
 
-    def purge_dataset(self, dataset_id: int) -> str | None:
+    def purge_dataset(self, dataset_id: int, *, record_tombstone: bool = True) -> str | None:
         """**永久删除**一个 dataset 及其分析结果,返回它的 stored_path。
 
         只删数据库行;磁盘文件由调用方在事务成功后再删 —— SQL 先删、
@@ -707,34 +890,48 @@ class Database:
         自相矛盾状态。
         """
         row = self.query_one(
-            "SELECT stored_path FROM datasets WHERE id = ?", (dataset_id,)
+            "SELECT uuid, stored_path FROM datasets WHERE id = ?", (dataset_id,)
         )
         if row is None:
             return None
         stored = row["stored_path"]
-        # domain_results → peaks → analyses → datasets,由深到浅(外键约束已开启)
-        self.execute(
-            "DELETE FROM domain_results WHERE analysis_id IN "
-            "(SELECT id FROM analyses WHERE dataset_id = ?)",
-            (dataset_id,),
-        )
-        self.execute(
-            """DELETE FROM peaks WHERE analysis_id IN
-                 (SELECT id FROM analyses WHERE dataset_id = ?)""",
-            (dataset_id,),
-        )
-        # material profiles may point at a reference dataset; clear that
-        # optional link before removing the dataset.
-        self.execute(
-            "UPDATE material_profiles SET reference_dataset_id = NULL "
-            "WHERE reference_dataset_id = ?",
-            (dataset_id,),
-        )
-        self.execute("DELETE FROM analyses WHERE dataset_id = ?", (dataset_id,))
-        self.execute("DELETE FROM datasets WHERE id = ?", (dataset_id,))
+        with self.transaction() as conn:
+            if record_tombstone:
+                self.record_tombstone("datasets", row["uuid"], conn=conn)
+            # domain_results → peaks → analyses → datasets,由深到浅(外键约束已开启)
+            conn.execute(
+                "DELETE FROM domain_results WHERE analysis_id IN "
+                "(SELECT id FROM analyses WHERE dataset_id = ?)",
+                (dataset_id,),
+            )
+            conn.execute(
+                """DELETE FROM peaks WHERE analysis_id IN
+                     (SELECT id FROM analyses WHERE dataset_id = ?)""",
+                (dataset_id,),
+            )
+            # material profiles may point at a reference dataset; clear that
+            # optional link before removing the dataset.
+            conn.execute(
+                "UPDATE material_profiles SET reference_dataset_id = NULL, "
+                "updated_at = datetime('now'), dirty = 1, sync_rev = sync_rev + 1 "
+                "WHERE reference_dataset_id = ?",
+                (dataset_id,),
+            )
+            conn.execute("DELETE FROM analyses WHERE dataset_id = ?", (dataset_id,))
+            conn.execute("DELETE FROM datasets WHERE id = ?", (dataset_id,))
         return stored
 
-    def purge_sample(self, sample_id: int) -> list[str]:
+    def purge_batch(self, batch_id: int, *, record_tombstone: bool = True) -> None:
+        """删除一个批次行（调用前需已清理/解绑下属 datasets）。"""
+        row = self.query_one("SELECT uuid FROM batches WHERE id = ?", (batch_id,))
+        if row is None:
+            return
+        with self.transaction() as conn:
+            if record_tombstone:
+                self.record_tombstone("batches", row["uuid"], conn=conn)
+            conn.execute("DELETE FROM batches WHERE id = ?", (batch_id,))
+
+    def purge_sample(self, sample_id: int, *, record_tombstone: bool = True) -> list[str]:
         """永久删除一个 sample 及其全部 dataset / ec_cell,返回要清理的 stored_path 列表。"""
         paths = []
         for ds_id in [
@@ -743,7 +940,7 @@ class Database:
                 "SELECT id FROM datasets WHERE sample_id = ?", (sample_id,)
             )
         ]:
-            path = self.purge_dataset(ds_id)
+            path = self.purge_dataset(ds_id, record_tombstone=record_tombstone)
             if path is not None:
                 paths.append(path)
         # 电化学 cell 同属 sample:ec_analyses → ec_cycles → ec_cells(外键序)
@@ -753,7 +950,7 @@ class Database:
                 "SELECT id FROM ec_cells WHERE sample_id = ?", (sample_id,)
             )
         ]:
-            paths.extend(self.purge_ec_cell(cell_id))
+            paths.extend(self.purge_ec_cell(cell_id, record_tombstone=record_tombstone))
         # 显式删除而不依赖 ON DELETE CASCADE:旧库建表时外键子句可能不同,
         # 且显式删除与 ec_cells 的处理方式一致。
         for chi_id in [
@@ -762,13 +959,24 @@ class Database:
                 "SELECT id FROM chi_datasets WHERE sample_id = ?", (sample_id,)
             )
         ]:
-            paths.extend(self.purge_chi_dataset(chi_id))
+            paths.extend(self.purge_chi_dataset(chi_id, record_tombstone=record_tombstone))
         # datasets 清完后 batches 已无引用者,但外键仍在,必须先删
-        self.execute("DELETE FROM batches WHERE sample_id = ?", (sample_id,))
-        self.execute("DELETE FROM samples WHERE id = ?", (sample_id,))
+        with self.transaction() as conn:
+            if record_tombstone:
+                for b in conn.execute(
+                    "SELECT uuid FROM batches WHERE sample_id = ?", (sample_id,)
+                ).fetchall():
+                    self.record_tombstone("batches", b["uuid"], conn=conn)
+                s_row = conn.execute(
+                    "SELECT uuid FROM samples WHERE id = ?", (sample_id,)
+                ).fetchone()
+                if s_row is not None:
+                    self.record_tombstone("samples", s_row["uuid"], conn=conn)
+            conn.execute("DELETE FROM batches WHERE sample_id = ?", (sample_id,))
+            conn.execute("DELETE FROM samples WHERE id = ?", (sample_id,))
         return paths
 
-    def purge_project(self, project_id: int) -> list[str]:
+    def purge_project(self, project_id: int, *, record_tombstone: bool = True) -> list[str]:
         """永久删除一个 project 及其全部 sample / dataset / ec_cell / preset。"""
         paths = []
         for sample_id in [
@@ -778,14 +986,29 @@ class Database:
             )
         ]:
             # purge_sample 的返回值含 ec 文件的 stored_path,不能丢
-            paths.extend(self.purge_sample(sample_id))
-        self.execute(
-            "DELETE FROM material_profiles WHERE project_id = ?", (project_id,)
-        )
-        # presets 有 project_id 外键,不清会留下孤儿行,且删 project 时
-        # 会被 PRAGMA foreign_keys=ON 拦下
-        self.execute("DELETE FROM analysis_presets WHERE project_id = ?", (project_id,))
-        self.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            paths.extend(self.purge_sample(sample_id, record_tombstone=record_tombstone))
+        with self.transaction() as conn:
+            if record_tombstone:
+                for mp in conn.execute(
+                    "SELECT uuid FROM material_profiles WHERE project_id = ?", (project_id,)
+                ).fetchall():
+                    self.record_tombstone("material_profiles", mp["uuid"], conn=conn)
+                for ap in conn.execute(
+                    "SELECT uuid FROM analysis_presets WHERE project_id = ?", (project_id,)
+                ).fetchall():
+                    self.record_tombstone("analysis_presets", ap["uuid"], conn=conn)
+                p_row = conn.execute(
+                    "SELECT uuid FROM projects WHERE id = ?", (project_id,)
+                ).fetchone()
+                if p_row is not None:
+                    self.record_tombstone("projects", p_row["uuid"], conn=conn)
+            conn.execute(
+                "DELETE FROM material_profiles WHERE project_id = ?", (project_id,)
+            )
+            # presets 有 project_id 外键,不清会留下孤儿行,且删 project 时
+            # 会被 PRAGMA foreign_keys=ON 拦下
+            conn.execute("DELETE FROM analysis_presets WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         return paths
 
     def close(self) -> None:

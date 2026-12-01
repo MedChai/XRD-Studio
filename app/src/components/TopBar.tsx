@@ -1,16 +1,20 @@
 /** 顶栏提供工作区切换及当前数据类型的导入入口。 */
 
-import { Plus, Search, Settings, TrendingUp } from "lucide-react";
+import { Plus, RefreshCw, Search, Settings, TrendingUp } from "lucide-react";
 import { Button, IconButton, Segmented } from "../components/controls";
 import { ProjectSwitcher } from "./ProjectSwitcher";
-import { useSelectionStore, useUiStore } from "../stores";
+import { useSelectionStore, useSyncStore, useUiStore } from "../stores";
 import { t } from "../i18n";
 import { chooseEcFiles, showEcWorkspace, showXrdWorkspace } from "../features/echem/open";
 
 export function TopBar() {
-  const { setImportOpen, setPaletteOpen, setSettingsOpen, setTrendOpen } =
+  const { setImportOpen, setPaletteOpen, setSettingsOpen, setSyncModalOpen, setTrendOpen } =
     useUiStore();
   const ecActive = useSelectionStore((s) => s.cexActive);
+  const syncing = useSyncStore((s) => s.syncing);
+  const syncConfigured = useSyncStore((s) => s.syncState?.configured ?? false);
+  const dirtyCount = useSyncStore((s) => s.syncState?.dirtyCount ?? 0);
+  const openConflicts = useSyncStore((s) => s.syncState?.openConflicts ?? 0);
 
   return (
     <header
@@ -37,6 +41,22 @@ export function TopBar() {
       </IconButton>
       <IconButton title={t.topbar.search} onClick={() => setPaletteOpen(true)}>
         <Search size={16} />
+      </IconButton>
+      <IconButton
+        title={t.topbar.sync}
+        onClick={() => setSyncModalOpen(true)}
+      >
+        <span className="relative inline-flex items-center justify-center">
+          <RefreshCw
+            size={15}
+            className={syncing ? "animate-spin text-[var(--accent)]" : undefined}
+          />
+          {openConflicts > 0 ? (
+            <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-[var(--danger)]" />
+          ) : syncConfigured && dirtyCount > 0 ? (
+            <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-[var(--accent)]" />
+          ) : null}
+        </span>
       </IconButton>
       <IconButton title={t.topbar.settings} onClick={() => setSettingsOpen(true)}>
         <Settings size={16} />

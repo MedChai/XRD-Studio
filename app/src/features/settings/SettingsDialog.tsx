@@ -4,29 +4,30 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useEffect, useState } from "react";
 import { Segmented } from "../../components/controls";
-import { useAppStore, useUiStore } from "../../stores";
+import { useAppStore, useUiStore, type SettingsTabId } from "../../stores";
 import { engineCommand, revealPath } from "../../services/engine";
 import type { ThemeMode } from "../../types/engine";
 import { cn } from "../../components/cn";
 import { t } from "../../i18n";
+import { SyncSettingsTab } from "../sync/SyncSettingsTab";
 
 /** tab 的标识用英文常量(与主题值等内部值一致),显示名走 t.settings.tab*。
  * 注意:改这里的标识必须同步改下面的比较与初始值。 */
-const TABS = [
+const TABS: readonly { id: SettingsTabId; label: string }[] = [
   { id: "General", label: t.settings.tabGeneral },
   { id: "Appearance", label: t.settings.tabAppearance },
   { id: "Data", label: t.settings.tabData },
+  { id: "Sync", label: t.settings.tabSync },
   { id: "Plot", label: t.settings.tabPlot },
   { id: "About", label: t.settings.tabAbout },
 ] as const;
 
-type TabId = (typeof TABS)[number]["id"];
-
 export function SettingsDialog() {
   const open = useUiStore((s) => s.settingsOpen);
+  const tab = useUiStore((s) => s.settingsTab);
   const setOpen = useUiStore((s) => s.setSettingsOpen);
+  const setTransferDialog = useUiStore((s) => s.setTransferDialog);
   const { theme, setTheme, figureFont, setFigureFont } = useAppStore();
-  const [tab, setTab] = useState<TabId>("Appearance");
   const showToast = useUiStore((s) => s.showToast);
   const [dataPaths, setDataPaths] = useState<{
     dataRoot: string;
@@ -53,7 +54,7 @@ export function SettingsDialog() {
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/25 backdrop-blur-[2px]" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex h-[420px] w-[560px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[var(--radius-dialog)] bg-[var(--bg-panel)] shadow-[var(--shadow-dialog)]">
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex h-[480px] w-[620px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[var(--radius-dialog)] bg-[var(--bg-panel)] shadow-[var(--shadow-dialog)]">
           <Dialog.Title className="sr-only">{t.topbar.settings}</Dialog.Title>
           <nav className="flex w-40 shrink-0 flex-col gap-0.5 border-r border-[var(--divider)] bg-[var(--bg-sidebar)] p-2">
             {TABS.map((item) => (
@@ -65,7 +66,7 @@ export function SettingsDialog() {
                     ? "bg-[var(--selected)] font-medium text-[var(--accent)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--hover)]",
                 )}
-                onClick={() => setTab(item.id)}
+                onClick={() => setOpen(true, item.id)}
               >
                 {item.label}
               </button>
@@ -157,9 +158,35 @@ export function SettingsDialog() {
                     {t.settings.openLog}
                   </button>
                 </div>
+                <div className="mt-2 border-t border-[var(--divider)] pt-3">
+                  <div className="mb-2 text-[12px] font-medium text-[var(--text-primary)]">
+                    整库归档迁移（含 XRD 与电化学）
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      className="tr rounded-[var(--radius-control)] border border-[var(--divider)] px-3 py-1.5 text-[12px] hover:bg-[var(--hover)]"
+                      onClick={() => {
+                        setOpen(false);
+                        setTransferDialog({ mode: "export", scope: "library" });
+                      }}
+                    >
+                      {t.settings.exportLibraryPackage}
+                    </button>
+                    <button
+                      className="tr rounded-[var(--radius-control)] border border-[var(--divider)] px-3 py-1.5 text-[12px] hover:bg-[var(--hover)]"
+                      onClick={() => {
+                        setOpen(false);
+                        setTransferDialog({ mode: "import" });
+                      }}
+                    >
+                      {t.settings.importLibraryPackage}
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
-            {tab !== "Appearance" && tab !== "About" && tab !== "Data" && tab !== "Plot" && (
+            {tab === "Sync" && <SyncSettingsTab />}
+            {tab !== "Appearance" && tab !== "About" && tab !== "Data" && tab !== "Sync" && tab !== "Plot" && (
               <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-tertiary)]">
                 {t.settings.pending(
                   TABS.find((x) => x.id === tab)?.label ?? tab,

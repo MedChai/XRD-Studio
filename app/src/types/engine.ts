@@ -311,6 +311,7 @@ export interface SampleNode {
 
 export interface ProjectNode {
   id: number;
+  uuid?: string;
   name: string;
   description: string;
 }
@@ -439,6 +440,126 @@ export interface EcLibraryListing {
   items: EcItem[];
   /** 旧版蓝电历史表格行数(只能导出备份) */
   historyCount: number;
+}
+
+// ---------- 归档导出导入（.xrdpkg）----------
+
+export type TransferScope = "library" | "project" | "sample";
+export type TransferImportMode = "merge" | "as_new" | "restore";
+export type TransferDuplicatePolicy = "skip" | "overwrite_analysis";
+
+export interface TransferInspectResult {
+  path: string;
+  manifest: {
+    formatVersion: number;
+    appVersion: string;
+    scope: TransferScope;
+    exportedAt: string;
+    includeTrash: boolean;
+    counts: {
+      projects?: number;
+      samples?: number;
+      batches?: number;
+      datasets?: number;
+      ec_cells?: number;
+      chi_datasets?: number;
+      presets?: number;
+      profiles?: number;
+    };
+    blobBytes: number;
+  };
+  projects: { uuid: string; name: string }[];
+  conflicts: {
+    projects: { uuid: string; name: string; match: string }[];
+    duplicateXrd: number;
+    duplicateCex: number;
+    duplicateChi: number;
+  };
+}
+
+export interface TransferTaskStatus {
+  taskId: string;
+  kind: "export" | "import";
+  status: "queued" | "running" | "done" | "error" | "cancelled";
+  phase: string;
+  done: number;
+  total: number;
+  bytesProcessed: number;
+  error: string;
+  detail: string;
+  result: {
+    path?: string;
+    bytes?: number;
+    counts?: Record<string, number>;
+    missingFiles?: string[];
+    backupPath?: string | null;
+    projects?: number;
+    samples?: number;
+    datasets?: number;
+    ec_cells?: number;
+    chi_datasets?: number;
+    skipped?: number;
+  };
+}
+
+// ---------- 多端数据同步（WebDAV / S3）----------
+
+export type SyncProtocol = "none" | "webdav" | "s3";
+
+export interface SyncConfig {
+  protocol: SyncProtocol;
+  endpoint: string;
+  bucket: string;
+  prefix: string;
+  username: string;
+  hasPassword: boolean;
+  region: string;
+  pathStyle: boolean;
+  verifyTls: boolean;
+  autoSync: "manual" | "startup";
+  selectedProjectUuids: string[];
+  deviceId: string;
+  lastSyncAt: string | null;
+  lastRemoteSeq: number;
+}
+
+export interface SyncTaskStatus {
+  taskId: string;
+  status: "queued" | "running" | "done" | "error" | "cancelled";
+  phase: string;
+  done: number;
+  total: number;
+  bytesTransferred: number;
+  error: string;
+  detail: string;
+  result: {
+    pulled?: { ops: number; datasets: number; ec_cells: number; chi_datasets: number; conflicts: number };
+    pushed?: { blobs: number; opSeq: number | null };
+    lastSyncAt?: string | null;
+    dirtyCount?: number;
+  };
+}
+
+export interface SyncState {
+  configured: boolean;
+  protocol: SyncProtocol;
+  autoSync: "manual" | "startup";
+  dirtyCount: number;
+  openConflicts: number;
+  lastSyncAt: string | null;
+  lastRemoteSeq: number;
+  runningTask: SyncTaskStatus | null;
+}
+
+export interface SyncConflictItem {
+  id: number;
+  entityType: string;
+  entityUuid: string;
+  title: string;
+  localUpdatedAt: string | null;
+  remoteUpdatedAt: string | null;
+  remoteDevice: string;
+  createdAt: string;
 }
 
 // ---------- 响应封装 ----------

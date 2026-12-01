@@ -359,13 +359,14 @@ Inspector 参数预设区、峰表双击左界/右界。
 - **高镍识别单物相假设**:只建 R-3m 层状相。样品含杂相(残碱 Li₂CO₃/LiOH、尖晶石)时未建模的峰会报 `none` 而非误标 —— 这是刻意的保守行为;UI 已有"存在 N 个未归属峰"警告(Inspector),但识别本身仍不建杂相模型。
 - **(006)/(102) 在 FWHM ≳ 0.35° 时物理上不可分**(间距/FWHM ≈ 1.0)。此时应返回 `ambiguous` 或只有一个分量,不要试图硬分。宽峰时 `assign_peaks` 已用 1.2× 间距触发降级。
 - PDF 导出未实现;CSV、PNG、SVG 已可用。
-- Sidecar 打包路线已定:**PyInstaller onedir**(`build-installer.bat` 出 NSIS 安装包,sidecar 为同目录 `xrd-engine.exe`);`XRD_ENGINE` 注入点保留,用于指定自定义引擎可执行文件。
+- Sidecar 打包路线已定:**PyInstaller onedir**(`build-installer.bat` 出 NSIS 安装包,sidecar 为同目录 `xrd-engine.exe`,构建完成后自动镜像到 `app/src-tauri/target/release/` 保证 `start.bat` 启动最新版);`XRD_ENGINE` 注入点保留,用于指定自定义引擎可执行文件。
 - 前端无测试框架(Vitest/ESLint 都没有);类型检查靠 `npm run build` 里的 `tsc`。
 - `material_profiles` 无 UPDATE/DELETE,前端每次「保存档案」都新增重复行。
 
 ### 环境事实(不是缺口,但会影响判断)
 
-- 数据库 `SCHEMA_VERSION = 13`；v13 新增 `ec_watch_*` 源文件跟踪表，与归档独立。
+- 数据库 `SCHEMA_VERSION = 14`；v14 为 12 张业务实体表新增 `uuid`/`dirty`/`sync_rev`（含自动填充 UUIDv4 触发器）以及 `sync_meta`/`sync_tombstones`/`sync_conflicts`，支持 `.xrdpkg` 归档迁移与 WebDAV/S3 多端增量同步；同步凭据经 Windows DPAPI 存于 `XRDStudio/library/sync_secrets.dat`（不入 SQLite 与归档包）；整库恢复前自动热备份至 `XRDStudio/library/backups/`；`ec_watch_*` 为本机跟踪状态，不参与导出与同步；`analyses`+`peaks`+`domain_results` 按原子快照同步并在双端并发修改时进入 `sync_conflicts`。
+  v13 新增 `ec_watch_*` 源文件跟踪表，与归档独立。
   v9/v10 为项目/样品增加固定归档目录(`storage_folder`),
   v12 为 `chi_datasets` 加 `deleted_at`/`updated_at`(回收站与重命名;SQLite 的 ADD COLUMN
   不接受非常量默认值,`updated_at` 只能可空)。加列走 `db.py` 的 `_MIGRATIONS` 幂等迁移。
