@@ -1,5 +1,6 @@
 /** 出版图的编辑层与 SVG 分离：导出的图不含选框，拖动时也不重画谱线。 */
 import { useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { X } from "lucide-react";
 import { Button } from "../../components/controls";
 import { t } from "../../i18n";
 import type { BuiltFigure, FigureLayout, renderEditablePreview } from "./publication";
@@ -106,9 +107,32 @@ export function FigureLayoutEditor({ figure, preview, layout, onChange }: Props)
     } else setGhost(changed ? next : null);
   }
 
+  function hideLegend() {
+    end();
+    select(null);
+    onChange({ ...layout, legendHidden: true });
+  }
+
+  function excludeLegendItem(id: string) {
+    const next = [...new Set([...(layout.legendExcluded ?? []), id])];
+    if (next.length >= preview.legendItems.length) select(null);
+    onChange({ ...layout, legendExcluded: next });
+  }
+
+  function restoreLegend() {
+    const { legendHidden: _hidden, legendExcluded: _excluded, ...rest } = layout;
+    onChange(rest);
+  }
+
   function key(e: KeyboardEvent, target: Target, action: Action) {
     if (e.key === "Escape" && gesture.current) { e.preventDefault(); e.stopPropagation(); end(); return; }
     if (gesture.current || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (target.id === "legend" && (e.key === "Delete" || e.key === "Backspace")) {
+      e.preventDefault();
+      e.stopPropagation();
+      hideLegend();
+      return;
+    }
     const step = e.shiftKey ? 10 : 1;
     let dx = 0, dy = 0;
     switch (e.key) {
@@ -167,17 +191,88 @@ export function FigureLayoutEditor({ figure, preview, layout, onChange }: Props)
             {active && target.id === "legend" && <>
               {target.canWrap && <>{handle(target, "left", box)}{handle(target, "right", box)}</>}
               {handle(target, "scale", box)}
+              <button
+                type="button"
+                aria-label={t.plot.layoutDeleteLegend}
+                title={t.plot.layoutDeleteLegend}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  hideLegend();
+                }}
+                className="pointer-events-auto absolute -right-2 -top-2 grid h-4 w-4 place-items-center rounded-full border border-danger bg-white text-danger shadow-sm hover:bg-danger hover:text-white focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <X size={10} />
+              </button>
             </>}
           </div>;
         })}
       </div>
     </div>
+    {preview.legendItems.length > 0 && (() => {
+      const excludedSet = new Set(layout.legendExcluded ?? []);
+      const visibleItems = layout.legendHidden ? [] : preview.legendItems.filter((item) => !excludedSet.has(item.id));
+      const hiddenCount = layout.legendHidden ? preview.legendItems.length : preview.legendItems.length - visibleItems.length;
+      return (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-[var(--radius-control)] border border-line bg-[var(--bg-sidebar)]/50 px-2.5 py-1.5 text-[11px]">
+          <span className="shrink-0 font-medium text-ink-2">{t.plot.layoutLegend}</span>
+          {visibleItems.map((item) => (
+            <span
+              key={item.id}
+              className="inline-flex max-w-44 items-center gap-1 rounded border border-line bg-panel px-1.5 py-0.5 text-ink"
+            >
+              <span className="truncate" title={item.label}>{item.label}</span>
+              <button
+                type="button"
+                aria-label={t.plot.layoutDeleteLegendItem(item.label)}
+                title={t.plot.layoutDeleteLegendItem(item.label)}
+                onClick={() => excludeLegendItem(item.id)}
+                className="shrink-0 rounded p-0.5 text-ink-2 hover:bg-hover hover:text-danger"
+              >
+                <X size={11} />
+              </button>
+            </span>
+          ))}
+          <span className="ml-auto flex shrink-0 items-center gap-2">
+            {hiddenCount > 0 && (
+              <>
+                <span className="text-ink-3">
+                  {visibleItems.length === 0 ? t.plot.layoutLegendDeleted : t.plot.layoutLegendPartial(hiddenCount)}
+                </span>
+                <button
+                  type="button"
+                  onClick={restoreLegend}
+                  className="text-accent hover:underline"
+                >
+                  {t.plot.layoutRestoreLegend}
+                </button>
+              </>
+            )}
+            {visibleItems.length > 0 && (
+              <button
+                type="button"
+                onClick={hideLegend}
+                className="text-ink-2 hover:text-danger hover:underline"
+              >
+                {t.plot.layoutHideAllLegend}
+              </button>
+            )}
+          </span>
+        </div>
+      );
+    })()}
     <div className="mt-2 flex flex-wrap items-start justify-between gap-2">
       <p id={hintId} className="min-w-48 flex-1 text-[12px] text-ink-2">
         {preview.targets.length ? t.plot.layoutMoveHint : t.plot.layoutNoTargets}
         {legend && t.plot.layoutScaleHint}{legend?.canWrap && t.plot.layoutWrapHint}
+        {legend && t.plot.layoutDeleteHint}
       </p>
-      <Button disabled={!layout.legend && !Object.keys(layout.peaks ?? {}).length} onClick={() => { end(); select(null); onChange({}); }}>{t.plot.layoutReset}</Button>
+      <Button
+        disabled={!layout.legend && !layout.legendHidden && !(layout.legendExcluded?.length) && !Object.keys(layout.peaks ?? {}).length}
+        onClick={() => { end(); select(null); onChange({}); }}
+      >
+        {t.plot.layoutReset}
+      </Button>
     </div>
   </div>;
 }

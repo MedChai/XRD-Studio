@@ -15,7 +15,7 @@ function load(filename) {
     ? load(path.resolve(path.dirname(filename), `${name}.ts`)) : require(name), exports);
   return exports;
 }
-const { buildEcFigure, buildXrdFigure, renderEditablePreview } = load(path.join(__dirname, '../src/features/plot/publication.ts'));
+const { buildBodeFigure, buildEcFigure, buildXrdFigure, renderEditablePreview } = load(path.join(__dirname, '../src/features/plot/publication.ts'));
 
 function target(preview, id) {
   const box = preview.targets.find(item => item.id === id);
@@ -101,4 +101,82 @@ test('horizontal electrochemical legend reflows and preserves visible series', (
   assert.ok(frameTop(auto.svg) - frameTop(wrapped.svg) >= target(auto, 'legend').height, 'moving into the frame frees the old legend band');
   assert.doesNotMatch(wrapped.svg, /Hidden/);
   assert.deepEqual(renderEditablePreview(figure, {}).targets, auto.targets);
+});
+
+test('legend supports deleting whole block or individual items while keeping curves plotted', () => {
+  const figure = buildEcFigure({ title: 'Cell', size: 'single', font: 'times',
+    x: { name: 'Cycle' }, y: { name: 'Capacity' },
+    series: [
+      { name: 'Charge', color: '#1b60a2', data: [[1, 100], [2, 110]] },
+      { name: 'Discharge', color: '#b7472a', data: [[1, 95], [2, 105]] },
+    ],
+  });
+  const base = renderEditablePreview(figure, {});
+  assert.deepEqual(base.legendItems, [
+    { id: 'Charge', label: 'Charge' },
+    { id: 'Discharge', label: 'Discharge' },
+  ]);
+
+  const partial = renderEditablePreview(figure, { legendExcluded: ['Discharge'] });
+  assert.ok(partial.targets.some((item) => item.id === 'legend'));
+  assert.match(partial.svg, /Charge/);
+  assert.doesNotMatch(partial.svg, /Discharge/);
+  assert.match(partial.svg, /#b7472a/, 'curve remains plotted even when legend entry is deleted');
+  assert.deepEqual(partial.legendItems, base.legendItems);
+
+  const hidden = renderEditablePreview(figure, { legendHidden: true });
+  assert.equal(hidden.targets.some((item) => item.id === 'legend'), false);
+  assert.doesNotMatch(hidden.svg, /Charge|Discharge/);
+  const frameTop = (svg) => Number(svg.match(/<path d="M[\d.]+ ([\d.]+)l[\d.]+ 0l0 [\d.]+l-[\d.]+ 0Z"[^>]*stroke="#111111"/)[1]);
+  assert.ok(frameTop(base.svg) > frameTop(hidden.svg), 'hiding legend reclaims top band');
+
+  const allExcluded = renderEditablePreview(figure, { legendExcluded: ['Charge', 'Discharge'] });
+  assert.equal(allExcluded.targets.some((item) => item.id === 'legend'), false);
+  assert.ok(frameTop(base.svg) > frameTop(allExcluded.svg));
+});
+
+test('Bode two-panel export deduplicates legend items, honors zoomed view, and supports legend deletion', () => {
+  const figure = buildBodeFigure({
+    title: 'Sample Bode', size: 'single', font: 'times',
+    x: { name: '频率 (Hz)', type: 'log' },
+    y: { name: '|Z| (Ω)', type: 'log' },
+    y2: { name: '相位 (°)' },
+    view: { x: [1, 1000], y: [[10, 1000], [-60, 0]], selected: {} },
+    series: [
+      { name: '原始点', color: '#1b60a2', scatter: true, yAxisIndex: 0, data: [[1, 100], [1000, 15]] },
+      { name: '原始点', color: '#1b60a2', scatter: true, yAxisIndex: 1, data: [[1, -45], [1000, -5]] },
+      { name: '拟合曲线', color: '#b7472a', yAxisIndex: 0, data: [[1, 98], [1000, 16]] },
+      { name: '拟合曲线', color: '#b7472a', yAxisIndex: 1, data: [[1, -44], [1000, -6]] },
+    ],
+  });
+  const base = renderEditablePreview(figure, {});
+  assert.deepEqual(base.legendItems, [
+    { id: 'Measured', label: 'Measured' },
+    { id: 'Fit', label: 'Fit' },
+  ]);
+  assert.match(base.svg, /Sample Bode/);
+  assert.match(base.svg, /Frequency \(Hz\)/);
+  assert.match(base.svg, /Phase \(°\)/);
+  const partial = renderEditablePreview(figure, { legendExcluded: ['Fit'] });
+  assert.match(partial.svg, /Measured/);
+  assert.doesNotMatch(partial.svg, />Fit</);
+  const hidden = renderEditablePreview(figure, { legendHidden: true });
+  assert.equal(hidden.targets.some((item) => item.id === 'legend'), false);
+});
+
+test('Nyquist preserves equal aspect with zoomed view and allows clearing top title', () => {
+  const withView = buildEcFigure({
+    title: '', size: 'single', font: 'times', equalAspect: true,
+    x: { name: 'Z′ (Ω)' }, y: { name: '−Z″ (Ω)' },
+    view: { x: [0, 100], y: [[0, 60]], selected: {} },
+    series: [
+      { name: 'Measured', color: '#1b60a2', data: [[0, 0], [50, 50]] },
+      { name: 'Fit', color: '#b7472a', data: [[0, 0], [50, 50]] },
+    ],
+  });
+  const { svg } = renderEditablePreview(withView, {});
+  const diagonal = svg.match(/<path d="M([\d.]+) ([\d.]+)L([\d.]+) ([\d.]+)"[^>]+stroke="#1b60a2"/);
+  assert.ok(diagonal);
+  const [x1, y1, x2, y2] = diagonal.slice(1).map(Number);
+  near(x2 - x1, y1 - y2, 'Nyquist equalAspect with view preserves 1:1 increments');
 });

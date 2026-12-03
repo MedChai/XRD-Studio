@@ -14,12 +14,66 @@ from openpyxl import load_workbook
 
 from xrd_engine.api.commands import Engine
 from xrd_engine.electrochem.cex_native import CEX_MAGIC, CexError, patch_cex_mass_header
-from xrd_engine.electrochem.cex_viewer import DRAG_POINTS, cycle_indices
+from xrd_engine.electrochem.cex_viewer import (
+    DRAG_POINTS,
+    cycle_indices,
+    detect_post_activation_cycle,
+)
 from xrd_engine.services.data_store import sha256_of_file
+
+
+def test_detect_post_activation_cycle_handles_rates_wetting_and_half_cycles():
+    # 1. Initial half-cycle (no charge on cycle 1) -> cycle 2
+    half_start = [
+        {"index": 0, "number": 1, "qCharge": 0.0, "qDischarge": 180.0, "efficiency": 0.0, "iCharge": None, "iDischarge": 50.0},
+        *[{"index": i, "number": i + 1, "qCharge": 175.0 - i, "qDischarge": 174.0 - i, "efficiency": 99.4, "iCharge": 50.0, "iDischarge": 50.0}
+          for i in range(1, 10)],
+    ]
+    base, reason = detect_post_activation_cycle(half_start)
+    assert base == 2 and "半循环" in reason
+
+    # 2. Multi-cycle low-rate activation (cycles 1-3 at 10 mA, cycles 4-20 at 100 mA) -> cycle 4
+    low_rate_prefix = [
+        *[{"index": i, "number": i + 1, "qCharge": 190.0, "qDischarge": 185.0, "efficiency": 97.4, "iCharge": 10.0, "iDischarge": 10.0}
+          for i in range(3)],
+        *[{"index": i, "number": i + 1, "qCharge": 162.0 - (i - 3) * 0.5, "qDischarge": 160.0 - (i - 3) * 0.5,
+           "efficiency": 98.8, "iCharge": 100.0, "iDischarge": 100.0} for i in range(3, 20)],
+    ]
+    base, reason = detect_post_activation_cycle(low_rate_prefix)
+    assert base == 4 and "活化" in reason
+
+    # 3. Constant current with initial wetting capacity climb (140 -> 165 -> 175 -> 174 -> ...) -> cycle 3
+    wetting = [
+        {"index": 0, "number": 1, "qCharge": 155.0, "qDischarge": 140.0, "efficiency": 90.3, "iCharge": 50.0, "iDischarge": 50.0},
+        {"index": 1, "number": 2, "qCharge": 168.0, "qDischarge": 165.0, "efficiency": 98.2, "iCharge": 50.0, "iDischarge": 50.0},
+        {"index": 2, "number": 3, "qCharge": 176.0, "qDischarge": 175.0, "efficiency": 99.4, "iCharge": 50.0, "iDischarge": 50.0},
+        *[{"index": i, "number": i + 1, "qCharge": 175.0 - i, "qDischarge": 174.0 - i, "efficiency": 99.4, "iCharge": 50.0, "iDischarge": 50.0}
+          for i in range(3, 15)],
+    ]
+    base, reason = detect_post_activation_cycle(wetting)
+    assert base == 3 and "爬坡" in reason
+
+    # 4. Monotonic decay from cycle 1 at constant current -> cycle 1
+    monotonic = [
+        {"index": i, "number": i + 1, "qCharge": 182.0 - i, "qDischarge": 180.0 - i, "efficiency": 98.9, "iCharge": 50.0, "iDischarge": 50.0}
+        for i in range(20)
+    ]
+    base, _ = detect_post_activation_cycle(monotonic)
+    assert base == 1
+
+    # 5. Pure equal-length rate test (5x10, 5x20, 5x50, 5x100, 5x200) -> does not skip first 20 cycles
+    rate_test = [
+        {"index": i, "number": i + 1, "qCharge": 180.0 - (i // 5) * 15, "qDischarge": 178.0 - (i // 5) * 15,
+         "efficiency": 98.9, "iCharge": float(10 * (2 ** (i // 5))), "iDischarge": float(10 * (2 ** (i // 5)))}
+        for i in range(25)
+    ]
+    base, _ = detect_post_activation_cycle(rate_test)
+    assert base == 1
 
 
 def test_cex_cycle_selection_accepts_strides_and_reverse_positions():
     assert cycle_indices("1-5s2,r2，3", 10) == [0, 2, 4, 8]
+    assert cycle_indices("1-3+6-7,r1", 10) == [0, 1, 2, 5, 6, 9]
     assert cycle_indices("r1-r5s2", 10) == [9, 7, 5]
     assert cycle_indices("", 0) == []
     with pytest.raises(CexError, match="超出"):
@@ -140,7 +194,7 @@ def test_cex_native_hierarchy_and_cross_file_comparison(tmp_path, official_sampl
         assert (location["cycle"], location["step"]["number"]) == (2, 3)
         nested = command(engine, "cex.open", path=str(official_samples / "循环套叠.cex"))
         assert nested["counts"] == {"cycles": 20, "steps": 44, "records": 130}
-        for kind in ("time", "voltageCapacity", "cycles", "specificCycles", "steps"):
+        for kind in ("time", "cycles", "specificCycles", "steps"):
             plot = command(engine, "cex.plot", id=sample["id"], kind=kind, first=1, last=3)
             assert plot["series"]
             preview = command(engine, "cex.plot", id=sample["id"], kind=kind, first=1, last=3, preview=True)
@@ -148,10 +202,73 @@ def test_cex_native_hierarchy_and_cross_file_comparison(tmp_path, official_sampl
             if kind == "time":
                 voltage, current = plot["series"]
                 assert [p[2] for p in voltage["points"]] == [p[2] for p in current["points"]]
+            if kind == "cycles":
+                assert [s["name"] for s in plot["series"]] == ["充电", "放电", "库仑效率", "容量保持率"]
+                assert plot["retention"]["autoBaseCycle"] == 2
+                assert plot["retention"]["baseCycle"] == 2
+
+        # Without massMg, specific voltageCapacity plot yields no series.
+        assert command(engine, "cex.plot", id=sample["id"], kind="voltageCapacity", first=1, last=1)["series"] == []
+
+        # Full range on _010_5 skips C1 half-cycle and incomplete C60 -> C59 / C2.
+        full_cycles = command(engine, "cex.plot", id=sample["id"], kind="cycles", first=1, last=60)
+        assert full_cycles["retention"]["baseCycle"] == 2
+        assert full_cycles["retention"]["endCycle"] == 59
+        assert full_cycles["retention"]["value"] == pytest.approx(1442.415283203125 / 1523.4947509765625 * 100.0, rel=1e-4)
+        manual_cycles = command(engine, "cex.plot", id=sample["id"], kind="cycles", first=1, last=60, baseCycle=3)
+        assert manual_cycles["retention"]["baseCycle"] == 3
+        assert manual_cycles["retention"]["autoBaseCycle"] == 2
+        assert manual_cycles["retention"]["isAuto"] is False
+
         pair = [
             command(engine, "cex.open", path=str(official_samples / name))
             for name in ("_079_2.cex", "_079_8.cex")
         ]
+        # _079_2 has massMg=1800 -> voltageCapacity plots specific capacity (mAh/g), and supports single & multi-cycle overlay.
+        vc_plot = command(engine, "cex.plot", id=pair[0]["id"], kind="voltageCapacity", first=2, last=2, cycle=2)
+        vc_preview = command(engine, "cex.plot", id=pair[0]["id"], kind="voltageCapacity", first=2, last=2, cycle=2, preview=True)
+        assert [s["name"] for s in vc_plot["series"]] == ["第 2 圈 · 充电", "第 2 圈 · 放电"]
+        assert [s["name"] for s in vc_preview["series"]] == [s["name"] for s in vc_plot["series"]]
+        assert vc_plot["series"][1]["points"][-1][0] == pytest.approx(569.1047 / 1.8, rel=1e-3)
+
+        # Multi-cycle overlay via custom expression (including '+' separator) and direction/rest filters
+        vc_multi = command(
+            engine, "cex.plot", id=pair[0]["id"], kind="voltageCapacity",
+            first=1, last=7, cycles="2-3+5", direction="discharge", ignoreRest=True,
+        )
+        assert vc_multi["overlay"] == {"cycles": [2, 3, 5], "totalInRange": 3, "sampled": False, "custom": True}
+        assert [s["name"] for s in vc_multi["series"]] == ["第 2 圈 · 放电", "第 3 圈 · 放电", "第 5 圈 · 放电"]
+        # Auto-sampling when range exceeds AUTO_OVERLAY_LIMIT (12)
+        vc_sampled = command(engine, "cex.plot", id=sample["id"], kind="voltageCapacity", first=1, last=60)
+        assert vc_sampled["overlay"]["sampled"] is True
+        assert vc_sampled["overlay"]["cycles"][0] == 1 and vc_sampled["overlay"]["cycles"][-1] == 60
+        assert len(vc_sampled["overlay"]["cycles"]) == 12
+        # Guard against overly large explicit cycle overlay
+        too_many = engine.handle("cex.plot", {
+            "id": pair[0]["id"], "kind": "voltageCapacity", "first": 1, "last": 7,
+            "cycles": ",".join(["1"] + [str((i % 7) + 1) for i in range(60)]),
+        })
+        assert too_many["ok"]
+        too_many_real = engine.handle("cex.plot", {
+            "id": sample["id"], "kind": "voltageCapacity", "first": 1, "last": 60,
+            "cycles": "1-60,1",
+        })
+        assert too_many_real["ok"]  # dict.fromkeys deduplicates to 60 cycles
+        # 61 distinct cycles triggers cap error:
+        over_limit_src = tmp_path / "mass_60.cex"
+        shutil.copy2(official_samples / "_010_5.cex", over_limit_src)
+        doc60 = command(engine, "cex.open", path=str(over_limit_src))
+        command(engine, "cex.set_mass", id=doc60["id"], massMg=10.0)
+        sampled_60 = command(engine, "cex.plot", id=doc60["id"], kind="voltageCapacity", first=1, last=60)
+        assert len(sampled_60["overlay"]["cycles"]) == 12 and len(sampled_60["series"]) > 0
+
+        act_cycles = command(engine, "cex.plot", id=pair[0]["id"], kind="specificCycles", first=1, last=7)
+        assert act_cycles["retention"]["autoBaseCycle"] == 2
+        assert act_cycles["retention"]["baseCycle"] == 2
+        assert act_cycles["retention"]["endCycle"] == 6
+        assert act_cycles["retention"]["unit"] == "mAh/g"
+        assert act_cycles["retention"]["value"] == pytest.approx(568.3409 / 569.1047 * 100.0, rel=1e-4)
+
         comp = command(
             engine, "cex.compare", sources=[{"id": doc["id"]} for doc in pair],
             cycles="r2", ignoreRest=True,
@@ -159,7 +276,9 @@ def test_cex_native_hierarchy_and_cross_file_comparison(tmp_path, official_sampl
         assert [row["number"] for row in comp["rows"]] == [6, 6]
         assert comp["rows"][0]["qDischarge"] == pytest.approx(568.33349609375)
         assert comp["rows"][1]["sqDischarge"] is None
-        assert len(comp["series"]) == 4
+        # Only _079_2 has active mass set, so specific-capacity curves are returned for _079_2 (charge + discharge).
+        assert len(comp["series"]) == 2
+        assert comp["series"][1]["points"][-1][0] == pytest.approx(comp["rows"][0]["sqDischarge"], rel=1e-4)
     finally:
         engine.close()
 

@@ -86,6 +86,28 @@ export interface CexSeries {
   group?: string;
 }
 
+export type CexDirectionFilter = "both" | "charge" | "discharge";
+
+export interface CexOverlayInfo {
+  cycles: number[];
+  totalInRange: number;
+  sampled: boolean;
+  custom: boolean;
+}
+
+export interface CexRetentionInfo {
+  autoBaseCycle: number | null;
+  baseCycle: number | null;
+  isAuto: boolean;
+  reason: string;
+  endCycle: number | null;
+  baseCapacity: number | null;
+  endCapacity: number | null;
+  value: number | null;
+  unit: "mAh" | "mAh/g";
+  skippedCycles: number;
+}
+
 export interface CexComparison extends CexCycle {
   id: string;
   filename: string;
@@ -111,9 +133,9 @@ export interface CexLink {
 
 export const CEX_PLOTS: { value: CexPlotKind; label: string }[] = [
   { value: "time", label: "时间–电压 / 电流" },
-  { value: "voltageCapacity", label: "容量–电压" },
-  { value: "cycles", label: "循环–容量 / 效率" },
-  { value: "specificCycles", label: "循环–比容量 / 效率" },
+  { value: "voltageCapacity", label: "比容量–电压" },
+  { value: "cycles", label: "循环–容量 / 效率 / 保持率" },
+  { value: "specificCycles", label: "循环–比容量 / 效率 / 保持率" },
   { value: "steps", label: "工步–容量 / 能量" },
 ];
 

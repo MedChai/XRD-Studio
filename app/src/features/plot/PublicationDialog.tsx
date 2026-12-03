@@ -1,5 +1,5 @@
 /** 出版图预览、排版与保存。单栏和双栏各自保留本次导出的手动布局。 */
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Button, Segmented } from "../../components/controls";
 import { useAppStore, useUiStore } from "../../stores";
@@ -33,29 +33,44 @@ interface PublicationProps {
 
 export interface PublicationDialogProps extends PublicationProps {
   name: string;
-  build: (size: FigureSize, font: FigureFont) => BuiltFigure | null;
+  build: (size: FigureSize, font: FigureFont, figureTitle: string) => BuiltFigure | null;
 }
 
 /** 电化学入口在打开时冻结曲线。父图悬停时重建的回调无需重新绘制预览。 */
-export function PublicationDialog({ build, ...props }: PublicationDialogProps) {
+export function PublicationDialog({ build, name, ...props }: PublicationDialogProps) {
   const font = useAppStore((s) => s.figureFont);
   const [size, setSize] = useState<FigureSize>("single");
+  const [figureTitle, setFigureTitle] = useState(name);
+  useEffect(() => {
+    if (props.open) setFigureTitle(name);
+  }, [props.open, name]);
   const buildRef = useRef(build);
   buildRef.current = build;
   const figure = useMemo(() => {
     try {
-      return buildRef.current(size, font);
+      return buildRef.current(size, font, figureTitle);
     } catch {
       return null;
     }
-  }, [size, font]);
-  return <PublicationSheet {...props} figure={figure} size={size} onSizeChange={setSize} />;
+  }, [size, font, figureTitle]);
+  return (
+    <PublicationSheet
+      {...props}
+      figure={figure}
+      size={size}
+      onSizeChange={setSize}
+      figureTitle={figureTitle}
+      onFigureTitleChange={setFigureTitle}
+    />
+  );
 }
 
 interface PublicationSheetProps extends PublicationProps {
   figure: BuiltFigure | null;
   size: FigureSize;
   onSizeChange: (size: FigureSize) => void;
+  figureTitle?: string;
+  onFigureTitleChange?: (value: string) => void;
   initialFormat?: FigureFormat;
   children?: ReactNode;
 }
@@ -64,7 +79,7 @@ const AUTO_LAYOUT: FigureLayout = {};
 
 export function PublicationSheet({
   open, onClose, title = t.plot.exportTitle, hint, figure, size, onSizeChange,
-  initialFormat = "png", savePng, saveSvg, children,
+  figureTitle, onFigureTitleChange, initialFormat = "png", savePng, saveSvg, children,
 }: PublicationSheetProps) {
   const [format, setFormat] = useState<FigureFormat>(initialFormat);
   const [layouts, setLayouts] = useState<Partial<Record<FigureSize, FigureLayout>>>({});
@@ -111,6 +126,19 @@ export function PublicationSheet({
               onChange={(next) => setLayouts((previous) => ({ ...previous, [size]: next }))} />
           ) : (
             <div role="status" className="flex h-40 items-center justify-center text-[12px]">{t.plot.exportFailed}</div>
+          )}
+          {onFigureTitleChange && (
+            <label className="mt-3 flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+              <span className="shrink-0">{t.plot.exportFigureTitle}</span>
+              <input
+                type="text"
+                aria-label={t.plot.exportFigureTitle}
+                placeholder={t.plot.exportFigureTitlePlaceholder}
+                value={figureTitle ?? ""}
+                onChange={(event) => onFigureTitleChange(event.target.value)}
+                className="min-w-0 flex-1 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              />
+            </label>
           )}
           <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-[12px] text-[var(--text-secondary)]">
             <span className="flex items-center gap-2">

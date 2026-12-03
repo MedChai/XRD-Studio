@@ -369,3 +369,20 @@ test("electrochemistry snapshots render 8.5 pt axis titles and preserve the orig
   const titleY = (output, title) => Number(output.match(new RegExp(`transform="translate\\([\\d.]+ ([\\d.]+)\\)"[^>]*>${title}<`))?.[1]);
   assert.ok(titleY(svg, "Frequency \\(Hz\\)") < titleY(previous, "频率 \\(Hz\\)"), "the x title moves closer to the plot");
 });
+
+test("cycle retention series and specific-capacity voltage axis translate cleanly for publication", () => {
+  const { buildEcFigure, renderFigureSvg } = loadPublication();
+  const figure = buildEcFigure({
+    title: "Cycling Retention", size: "single", font: "times",
+    x: { name: "循环序号", minInterval: 1 }, y: { name: "比容量 (mAh/g)" }, y2: { name: "效率 / 保持率 (%)" },
+    series: [
+      { name: "放电", yAxisIndex: 0, scatter: true, symbol: "diamond", data: [[2, 180], [50, 162]] },
+      { name: "容量保持率", yAxisIndex: 1, dashed: true, scatter: true, symbol: "rect", data: [[2, 100], [50, 90]] },
+    ],
+  });
+  assert.deepEqual(figure.option.legend.data, ["Discharge", "Capacity Retention"]);
+  assert.equal(figure.option.series[1].symbol, "rect");
+  const svg = renderFigureSvg(figure.option, figure.width, figure.height);
+  assert.match(svg, /Efficiency \/ Retention \(%\)/);
+  assert.match(svg, /Capacity Retention/);
+});

@@ -44,9 +44,13 @@ EXPORT_COLUMNS = {
     "records": {"number": "记录序号", **{key: c.heading for key, c in RECORD_COLUMNS.items()}},
 }
 CYCLE_TERM = re.compile(r"(r?\d+)(?:\s*-\s*(r?\d+))?(?:\s*s(\d+))?", re.IGNORECASE)
+CHARGE_MODES = {0x03, 0x76}
+DISCHARGE_MODES = {0x02, 0x75}
 XL_DATA_ROWS = 1_048_575
 DISPLAY_POINTS = 4000
 DRAG_POINTS = 600
+AUTO_OVERLAY_LIMIT = 12
+MAX_OVERLAY_CYCLES = 60
 DQDV_COLUMNS = [
     "sample", "filename", "source_sha256", "channel", "cycle", "direction", "step", "segment",
     "record_first", "record_last", "current_mA", "sample_interval_mV", "charge_CV_mAh",
@@ -57,7 +61,7 @@ DQDV_COLUMNS = [
 
 def cycle_indices(expression: str, size: int) -> list[int]:
     """Select zero-based native cycles by number, range, stride or reverse position."""
-    expr = expression.strip().lower().replace("，", ",")
+    expr = expression.strip().lower().replace("，", ",").replace("+", ",")
     if not expr or expr == "全部":
         return list(range(size))
 
@@ -67,11 +71,15 @@ def cycle_indices(expression: str, size: int) -> list[int]:
             raise CexError(f"循环 {text} 超出文件范围（共 {size} 圈）")
         return size - number if text.startswith("r") else number - 1
 
+    parts = [part.strip() for part in expr.split(",") if part.strip()]
+    if not parts:
+        raise CexError("循环范围格式无效，可输入 1、1-20、1-5+10-20 或 r2")
+
     result = {}
-    for term in expr.split(","):
-        match = CYCLE_TERM.fullmatch(term.strip())
+    for term in parts:
+        match = CYCLE_TERM.fullmatch(term)
         if match is None:
-            raise CexError("循环范围格式无效，可输入 1、1-20s5 或 r2")
+            raise CexError("循环范围格式无效，可输入 1、1-20、1-5+10-20 或 r2")
         first, last, stride = match.groups()
         start, end = index(first), index(last or first)
         step = int(stride or "1")
@@ -106,6 +114,7 @@ class CexViewer:
         self.active_file: tuple[str, CexFile] | None = None
         self.api: LandCex | None = None
         self.dqdv_cache: OrderedDict[tuple[str, str, int, DqdvSettings], dict] = OrderedDict()
+        self.activation_cache: OrderedDict[str, tuple[int | None, str]] = OrderedDict()
 
     def _document(self, key: str) -> Document:
         if key not in self.documents:
@@ -331,6 +340,7 @@ class CexViewer:
         self._close_file()
         self.documents.clear()
         self.dqdv_cache.clear()
+        self.activation_cache.clear()
         if self.directory.is_dir():
             shutil.rmtree(self.directory, ignore_errors=True)
 
@@ -550,10 +560,73 @@ class CexViewer:
         indices = range(first - 1, last) if size else range(0)
         preview = p.get("preview") is True
         if kind == "voltageCapacity":
-            selected = int(p.get("cycle", first)) - 1
-            if not 0 <= selected < size:
-                return {"series": []}
-            return {"series": _cycle_series(file, selected, "本文件", False, preview=preview)[0]}
+            direction_filter = p.get("direction", "both")
+            if direction_filter not in {"both", "charge", "discharge"}:
+                raise CexError("请选择充电、放电或充放电")
+            directions = ("charge", "discharge") if direction_filter == "both" else (direction_filter,)
+            ignore_rest = bool(p.get("ignoreRest"))
+            cycles_expr = str(p.get("cycles") or "").strip()
+            if size == 0:
+                return {
+                    "series": [],
+                    "overlay": {"cycles": [], "totalInRange": 0, "sampled": False, "custom": False},
+                }
+            if cycles_expr:
+                selected_indices = cycle_indices(cycles_expr, size)
+                if len(selected_indices) > MAX_OVERLAY_CYCLES:
+                    raise CexError(
+                        f"单次最多叠加 {MAX_OVERLAY_CYCLES} 圈（当前 {len(selected_indices)} 圈），"
+                        "请使用步长如 1-100s5 或缩小范围"
+                    )
+                sampled, custom, total_in_range = False, True, len(selected_indices)
+            elif p.get("cycle") is not None:
+                selected = int(p["cycle"]) - 1
+                if not 0 <= selected < size:
+                    return {
+                        "series": [],
+                        "overlay": {"cycles": [], "totalInRange": 0, "sampled": False, "custom": False},
+                    }
+                selected_indices = [selected]
+                sampled, custom, total_in_range = False, False, 1
+            else:
+                span = last - first + 1
+                total_in_range, custom = span, False
+                if span <= AUTO_OVERLAY_LIMIT:
+                    selected_indices = list(range(first - 1, last))
+                    sampled = False
+                else:
+                    selected_indices = list(dict.fromkeys(
+                        int(i) for i in np.linspace(first - 1, last - 1, AUTO_OVERLAY_LIMIT, dtype=np.int64)
+                    ))
+                    sampled = True
+
+            render_indices = selected_indices
+            if preview and len(render_indices) > AUTO_OVERLAY_LIMIT:
+                picks = np.linspace(0, len(render_indices) - 1, AUTO_OVERLAY_LIMIT, dtype=np.int64)
+                render_indices = [render_indices[int(i)] for i in dict.fromkeys(map(int, picks))]
+
+            count = max(1, len(render_indices))
+            point_limit = (
+                min(DRAG_POINTS, max(40, 2400 // count))
+                if preview
+                else min(DISPLAY_POINTS, max(80, 24000 // count))
+            )
+            series = []
+            for idx in render_indices:
+                title = f"第 {idx + 1} 圈"
+                curves, _ = _cycle_series(
+                    file, idx, title, ignore_rest, point_limit, preview=preview, directions=directions,
+                )
+                series.extend({**s, "id": f"{idx}:{s['name']}"} for s in curves)
+            return {
+                "series": series,
+                "overlay": {
+                    "cycles": [idx + 1 for idx in render_indices],
+                    "totalInRange": total_in_range,
+                    "sampled": sampled,
+                    "custom": custom,
+                },
+            }
         if kind == "time":
             a, b = _section(file, indices, "records")
             if p.get("recordStart") is not None or p.get("recordEnd") is not None:
@@ -569,11 +642,41 @@ class CexViewer:
         charge, discharge = ("sqCharge", "sqDischarge") if kind == "specificCycles" else (
             "qCharge", "qDischarge",
         )
-        return {"series": [
-            _scalar_series(file, indices, CYCLE_COLUMNS[charge], "充电", 0, preview=preview),
-            _scalar_series(file, indices, CYCLE_COLUMNS[discharge], "放电", 0, preview=preview),
-            _scalar_series(file, indices, CYCLE_COLUMNS["efficiency"], "库仑效率", 1, preview=preview),
-        ]}
+        base_param = p.get("baseCycle")
+        if base_param is not None:
+            if isinstance(base_param, bool) or not isinstance(base_param, int) or not 1 <= base_param <= max(size, 1):
+                raise CexError("保持率基准圈序号无效")
+            if size == 0:
+                raise CexError("保持率基准圈序号无效")
+        auto_base_cycle, auto_reason = self._activation_base(doc, file)
+        base_cycle = base_param if base_param is not None else auto_base_cycle
+        is_auto = base_param is None or base_param == auto_base_cycle
+        reason = auto_reason if is_auto else f"已手动指定基准第 {base_cycle} 圈"
+        retention_series, retention_info = _cycle_retention(
+            file, indices, discharge, kind=kind,
+            auto_base_cycle=auto_base_cycle, base_cycle=base_cycle, is_auto=is_auto, reason=reason,
+            preview=preview,
+        )
+        return {
+            "series": [
+                _scalar_series(file, indices, CYCLE_COLUMNS[charge], "充电", 0, preview=preview),
+                _scalar_series(file, indices, CYCLE_COLUMNS[discharge], "放电", 0, preview=preview),
+                _scalar_series(file, indices, CYCLE_COLUMNS["efficiency"], "库仑效率", 1, preview=preview),
+                retention_series,
+            ],
+            "retention": retention_info,
+        }
+
+    def _activation_base(self, doc: Document, file: CexFile) -> tuple[int | None, str]:
+        cached = self.activation_cache.get(doc.digest)
+        if cached is not None:
+            self.activation_cache.move_to_end(doc.digest)
+            return cached
+        result = detect_post_activation_cycle(_cycle_rate_rows(file))
+        self.activation_cache[doc.digest] = result
+        if len(self.activation_cache) > 64:
+            self.activation_cache.popitem(last=False)
+        return result
 
     def compare(self, p: dict) -> dict:
         sources = p.get("sources") or []
@@ -745,6 +848,32 @@ def _drag_indices(start: int, end: int):
     return map(int, np.linspace(start, end - 1, DRAG_POINTS, dtype=np.int64))
 
 
+def _series_from_values(
+    positions: np.ndarray,
+    values: np.ndarray,
+    name: str,
+    axis: int,
+    *,
+    dashed: bool = False,
+    filter_nan_for_downsample: bool = False,
+) -> dict:
+    if positions.size > DISPLAY_POINTS:
+        if filter_nan_for_downsample:
+            finite = np.isfinite(values)
+            positions = positions[finite]
+            values = values[finite]
+        if positions.size > DISPLAY_POINTS:
+            kept = select_minmax_indices(positions, values, DISPLAY_POINTS)
+            positions = positions[kept]
+            values = values[kept]
+    return _series(
+        name,
+        [[int(p) + 1, float(v) if np.isfinite(v) else None, None] for p, v in zip(positions, values, strict=True)],
+        axis,
+        dashed=dashed,
+    )
+
+
 def _scalar_series(file: CexFile, indices: range, column, name: str, axis: int, *, preview: bool = False) -> dict:
     if preview:
         return _series(name, [[i + 1, file.value(column, i), None] for i in _drag_indices(indices.start, indices.stop)], axis)
@@ -752,10 +881,223 @@ def _scalar_series(file: CexFile, indices: range, column, name: str, axis: int, 
     values = np.fromiter(
         (file.value(column, int(index)) for index in positions), dtype=np.float64, count=positions.size,
     )
-    kept = select_minmax_indices(positions, values, DISPLAY_POINTS)
-    return _series(name, [
-        [int(positions[k]) + 1, float(values[k]) if np.isfinite(values[k]) else None, None] for k in kept
-    ], axis)
+    return _series_from_values(positions, values, name, axis)
+
+
+def _step_current_ma(file: CexFile, step_idx: int) -> float | None:
+    start_i = file.value(STEP_COLUMNS["startI"], step_idx)
+    if start_i is not None and abs(start_i) > 0:
+        return abs(start_i)
+    end_i = file.value(STEP_COLUMNS["endI"], step_idx)
+    if end_i is not None and abs(end_i) > 0:
+        return abs(end_i)
+    cap = file.value(STEP_COLUMNS["capacity"], step_idx)
+    secs = file.value(STEP_COLUMNS["seconds"], step_idx)
+    if cap is not None and secs is not None and secs > 0 and abs(cap) > 0:
+        return abs(cap) * 3600.0 / secs
+    return None
+
+
+def _weighted_direction_current(file: CexFile, cycle_idx: int, modes: set[int]) -> float | None:
+    first_step, end_step = file.cycle_span(cycle_idx, "steps")
+    total_weight = 0.0
+    weighted_sum = 0.0
+    for step_idx in range(first_step, end_step):
+        if file.step_mode(step_idx) not in modes:
+            continue
+        curr = _step_current_ma(file, step_idx)
+        if curr is None:
+            continue
+        secs = file.value(STEP_COLUMNS["seconds"], step_idx)
+        weight = secs if secs is not None and secs > 0 else 1.0
+        weighted_sum += curr * weight
+        total_weight += weight
+    return weighted_sum / total_weight if total_weight > 0 else None
+
+
+def _cycle_rate_rows(file: CexFile) -> list[dict]:
+    q_chg_col = CYCLE_COLUMNS["qCharge"]
+    q_dis_col = CYCLE_COLUMNS["qDischarge"]
+    eff_col = CYCLE_COLUMNS["efficiency"]
+    rows = []
+    for index in range(file.counts["cycles"]):
+        rows.append({
+            "index": index,
+            "number": index + 1,
+            "qCharge": file.value(q_chg_col, index),
+            "qDischarge": file.value(q_dis_col, index),
+            "efficiency": file.value(eff_col, index),
+            "iCharge": _weighted_direction_current(file, index, CHARGE_MODES),
+            "iDischarge": _weighted_direction_current(file, index, DISCHARGE_MODES),
+        })
+    return rows
+
+
+def detect_post_activation_cycle(cycles: list[dict]) -> tuple[int | None, str]:
+    """Select the 1-based baseline cycle right after initial activation completes."""
+    valid = [c for c in cycles if c.get("qDischarge") is not None and c["qDischarge"] > 0]
+    if not valid:
+        return None, "当前文件没有有效放电循环"
+
+    paired = [c for c in valid if c.get("qCharge") is not None and c["qCharge"] > 0]
+    candidates = paired if paired else valid
+    skipped_half = candidates[0]["number"] - 1
+
+    rate_skipped = 0
+    start_pos = 0
+    with_curr = [c for c in candidates if c.get("iDischarge") is not None and c["iDischarge"] > 0]
+    if len(with_curr) >= max(3, len(candidates) // 2) and len(candidates) >= 3:
+        clusters: list[list[dict]] = []
+        centers: list[float] = []
+        for c in with_curr:
+            curr = float(c["iDischarge"])
+            placed = False
+            for idx, center in enumerate(centers):
+                if abs(curr - center) <= 0.15 * center:
+                    clusters[idx].append(c)
+                    centers[idx] = float(np.median([item["iDischarge"] for item in clusters[idx]]))
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([c])
+                centers.append(curr)
+        main_idx = max(
+            range(len(clusters)),
+            key=lambda idx: (len(clusters[idx]), clusters[idx][-1]["index"]),
+        )
+        main_cluster = clusters[main_idx]
+        main_i_dis = centers[main_idx]
+        main_chg_vals = [c["iCharge"] for c in main_cluster if c.get("iCharge") is not None and c["iCharge"] > 0]
+        main_i_chg = float(np.median(main_chg_vals)) if main_chg_vals else None
+        if len(main_cluster) >= max(2, math.ceil(0.4 * len(candidates))):
+            prefix = 0
+            while prefix < len(candidates):
+                c = candidates[prefix]
+                i_dis = c.get("iDischarge")
+                i_chg = c.get("iCharge")
+                low_dis = i_dis is not None and i_dis < 0.85 * main_i_dis
+                low_chg = main_i_chg is not None and i_chg is not None and i_chg < 0.85 * main_i_chg
+                if low_dis or low_chg:
+                    prefix += 1
+                else:
+                    break
+            if (
+                0 < prefix < len(main_cluster)
+                and candidates[prefix].get("iDischarge") is not None
+                and abs(candidates[prefix]["iDischarge"] - main_i_dis) <= 0.15 * main_i_dis
+            ):
+                start_pos = prefix
+                rate_skipped = prefix
+
+    rest = candidates[start_pos:]
+    if not rate_skipped and len(rest) >= 3:
+        eff0 = rest[0].get("efficiency")
+        eff1 = rest[1].get("efficiency")
+        eff2 = rest[2].get("efficiency")
+        if (
+            eff0 is not None and (eff0 > 125 or eff0 < 60)
+            and eff1 is not None and 85 <= eff1 <= 112
+            and eff2 is not None and 85 <= eff2 <= 112
+        ):
+            rest = rest[1:]
+            rate_skipped += 1
+
+    ref_i = rest[0].get("iDischarge")
+    same_rate: list[dict] = []
+    max_window = min(10, max(3, len(rest) // 5))
+    for c in rest[:max_window]:
+        i_dis = c.get("iDischarge")
+        if ref_i and i_dis and abs(i_dis - ref_i) > 0.15 * ref_i:
+            break
+        same_rate.append(c)
+
+    chosen = rest[0]
+    climb_detected = False
+    if len(same_rate) >= 2:
+        q0 = same_rate[0]["qDischarge"]
+        peak_pos = max(range(len(same_rate)), key=lambda k: same_rate[k]["qDischarge"])
+        if peak_pos > 0 and same_rate[peak_pos]["qDischarge"] > q0 * 1.015:
+            chosen = same_rate[peak_pos]
+            climb_detected = True
+
+    base_cycle = chosen["number"]
+    if base_cycle == 1:
+        return 1, "未检测到前置活化，基准第 1 圈"
+    if rate_skipped > 0 and climb_detected:
+        return base_cycle, f"已跳过低倍率活化及爬坡阶段，基准第 {base_cycle} 圈"
+    if rate_skipped > 0:
+        return base_cycle, f"已跳过前 {base_cycle - 1} 圈活化，基准第 {base_cycle} 圈"
+    if climb_detected:
+        return base_cycle, f"已识别活化爬坡峰值，基准第 {base_cycle} 圈"
+    if skipped_half > 0:
+        return base_cycle, f"已跳过前 {skipped_half} 圈半循环，基准第 {base_cycle} 圈"
+    return base_cycle, f"基准第 {base_cycle} 圈"
+
+
+def _cycle_retention(
+    file: CexFile,
+    indices: range,
+    discharge_key: str,
+    *,
+    kind: str,
+    auto_base_cycle: int | None,
+    base_cycle: int | None,
+    is_auto: bool,
+    reason: str,
+    preview: bool = False,
+) -> tuple[dict, dict]:
+    column = CYCLE_COLUMNS[discharge_key]
+    unit = "mAh/g" if kind == "specificCycles" else "mAh"
+    base_idx = base_cycle - 1 if base_cycle is not None else None
+    base_cap = file.value(column, base_idx) if base_idx is not None else None
+    valid_base = base_cap is not None and base_cap > 0
+
+    def retention_at(idx: int) -> float | None:
+        if not valid_base or base_idx is None or idx < base_idx:
+            return None
+        val = file.value(column, idx)
+        if val is None or val <= 0:
+            return None
+        return val / base_cap * 100.0
+
+    if preview:
+        points = [[i + 1, retention_at(i), None] for i in _drag_indices(indices.start, indices.stop)]
+        series = _series("容量保持率", points, 1, dashed=True)
+    else:
+        positions = np.asarray(indices, dtype=np.int64)
+        values = np.fromiter(
+            (retention_at(int(idx)) for idx in positions), dtype=np.float64, count=positions.size,
+        )
+        series = _series_from_values(
+            positions, values, "容量保持率", 1, dashed=True, filter_nan_for_downsample=True,
+        )
+
+    end_cycle = None
+    end_cap = None
+    retention_value = None
+    if valid_base and base_idx is not None and indices.stop > indices.start:
+        lower = max(indices.start, base_idx)
+        for idx in range(indices.stop - 1, lower - 1, -1):
+            cap = file.value(column, idx)
+            if cap is not None and cap > 0:
+                end_cycle = idx + 1
+                end_cap = cap
+                retention_value = cap / base_cap * 100.0
+                break
+
+    info = {
+        "autoBaseCycle": auto_base_cycle,
+        "baseCycle": base_cycle,
+        "isAuto": is_auto,
+        "reason": reason,
+        "endCycle": end_cycle,
+        "baseCapacity": base_cap if valid_base else None,
+        "endCapacity": end_cap,
+        "value": retention_value,
+        "unit": unit,
+        "skippedCycles": max(0, base_cycle - 1) if base_cycle is not None else 0,
+    }
+    return series, info
 
 
 def _record_points(
@@ -817,11 +1159,14 @@ def _time_series(file: CexFile, start: int, end: int, *, preview: bool = False) 
 
 
 def _cycle_series(
-    file: CexFile, index: int, title: str, ignore_rest: bool, limit: int = DISPLAY_POINTS, *, preview: bool = False,
+    file: CexFile, index: int, title: str, ignore_rest: bool, limit: int = DISPLAY_POINTS,
+    *, preview: bool = False, directions: tuple[str, ...] = ("charge", "discharge"),
 ) -> tuple[list[dict], dict]:
     row = file.cycle_row(index)
     curves = []
     for direction, name, suffix in (("charge", "充电", "Charge"), ("discharge", "放电", "Discharge")):
+        if direction not in directions:
+            continue
         first, end = file.cycle_span(index, direction)
         if ignore_rest:
             while end > first and file.step_mode(end - 1) == REST_MODE:
@@ -833,7 +1178,7 @@ def _cycle_series(
         if ignore_rest:
             row[f"q{suffix}"] = file.value(RECORD_COLUMNS["capacity"], stop - 1)
             row[f"sq{suffix}"] = file.value(RECORD_COLUMNS["specificCapacity"], stop - 1)
-        points = _record_points(file, start, stop, "capacity", "voltage", limit, preview=preview)
+        points = _record_points(file, start, stop, "specificCapacity", "voltage", limit, preview=preview)
         if points:
             curves.append({**_series(f"{title} · {name}", points, 0, dashed=direction == "discharge"),
                            "group": title})

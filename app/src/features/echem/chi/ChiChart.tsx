@@ -3,50 +3,113 @@ import * as echarts from "echarts";
 import { ImageDown, Maximize2 } from "lucide-react";
 import { IconButton } from "../../../components/controls";
 import { exportEcFigure, exportFigureSvg } from "../../../services/exports";
-import { useAppStore, useUiStore } from "../../../stores";
+import { useAppStore } from "../../../stores";
 import { t } from "../../../i18n";
 import type { FigureFont } from "../../../services/figure";
 import {
+  buildBodeFigure,
   buildEcFigure,
-  ecSnapshotOption,
-  renderFigurePng,
   type BuiltFigure,
   type FigureSize,
 } from "../../plot/publication";
 import { PublicationDialog } from "../../plot/PublicationDialog";
 import { paddedValueBounds } from "../../plot/axisBounds";
+import { captureEcView, type EcExportView } from "../ecExportView";
 import { numberLabel, type EisFile } from "./model";
 
 export type View = "cv" | "nyquist" | "bode" | "residual";
 export type Trace = { name: string; data: [number, number, number?][]; color: string;
   scatter?: boolean; axis?: 0 | 1; faded?: boolean };
+export interface AxisRange {
+  min?: number;
+  max?: number;
+}
+
+const CHI_PRINT_COLORS: Record<string, string> = {
+  "--chi-raw": "#1b60a2",
+  "--chi-fit": "#b7472a",
+  "--chi-green": "#20785d",
+  "--chi-violet": "#7654a6",
+  "--chi-compare": "#9b6618",
+};
 
 function theme(name: string) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
+function printColor(token: string): string {
+  return CHI_PRINT_COLORS[token] ?? theme(token);
+}
+
 const plotSideInset = 83;
 
-function plotBounds(traces: Trace[], width: number, height: number) {
-  let xMin = 0, xMax = 0, yMin = 0, yMax = 0;
-  for (const { data } of traces) {
-    for (const [x, y] of data) {
-      xMin = Math.min(xMin, x);
-      xMax = Math.max(xMax, x);
+function visibleYExtent(traces: Trace[], axisIndex: 0 | 1, xRange: AxisRange | undefined, log: boolean) {
+  if (xRange?.min == null && xRange?.max == null) return null;
+  const loX = xRange?.min ?? -Infinity;
+  const hiX = xRange?.max ?? Infinity;
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  for (const trace of traces) {
+    if ((trace.axis ?? 0) !== axisIndex) continue;
+    for (const [x, y] of trace.data) {
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < loX || x > hiX) continue;
+      if (log && y <= 0) continue;
       yMin = Math.min(yMin, y);
       yMax = Math.max(yMax, y);
     }
   }
+  if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) return null;
+  if (log) return { min: yMin * 0.85, max: yMax * 1.18 };
+  const span = yMax - yMin;
+  const pad = span > 0 ? span * 0.06 : Math.max(Math.abs(yMin) * 0.05, 1e-6);
+  return { min: yMin - pad, max: yMax + pad };
+}
+
+function plotBounds(traces: Trace[], width: number, height: number, xRange?: AxisRange) {
+  const hasCustomX = xRange?.min != null || xRange?.max != null;
+  let dataXMin = 0, dataXMax = 0;
+  for (const { data } of traces) {
+    for (const [x] of data) {
+      if (!Number.isFinite(x)) continue;
+      dataXMin = Math.min(dataXMin, x);
+      dataXMax = Math.max(dataXMax, x);
+    }
+  }
+  const xMin = xRange?.min ?? dataXMin;
+  const xMax = xRange?.max ?? Math.max(dataXMax, xMin + 1e-9);
+  let yMin = 0, yMax = 0, matchedY = false;
+  for (const { data } of traces) {
+    for (const [x, y] of data) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      if (hasCustomX && (x < xMin || x > xMax)) continue;
+      matchedY = true;
+      yMin = Math.min(yMin, y);
+      yMax = Math.max(yMax, y);
+    }
+  }
+  if (!matchedY) {
+    for (const { data } of traces) {
+      for (const [, y] of data) {
+        if (!Number.isFinite(y)) continue;
+        yMin = Math.min(yMin, y);
+        yMax = Math.max(yMax, y);
+      }
+    }
+  }
   const gridWidth = Math.max(1, width - 2 * plotSideInset);
   const gridHeight = Math.max(1, height - 87);
-  const widthNeeded = Math.max(xMax - xMin, 0.18 * (yMax - yMin), 1e-9);
-  const heightNeeded = Math.max(yMax - yMin, 0.18 * (xMax - xMin), 1e-9);
-  const unitsPerPixel = 1.13 * Math.max(widthNeeded / gridWidth, heightNeeded / gridHeight);
-  const usedWidth = Math.min(gridWidth, 1.13 * widthNeeded / unitsPerPixel);
-  const usedHeight = Math.min(gridHeight, 1.13 * heightNeeded / unitsPerPixel);
+  const padX = hasCustomX ? 1 : 1.13;
+  const padY = hasCustomX ? 1.06 : 1.13;
+  const rawW = Math.max(xMax - xMin, 1e-9);
+  const rawH = Math.max(yMax - yMin, 1e-9);
+  const widthNeeded = hasCustomX ? rawW : Math.max(rawW, 0.18 * rawH);
+  const heightNeeded = Math.max(rawH, 0.18 * rawW);
+  const unitsPerPixel = Math.max((padX * widthNeeded) / gridWidth, (padY * heightNeeded) / gridHeight);
+  const usedWidth = Math.min(gridWidth, (padX * widthNeeded) / unitsPerPixel);
+  const usedHeight = Math.min(gridHeight, (padY * heightNeeded) / unitsPerPixel);
   const spanX = usedWidth * unitsPerPixel;
   const spanY = usedHeight * unitsPerPixel;
-  const minX = xMin === 0 ? 0 : (xMin + xMax - spanX) / 2;
+  const minX = xMin === 0 ? 0 : Math.abs(spanX - (xMax - xMin)) < 1e-6 ? xMin : (xMin + xMax - spanX) / 2;
   const minY = yMin === 0 ? 0 : (yMin + yMax - spanY) / 2;
   const sideInset = plotSideInset + (gridWidth - usedWidth) / 2;
   return {
@@ -57,11 +120,27 @@ function plotBounds(traces: Trace[], width: number, height: number) {
   };
 }
 
-function makeOption(view: View, traces: Trace[], width: number, height: number): echarts.EChartsOption {
+function makeOption(
+  view: View,
+  traces: Trace[],
+  width: number,
+  height: number,
+  xRange?: AxisRange,
+  equalAspect = true,
+): echarts.EChartsOption {
   const bode = view === "bode";
   const nyquist = view === "nyquist";
   const cv = view === "cv";
-  const bounds = nyquist ? plotBounds(traces, width, height) : null;
+  const nyquistEqual = nyquist && equalAspect;
+  const bounds = nyquistEqual ? plotBounds(traces, width, height, xRange) : null;
+  const customXBounds = !nyquistEqual && !cv && xRange && (xRange.min != null || xRange.max != null)
+    ? {
+        ...(xRange.min != null && (nyquist || xRange.min > 0) ? { min: xRange.min } : {}),
+        ...(xRange.max != null && (nyquist || xRange.max > 0) ? { max: xRange.max } : {}),
+      }
+    : undefined;
+  const y0Bounds = !nyquistEqual && !cv ? visibleYExtent(traces, 0, xRange, bode) : null;
+  const y1Bounds = bode ? visibleYExtent(traces, 1, xRange, false) : null;
   const xName = cv ? "电位 (V)" : nyquist ? "Z′ (Ω)" : "频率 (Hz)";
   const yName = cv ? "电流 (mA)" : nyquist ? "−Z″ (Ω)" : bode ? "|Z| (Ω)" : "残差 (Ω)";
   const label = { color: theme("--text-secondary"), fontSize: 11, formatter: (n: number) => numberLabel(n, 3) };
@@ -69,13 +148,16 @@ function makeOption(view: View, traces: Trace[], width: number, height: number):
   const splitLine = { show: true, lineStyle: { color: theme("--plot-grid") } };
   const commonAxis = { axisLabel: label, nameTextStyle, splitLine, axisLine: { onZero: false } };
   const xAxis = {
-    ...commonAxis, type: cv || nyquist ? "value" as const : "log" as const, scale: !nyquist,
+    ...commonAxis, type: cv || nyquist ? "value" as const : "log" as const, scale: !nyquistEqual,
     name: xName, nameLocation: "middle" as const, nameGap: 28,
-    ...(cv ? { ...paddedValueBounds(), axisLabel: { ...label, showMinLabel: false, showMaxLabel: false } } : bounds?.x),
+    ...(cv
+      ? { ...paddedValueBounds(), axisLabel: { ...label, showMinLabel: false, showMaxLabel: false } }
+      : bounds?.x ?? customXBounds),
   };
   const yAxis = {
-    ...commonAxis, type: bode ? "log" as const : "value" as const, scale: !nyquist,
-    name: yName, nameLocation: "middle" as const, nameGap: 48, ...bounds?.y,
+    ...commonAxis, type: bode ? "log" as const : "value" as const, scale: !nyquistEqual,
+    name: yName, nameLocation: "middle" as const, nameGap: 48,
+    ...(bounds?.y ?? y0Bounds ?? {}),
   };
   const sides = { left: plotSideInset, right: plotSideInset };
   const xZoom = { type: "inside" as const, xAxisIndex: bode ? [0, 1] : [0], filterMode: "none" as const };
@@ -86,8 +168,8 @@ function makeOption(view: View, traces: Trace[], width: number, height: number):
       ? [{ top: 34, height: "32%", ...sides }, { top: "51%", bottom: 53, ...sides }]
       : bounds?.grid ?? { top: 34, bottom: 53, ...sides },
     xAxis: bode ? [{ ...xAxis, name: "", axisLabel: { show: false } }, { ...xAxis, gridIndex: 1 }] : xAxis,
-    yAxis: bode ? [yAxis, { ...yAxis, type: "value", name: "相位 (°)", gridIndex: 1 }] : yAxis,
-    dataZoom: nyquist ? [{ ...xZoom, yAxisIndex: [0] }] : [xZoom],
+    yAxis: bode ? [yAxis, { ...yAxis, type: "value", name: "相位 (°)", gridIndex: 1, ...(y1Bounds ?? {}) }] : yAxis,
+    dataZoom: nyquist ? [{ ...xZoom, yAxisIndex: [0] }] : bode ? [xZoom, { type: "inside" as const, yAxisIndex: [0, 1], filterMode: "none" as const }] : [xZoom],
     tooltip: {
       trigger: "item", renderMode: "richText", confine: true,
       backgroundColor: theme("--bg-panel"), borderColor: theme("--divider"),
@@ -154,16 +236,37 @@ export function eisTraces(file: EisFile, view: View, rawVisible: boolean, fitVis
   return traces;
 }
 
-/** 出版图:CV / Nyquist / 残差。Bode 是两个上下叠放的面板,当前单面板
- *  规格放不下,仍走原来的整图 PNG 导出。 */
+/** 电化学出版图:统一接入白底黑框出版规格，同步界面当前范围、显隐与线条配色。 */
 function publicationFigure(
   view: View,
   traces: Trace[],
+  exportView: EcExportView,
+  equalAspect: boolean,
   title: string,
   size: FigureSize,
   font: FigureFont,
 ): BuiltFigure | null {
-  if (view === "bode") return null;
+  const pubSeries = traces.map((trace) => ({
+    name: trace.name,
+    data: trace.data.map(([px, py]) => [px, py] as [number, number]),
+    color: printColor(trace.color),
+    opacity: trace.faded ? 0.38 : undefined,
+    scatter: trace.scatter,
+    showSymbol: false,
+    yAxisIndex: trace.axis,
+  }));
+  if (view === "bode") {
+    return buildBodeFigure({
+      title,
+      view: exportView,
+      series: pubSeries,
+      x: { name: "频率 (Hz)", type: "log" },
+      y: { name: "|Z| (Ω)", type: "log" },
+      y2: { name: "相位 (°)" },
+      size,
+      font,
+    });
+  }
   const x =
     view === "cv"
       ? { name: "电位 (V)" }
@@ -178,34 +281,40 @@ function publicationFigure(
         : { name: "残差 (Ω)" };
   return buildEcFigure({
     title,
-    series: traces.map((trace) => {
-      const fit = trace.name.includes("拟合");
-      return {
-        name: trace.name,
-        data: trace.data.map(([px, py]) => [px, py] as [number, number]),
-        // 拟合线用黑色、拟合频段外的点用灰色 —— 语义与界面一致,
-        // 其余交给出版调色板(界面颜色是 CSS 变量,不能直接带进导出)。
-        color: fit ? "#111111" : trace.faded ? "#9a9a9a" : undefined,
-        scatter: trace.scatter,
-      };
-    }),
+    view: exportView,
+    series: pubSeries,
     x,
     y,
-    // Nyquist 的半圆必须等比例,否则会被压成椭圆。
-    equalAspect: view === "nyquist",
+    equalAspect: view === "nyquist" && equalAspect,
     size,
     font,
   });
 }
 
-export function ChiChart({ view, traces, filename }: { view: View; traces: Trace[]; filename: string }) {
+export function ChiChart({
+  view,
+  traces,
+  filename,
+  xRange,
+  equalAspect = true,
+}: {
+  view: View;
+  traces: Trace[];
+  filename: string;
+  xRange?: AxisRange;
+  equalAspect?: boolean;
+}) {
   const element = useRef<HTMLDivElement>(null);
   const chart = useRef<echarts.ECharts>(null);
   const [size, setSize] = useState<[number, number]>([1, 1]);
   const themeMode = useAppStore((s) => s.theme);
   const [themeRevision, setThemeRevision] = useState(0);
-  const [exportOpen, setExportOpen] = useState(false);
-  const showToast = useUiStore((s) => s.showToast);
+  const [exportSnapshot, setExportSnapshot] = useState<{
+    view: View;
+    traces: Trace[];
+    exportView: EcExportView;
+    equalAspect: boolean;
+  } | null>(null);
   const reset = () => chart.current?.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
 
   useEffect(() => {
@@ -229,42 +338,53 @@ export function ChiChart({ view, traces, filename }: { view: View; traces: Trace
     };
   }, []);
 
-  useEffect(() => {
-    chart.current?.setOption(makeOption(view, traces, ...size), { notMerge: true });
-  }, [view, traces, size, themeMode, themeRevision]);
+  const xRangeMin = xRange?.min;
+  const xRangeMax = xRange?.max;
 
-  async function saveFigure() {
-    const instance = chart.current;
-    if (!instance) return;
-    try {
-      const option = ecSnapshotOption(instance.getOption());
-      const url = renderFigurePng(option, instance.getWidth(), instance.getHeight(), 2);
-      const result = await exportEcFigure(filename + ".png", url);
-      if (!result.cancelled) showToast(result.ok ? "success" : "error", result.ok ? "已导出 PNG" : result.error ?? "导出失败");
-    } catch (error) {
-      showToast("error", String(error));
-    }
-  }
+  useEffect(() => {
+    const range = xRangeMin != null || xRangeMax != null ? { min: xRangeMin, max: xRangeMax } : undefined;
+    chart.current?.setOption(makeOption(view, traces, ...size, range, equalAspect), { notMerge: true });
+  }, [view, traces, size, themeMode, themeRevision, xRangeMin, xRangeMax, equalAspect]);
 
   return (
     <div className="chi-chart">
       <div ref={element} className="chi-chart-canvas" role="img" aria-label={`${view.toUpperCase()} 曲线图`} />
       <div className="chi-chart-buttons">
         <IconButton title="复位缩放" onClick={reset}><Maximize2 size={15} /></IconButton>
-        {view === "bode" ? (
-          <IconButton title="导出图像 PNG" onClick={() => void saveFigure()}><ImageDown size={16} /></IconButton>
-        ) : (
-          <IconButton title={t.plot.exportFigure} onClick={() => setExportOpen(true)}><ImageDown size={16} /></IconButton>
-        )}
+        <IconButton
+          title={t.plot.exportFigure}
+          onClick={() => {
+            const instance = chart.current;
+            if (!instance) return;
+            setExportSnapshot({
+              view,
+              traces,
+              exportView: captureEcView(instance, view === "bode" ? 2 : 1),
+              equalAspect,
+            });
+          }}
+        >
+          <ImageDown size={16} />
+        </IconButton>
       </div>
-      {exportOpen && view !== "bode" && (
+      {exportSnapshot && (
         <PublicationDialog
           open
-          onClose={() => setExportOpen(false)}
+          onClose={() => setExportSnapshot(null)}
           title={t.plot.exportEcTitle}
           name={filename}
           hint={t.plot.exportEcHint}
-          build={(figureSize, font) => publicationFigure(view, traces, filename, figureSize, font)}
+          build={(figureSize, font, figureTitle) =>
+            publicationFigure(
+              exportSnapshot.view,
+              exportSnapshot.traces,
+              exportSnapshot.exportView,
+              exportSnapshot.equalAspect,
+              figureTitle,
+              figureSize,
+              font,
+            )
+          }
           savePng={(dataUrl) => exportEcFigure(filename, dataUrl)}
           saveSvg={(svg) => exportFigureSvg(filename, svg)}
         />

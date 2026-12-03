@@ -51,7 +51,7 @@ export interface EcSeries {
   /** area = 堆叠面积(归因三分量用);line = 普通折线。 */
   kind?: "line" | "area";
   dashed?: boolean;
-  symbol?: "circle" | "diamond" | "triangle";
+  symbol?: "circle" | "diamond" | "triangle" | "rect";
   /** 空心点(不完整末圈等异常标记)。 */
   hollow?: boolean;
   recordNumbers?: (number | null)[];

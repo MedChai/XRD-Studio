@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { Activity, BatteryCharging, Download, FolderOpen, Info, Layers, Pencil, X } from "lucide-react";
 import { Button } from "../../../components/controls";
@@ -12,8 +12,8 @@ import { CexExportDialog, CexInfoDialog, CexMassDialog } from "./CexDialogs";
 import { CexDqdvView } from "./CexDqdvView";
 import {
   CEX_COLUMNS, CEX_PLOTS, cexCommand, elapsed, errorText, formatValue, scaled, unitLabel,
-  type CexColumn, type CexComparison, type CexDocument, type CexLocation,
-  type CexPlotKind, type CexSeries, type Unit,
+  type CexColumn, type CexComparison, type CexDirectionFilter, type CexDocument, type CexLocation,
+  type CexOverlayInfo, type CexPlotKind, type CexRetentionInfo, type CexSeries, type Unit,
 } from "./model";
 import { useCexSession } from "./session";
 import { ChiDocumentView } from "../chi/ChiWorkspace";
@@ -25,16 +25,55 @@ import { useCexPlot } from "./useCexPlot";
 
 const PLOT_AXES: Record<CexPlotKind, { x: string; y: string; u?: Unit; second?: string; secondUnit?: Unit }> = {
   time: { x: "测试时间", y: "电压", u: "V", second: "电流", secondUnit: "mA" },
-  voltageCapacity: { x: "容量", y: "电压", u: "V" },
-  cycles: { x: "循环序号", y: "容量", u: "mAh", second: "库仑效率", secondUnit: "%" },
-  specificCycles: { x: "循环序号", y: "比容量", u: "mAh/g", second: "库仑效率", secondUnit: "%" },
+  voltageCapacity: { x: "比容量", y: "电压", u: "V" },
+  cycles: { x: "循环序号", y: "容量", u: "mAh", second: "效率 / 保持率", secondUnit: "%" },
+  specificCycles: { x: "循环序号", y: "比容量", u: "mAh/g", second: "效率 / 保持率", secondUnit: "%" },
   steps: { x: "工步序号", y: "容量", u: "mAh", second: "能量", secondUnit: "mWh" },
 };
-const CYCLE_SYMBOLS: Record<string, EcSeries["symbol"]> = { 充电: "circle", 放电: "diamond", 库仑效率: "triangle" };
+const CYCLE_SYMBOLS: Record<string, EcSeries["symbol"]> = {
+  充电: "circle",
+  放电: "diamond",
+  库仑效率: "triangle",
+  容量保持率: "rect",
+};
 const sideBySideQuery = "(min-width: 1160px)";
 
 function described(name: string, unit: Unit | undefined, base: boolean) {
   return unit ? name + " (" + unitLabel(unit, base) + ")" : name;
+}
+
+const GRADIENT_STOPS: [number, number, number][] = [
+  [37, 99, 235],   // #2563eb
+  [13, 148, 136],  // #0d9488
+  [217, 119, 6],   // #d97706
+  [220, 38, 38],   // #dc2626
+];
+
+function groupColor(index: number, total: number): string {
+  if (total <= COMPARE_COLORS.length) return COMPARE_COLORS[index % COMPARE_COLORS.length];
+  const t = total <= 1 ? 0 : index / (total - 1);
+  const scaledPos = t * (GRADIENT_STOPS.length - 1);
+  const lo = Math.min(GRADIENT_STOPS.length - 2, Math.floor(scaledPos));
+  const frac = scaledPos - lo;
+  const rgb = GRADIENT_STOPS[lo].map((c, ch) => Math.round(c + (GRADIENT_STOPS[lo + 1][ch] - c) * frac));
+  return "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("");
+}
+
+function formatCycleList(cycles: number[]): string {
+  if (!cycles.length) return "";
+  const parts: string[] = [];
+  let start = cycles[0];
+  let prev = cycles[0];
+  for (let i = 1; i < cycles.length; i++) {
+    if (cycles[i] === prev + 1) {
+      prev = cycles[i];
+    } else {
+      parts.push(start === prev ? String(start) : `${start}–${prev}`);
+      start = prev = cycles[i];
+    }
+  }
+  parts.push(start === prev ? String(start) : `${start}–${prev}`);
+  return parts.length <= 6 ? parts.join(", ") : `${parts.slice(0, 5).join(", ")} … ${parts[parts.length - 1]}`;
 }
 
 function CexPlot({
@@ -52,9 +91,13 @@ function CexPlot({
   const series = useMemo<EcSeries[]>(() => {
     const labels = new Map<string, number>();
     const colors = new Map<string, number>();
-    return result.map((source) => {
+    for (const source of result) {
       const group = source.group ?? source.id;
       if (!colors.has(group)) colors.set(group, colors.size);
+    }
+    const groupTotal = colors.size;
+    return result.map((source) => {
+      const group = source.group ?? source.id;
       const labelCount = (labels.get(source.name) ?? 0) + 1;
       labels.set(source.name, labelCount);
       const name = source.name + (labelCount > 1 ? " (" + labelCount + ")" : "");
@@ -63,11 +106,11 @@ function CexPlot({
         name,
         yAxisIndex: source.axis,
         data: source.points.map(([x, y]) => [
-          kind === "voltageCapacity" ? scaled(x, "mAh", base) ?? x : x,
+          kind === "voltageCapacity" ? scaled(x, "mAh/g", base) ?? x : x,
           scaled(y, axisUnit, base),
         ]),
         recordNumbers: source.points.map((point) => point[2]),
-        color: COMPARE_COLORS[(colors.get(group) ?? 0) % COMPARE_COLORS.length],
+        color: groupColor(colors.get(group) ?? 0, groupTotal),
         dashed: source.dashed,
         symbol: kind === "cycles" || kind === "specificCycles" ? CYCLE_SYMBOLS[source.name] : undefined,
       };
@@ -75,7 +118,7 @@ function CexPlot({
   }, [result, axes, base, kind]);
   const record = focus?.record;
   const recordX = record && (kind === "time" ? record.time
-    : kind === "voltageCapacity" ? scaled(record.capacity, "mAh", base) : null);
+    : kind === "voltageCapacity" ? scaled(record.specificCapacity, "mAh/g", base) : null);
   const focusedPoint = useMemo(() => record && recordX != null ? {
     x: recordX, y: [record.voltage, kind === "time" ? scaled(record.current, "mA", base) : null] as [number | null, number | null],
   } : null, [recordX, record, kind, base]);
@@ -84,7 +127,7 @@ function CexPlot({
       series={series}
       mode={mode}
       height="100%"
-      xName={described(axes.x, kind === "voltageCapacity" ? "mAh" : undefined, base)}
+      xName={described(axes.x, kind === "voltageCapacity" ? "mAh/g" : undefined, base)}
       y1Name={described(axes.y, axes.u, base)}
       y2Name={axes.second && described(axes.second, axes.secondUnit, base)}
       formatX={kind === "time" ? elapsed : undefined}
@@ -121,6 +164,165 @@ function SegmentControls({
   );
 }
 
+function RetentionBar({
+  retention, total, base, override, onOverride,
+}: {
+  retention: CexRetentionInfo;
+  total: number;
+  base: boolean;
+  override: number | null;
+  onOverride: (cycle: number | null) => void;
+}) {
+  const [draft, setDraft] = useState(retention.baseCycle != null ? String(retention.baseCycle) : "");
+  useEffect(() => {
+    setDraft(retention.baseCycle != null ? String(retention.baseCycle) : "");
+  }, [retention.baseCycle]);
+
+  const manual = override != null && override !== retention.autoBaseCycle;
+  return (
+    <div
+      role="region"
+      aria-label="容量保持率"
+      className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/50 px-3 py-1.5 text-[12px]"
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-[var(--text-secondary)]">容量保持率</span>
+        <span className="font-semibold tabular-nums text-[var(--text-primary)]">
+          {retention.value != null ? `${retention.value.toFixed(2)}%` : "—"}
+        </span>
+        {retention.value != null && retention.endCycle != null && retention.baseCycle != null ? (
+          <span className="text-[11px] tabular-nums text-[var(--text-secondary)]">
+            （第 {retention.endCycle} 圈 / 第 {retention.baseCycle} 圈
+            {retention.baseCapacity != null && retention.endCapacity != null && (
+              <> · {formatValue(retention.baseCapacity, retention.unit, base)} → {formatValue(retention.endCapacity, retention.unit, base)} {unitLabel(retention.unit, base)}</>
+            )}）
+          </span>
+        ) : retention.baseCycle != null && (
+          <span className="text-[11px] text-[var(--text-secondary)]">
+            （当前圈段内第 {retention.baseCycle} 圈起无可用放电容量）
+          </span>
+        )}
+      </div>
+      <div className="ml-auto flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+        <span className="rounded bg-[var(--selected)] px-1.5 py-0.5 text-[var(--text-primary)]">
+          {retention.reason}
+        </span>
+        <label className="flex items-center gap-1">
+          基准圈
+          <input
+            aria-label="保持率基准圈"
+            type="number"
+            min={1}
+            max={total}
+            className="cex-input h-6 w-14 text-[11px] tabular-nums"
+            value={draft}
+            onChange={(event) => {
+              const raw = event.target.value;
+              setDraft(raw);
+              const number = Number(raw.trim());
+              if (raw.trim() && Number.isInteger(number) && number >= 1 && number <= total) {
+                onOverride(number);
+              }
+            }}
+            onBlur={() => {
+              if (!draft.trim()) setDraft(retention.baseCycle != null ? String(retention.baseCycle) : "");
+            }}
+          />
+        </label>
+        {manual && retention.autoBaseCycle != null && (
+          <Button
+            kind="ghost"
+            className="h-6 px-1.5 text-[11px]"
+            onClick={() => onOverride(null)}
+            title={`恢复智能选择（第 ${retention.autoBaseCycle} 圈）`}
+          >
+            智能选择
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function OverlayBar({
+  overlay, range, cyclesDraft, setCyclesDraft, onCommitCycles, direction, onDirection, ignoreRest, onIgnoreRest,
+}: {
+  overlay?: CexOverlayInfo;
+  range: { first: number; last: number };
+  cyclesDraft: string;
+  setCyclesDraft: (value: string) => void;
+  onCommitCycles: (value: string) => void;
+  direction: CexDirectionFilter;
+  onDirection: (value: CexDirectionFilter) => void;
+  ignoreRest: boolean;
+  onIgnoreRest: (value: boolean) => void;
+}) {
+  return (
+    <div
+      role="region"
+      aria-label="比容量曲线选圈设置"
+      className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/50 px-3 py-1.5 text-[12px]"
+    >
+      <div className="flex items-center gap-1.5"
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            onCommitCycles(cyclesDraft);
+          }
+        }}>
+        <span className="text-[var(--text-secondary)]">选圈</span>
+        <input
+          aria-label="比容量曲线选圈表达式"
+          className="cex-input h-6 w-44 text-[11px]"
+          value={cyclesDraft}
+          placeholder="跟随圈段 · 如 1-20 或 1-5+10-20"
+          title="支持单圈、区间(1-20)、组合(1-5+10-20)、步长(1-50s5)、倒数(r1)"
+          onChange={(event) => setCyclesDraft(event.target.value)}
+          onBlur={() => onCommitCycles(cyclesDraft)}
+        />
+        <Button kind="ghost" className="h-6 px-1.5 text-[11px]" onClick={() => onCommitCycles(cyclesDraft)}>
+          叠加
+        </Button>
+        {overlay?.custom && (
+          <Button
+            kind="ghost"
+            className="h-6 px-1.5 text-[11px]"
+            onClick={() => {
+              setCyclesDraft("");
+              onCommitCycles("");
+            }}
+          >
+            跟随圈段
+          </Button>
+        )}
+      </div>
+      <select
+        aria-label="充放电方向"
+        className="cex-input h-6 text-[11px]"
+        value={direction}
+        onChange={(event) => onDirection(event.target.value as CexDirectionFilter)}
+      >
+        <option value="both">充放电</option>
+        <option value="charge">仅充电</option>
+        <option value="discharge">仅放电</option>
+      </select>
+      <label className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+        <input type="checkbox" checked={ignoreRest} onChange={(event) => onIgnoreRest(event.target.checked)} />
+        忽略静置
+      </label>
+      {overlay && overlay.cycles.length > 0 && (
+        <span className="ml-auto text-[11px] tabular-nums text-[var(--text-secondary)]">
+          {overlay.custom
+            ? `已叠加 ${overlay.cycles.length} 圈（${formatCycleList(overlay.cycles)}）`
+            : overlay.sampled
+              ? `第 ${range.first}–${range.last} 圈均匀抽样 ${overlay.cycles.length} 圈（${formatCycleList(overlay.cycles)}）`
+              : `已叠加第 ${range.first}–${range.last} 圈（共 ${overlay.cycles.length} 圈）`}
+        </span>
+      )}
+    </div>
+  );
+}
+
 function CexDocumentView({ doc }: { doc: CexDocument }) {
   const size = doc.counts.cycles;
   const [range, setRange] = useState({ first: 1, last: size || 1 });
@@ -128,7 +330,11 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
   const [kind, setKind] = useState<CexPlotKind>("time");
   const [modes, setModes] = useState<Partial<Record<CexPlotKind, EcChartMode>>>({});
   const mode = modes[kind] ?? (kind === "cycles" || kind === "specificCycles" ? "scatter" : "line");
-  const [cycle, setCycle] = useState(1);
+  const [cyclesExpr, setCyclesExpr] = useState("");
+  const [cyclesDraft, setCyclesDraft] = useState("");
+  const [vcDirection, setVcDirection] = useState<CexDirectionFilter>("both");
+  const [ignoreRest, setIgnoreRest] = useState(true);
+  const [baseCycleOverride, setBaseCycleOverride] = useState<number | null>(null);
   const [base, setBase] = useState(false);
   const [focus, setFocus] = useState<CexLocation | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -141,19 +347,43 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
   const lastSeek = useRef(0);
   const current = useSelectionStore((s) => s.sampleId);
   const activeRange = dragRange ?? range;
-  const selectedCycle = kind === "voltageCapacity"
-    ? cycle >= activeRange.first && cycle <= activeRange.last ? cycle : activeRange.first : undefined;
   const recordStart = kind === "time" && !dragRange ? recordWindow?.first : undefined;
   const recordEnd = kind === "time" && !dragRange ? recordWindow?.end : undefined;
-  const first = selectedCycle ?? activeRange.first;
-  const last = selectedCycle ?? activeRange.last;
-  const preview = dragRange != null && (selectedCycle == null || selectedCycle !== cycle);
+  const isCyclePlot = kind === "cycles" || kind === "specificCycles";
+  const isVoltageCapacity = kind === "voltageCapacity";
+  const baseCycle = isCyclePlot ? baseCycleOverride ?? undefined : undefined;
+  const appliedCycles = isVoltageCapacity && cyclesExpr.trim() ? cyclesExpr.trim() : undefined;
+  const first = activeRange.first;
+  const last = activeRange.last;
+  const preview = dragRange != null;
   const request = useMemo(() => ({
-    key: [doc.id, kind, first, last, recordStart, recordEnd, preview, doc.massMg ?? "none"].join(":"),
-    id: doc.id, kind, first, last, cycle: selectedCycle, recordStart, recordEnd, preview,
-  }), [doc.id, kind, first, last, selectedCycle, recordStart, recordEnd, preview, doc.massMg]);
+    key: [
+      doc.id, kind, first, last, appliedCycles ?? "range",
+      isVoltageCapacity ? vcDirection : "both",
+      isVoltageCapacity ? ignoreRest : false,
+      baseCycle ?? "auto", recordStart, recordEnd, preview, doc.massMg ?? "none",
+    ].join(":"),
+    id: doc.id,
+    kind,
+    first,
+    last,
+    cycles: appliedCycles,
+    direction: isVoltageCapacity ? vcDirection : undefined,
+    ignoreRest: isVoltageCapacity ? ignoreRest : undefined,
+    baseCycle,
+    recordStart,
+    recordEnd,
+    preview,
+  }), [doc.id, kind, first, last, appliedCycles, isVoltageCapacity, vcDirection, ignoreRest, baseCycle, recordStart, recordEnd, preview, doc.massMg]);
   const plot = useCexPlot(request);
   const currentPlot = plot?.key === request.key;
+  const missingMass = (kind === "voltageCapacity" || kind === "specificCycles") && doc.massMg == null;
+  const overlayCyclesRef = useRef<number[]>([]);
+  const kindRef = useRef(kind);
+  kindRef.current = kind;
+  useEffect(() => {
+    overlayCyclesRef.current = plot?.kind === "voltageCapacity" && plot.overlay ? plot.overlay.cycles : [];
+  }, [plot]);
 
   useEffect(() => {
     const media = window.matchMedia(sideBySideQuery);
@@ -168,13 +398,17 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
     void cexCommand<CexLocation>("locate", { id: doc.id, number }).then((location) => {
       if (sequence !== lastSeek.current) return;
       setFocus(location);
-      setKind((currentKind) => currentKind === "voltageCapacity" && location.cycle != null
-        ? "voltageCapacity" : "time");
+      const nextKind: CexPlotKind = kindRef.current === "voltageCapacity" && location.cycle != null
+        ? "voltageCapacity" : "time";
+      setKind(nextKind);
       if (location.cycle != null) {
         const target = location.cycle;
-        setCycle(target);
         setRecordWindow(null);
         setRange((old) => target >= old.first && target <= old.last ? old : { first: target, last: target });
+        if (nextKind === "voltageCapacity" && !overlayCyclesRef.current.includes(target)) {
+          setCyclesExpr(String(target));
+          setCyclesDraft(String(target));
+        }
       } else {
         const offset = Math.max(0, number - 25000);
         setRecordWindow({ first: offset, end: Math.min(doc.counts.records, offset + 50000) });
@@ -189,7 +423,8 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
     setDragRange(null);
     setRange((old) => old.first === first && old.last === last ? old : { first, last });
     setRecordWindow(null);
-    setCycle((old) => old < first || old > last ? first : old);
+    setCyclesExpr("");
+    setCyclesDraft("");
     setFocus((old) => old && old.cycle != null && old.cycle >= first && old.cycle <= last ? old : null);
   }, []);
 
@@ -235,16 +470,6 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
               {size > 0 && (
                 <SegmentControls key={range.first + ":" + range.last} total={size} {...range} apply={setSection} />
               )}
-              {kind === "voltageCapacity" && size > 0 && (
-                <label className="flex items-center gap-1 text-[12px]">
-                  比较圈
-                  <input className="cex-input w-17" type="number" min={range.first} max={range.last} value={cycle}
-                    onChange={(event) => {
-                      const number = Number(event.target.value);
-                      if (Number.isInteger(number) && number >= range.first && number <= range.last) setCycle(number);
-                    }} />
-                </label>
-              )}
               <select aria-label="电化学单位" className="cex-input ml-auto" value={base ? "base" : "milli"}
                 onChange={(event) => setBase(event.target.value === "base")}>
                 <option value="milli">mA / mAh</option>
@@ -264,8 +489,38 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
                 </Button>}
               </div>
             )}
+            {isVoltageCapacity && size > 0 && !missingMass && (
+              <OverlayBar
+                overlay={plot?.kind === "voltageCapacity" ? plot.overlay : undefined}
+                range={activeRange}
+                cyclesDraft={cyclesDraft}
+                setCyclesDraft={setCyclesDraft}
+                onCommitCycles={(value) => {
+                  const trimmed = value.trim();
+                  if (trimmed !== cyclesExpr) setCyclesExpr(trimmed);
+                }}
+                direction={vcDirection}
+                onDirection={setVcDirection}
+                ignoreRest={ignoreRest}
+                onIgnoreRest={setIgnoreRest}
+              />
+            )}
+            {isCyclePlot && size > 0 && !missingMass && plot?.kind === kind && plot.retention && (
+              <RetentionBar
+                retention={plot.retention}
+                total={size}
+                base={base}
+                override={baseCycleOverride}
+                onOverride={setBaseCycleOverride}
+              />
+            )}
             <div className="min-h-0 flex-1 p-2">
-              {plot?.kind === kind && plot.series.some((item) => item.points.some((point) => point[1] != null)) ? (
+              {missingMass ? (
+                <EmptyPlot
+                  label="当前文件未设置活性物质质量，请先设置活性物质以绘制比容量曲线"
+                  action={<Button kind="primary" onClick={() => setMassOpen(true)}>设置活性物质</Button>}
+                />
+              ) : plot?.kind === kind && plot.series.some((item) => item.points.some((point) => point[1] != null)) ? (
                 <CexPlot result={plot.series} {...{ kind, base, mode, locate }} focus={dragRange ? null : focus}
                   exportName={currentPlot && !preview ? doc.name + "-" + kind : undefined} />
               ) : <EmptyPlot label={currentPlot ? plot?.error ?? "该范围内没有可绘制的曲线" : "正在绘制曲线…"} />}
@@ -283,7 +538,7 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
         </Panel>
         <Separator className="pane-divider" aria-label="调整蓝电曲线和数据表大小" title="拖动调整蓝电曲线和数据表大小" />
         <Panel id="cex-table" minSize={sideBySide ? 250 : 125} className="flex flex-col">
-          <CexDataPane doc={doc} {...range} base={base} focus={focus} locate={locate} selectCycle={setCycle} />
+          <CexDataPane doc={doc} {...range} base={base} focus={focus} locate={locate} selectCycle={() => {}} />
         </Panel>
       </Group>
       {infoOpen && (
@@ -299,10 +554,11 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
   );
 }
 
-function EmptyPlot({ label }: { label: string }) {
+function EmptyPlot({ label, action }: { label: string; action?: ReactNode }) {
   return (
-    <div role="status" className="flex h-full items-center justify-center p-6 text-center text-[13px] text-[var(--text-secondary)]">
-      {label}
+    <div role="status" className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-[var(--text-secondary)]">
+      <span>{label}</span>
+      {action}
     </div>
   );
 }
@@ -370,7 +626,7 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
         </div>
         <label className="flex flex-col gap-1 text-[12px]">
           默认选圈
-          <input className="cex-input" value={common} placeholder="如 1-10s2 或 r2"
+          <input className="cex-input" value={common} placeholder="如 1-20、1-5+10-20 或 r2"
             onChange={(event) => setCommon(event.target.value)} />
         </label>
         <label className="my-3 flex items-center gap-2 text-[12px]">
@@ -390,6 +646,9 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
                     setUnselected(next);
                   }} />
                 <span className="min-w-0 flex-1 truncate">{doc.filename}</span>
+                {doc.massMg == null && doc.counts.cycles > 0 && (
+                  <span className="shrink-0 text-[10px] text-[var(--text-secondary)]">未设质量</span>
+                )}
                 <span className="shrink-0 text-[var(--text-secondary)]">{doc.counts.cycles} 圈</span>
               </label>
               <input className="cex-input mt-2 w-full" aria-label={doc.filename + " 的循环范围"}
@@ -411,12 +670,31 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
         <div className="min-h-32 flex-1 p-2">
           {result?.series.length ? (
             <CexPlot result={result.series} kind="voltageCapacity" base={base} mode={mode} exportName="蓝电循环对比" />
-          ) : <EmptyPlot label={error || (busy ? "正在读取对比曲线…" : "选择文件和圈号后叠加曲线")} />}
+          ) : (
+            <EmptyPlot
+              label={
+                error
+                || (busy
+                  ? "正在读取对比曲线…"
+                  : result
+                    ? "所选文件未设置活性物质质量，请先在对应文件页设置活性物质后绘制比容量–电压曲线"
+                    : "选择文件和圈号后叠加曲线")
+              }
+            />
+          )}
         </div>
         {result && (
           <div className="max-h-48 overflow-auto border-t border-[var(--divider)]">
-            <div className="flex items-center justify-between px-3 py-1 text-[12px]">
-              <span>{result.rows.length} 个循环</span><Button kind="ghost" onClick={() => void copySummary()}>复制对比表</Button>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1 text-[12px]">
+              <span>
+                {result.rows.length} 个循环
+                {result.rows.some((row) => row.sqCharge == null && row.sqDischarge == null) && (
+                  <span className="ml-2 text-[11px] text-[var(--text-secondary)]">
+                    部分文件未设置活性物质质量，未在比容量–电压图中显示
+                  </span>
+                )}
+              </span>
+              <Button kind="ghost" onClick={() => void copySummary()}>复制对比表</Button>
             </div>
             <CexTable columns={COMPARISON_COLUMNS} rows={result.rows} base={base}
               rowKey={(row) => row.id + ":" + row.number} />

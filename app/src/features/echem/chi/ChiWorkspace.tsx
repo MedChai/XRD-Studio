@@ -5,7 +5,7 @@ import { FileDown, Plus } from "lucide-react";
 import { Button } from "../../../components/controls";
 import { useSelectionStore, useUiStore } from "../../../stores";
 import { chiArchiveItem, useEcArchive } from "../EcArchiveDialog";
-import { ChiChart, eisTraces, type Trace, type View } from "./ChiChart";
+import { ChiChart, eisTraces, type AxisRange, type Trace, type View } from "./ChiChart";
 import {
   chiCommand, errorText, numberLabel,
   type ChiFile, type ChiFit, type CvFile, type EisFile, type FitModel, type Weighting,
@@ -149,11 +149,37 @@ function CvView({ file }: { file: CvFile }) {
   );
 }
 
+function parseAxisRange(minText: string, maxText: string, log: boolean): {
+  range: AxisRange | undefined;
+  invalid: string;
+} {
+  const minTrim = minText.trim();
+  const maxTrim = maxText.trim();
+  if (!minTrim && !maxTrim) return { range: undefined, invalid: "" };
+  const minVal = minTrim ? Number(minTrim) : undefined;
+  const maxVal = maxTrim ? Number(maxTrim) : undefined;
+  if ((minVal !== undefined && !Number.isFinite(minVal)) || (maxVal !== undefined && !Number.isFinite(maxVal))) {
+    return { range: undefined, invalid: "下轴范围需为有效数值" };
+  }
+  if (log && ((minVal !== undefined && minVal <= 0) || (maxVal !== undefined && maxVal <= 0))) {
+    return { range: undefined, invalid: "频率对数轴范围须大于 0" };
+  }
+  if (minVal !== undefined && maxVal !== undefined && maxVal <= minVal) {
+    return { range: undefined, invalid: "下轴最小值应小于最大值" };
+  }
+  return { range: { min: minVal, max: maxVal }, invalid: "" };
+}
+
 function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void }) {
   const frequencyLimits = file.points.reduce<[number, number]>(([min, max], [f]) => [Math.min(min, f), Math.max(max, f)], [Infinity, 0]);
   const [view, setView] = useState<View>("nyquist");
   const [rawVisible, setRawVisible] = useState(true);
   const [fitVisible, setFitVisible] = useState(true);
+  const [equalAspect, setEqualAspect] = useState(true);
+  const [axisDrafts, setAxisDrafts] = useState<{ nyquist: { min: string; max: string }; freq: { min: string; max: string } }>({
+    nyquist: { min: "", max: "" },
+    freq: { min: "", max: "" },
+  });
   const [model, setModel] = useState<FitModel>(file.fit?.model ?? "cpe2");
   const [weighting, setWeighting] = useState<Weighting>(file.fit?.weighting ?? "modulus");
   const [lower, setLower] = useState(String(file.fit?.requestedRange[0] ?? frequencyLimits[0]));
@@ -161,11 +187,31 @@ function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const rangeInvalid = !(Number(lower) > 0 && Number(upper) > Number(lower) && Number.isFinite(Number(upper)));
+  const axisBucket = view === "nyquist" ? "nyquist" : "freq";
+  const currentDraft = axisDrafts[axisBucket];
+  const { range: xRange, invalid: xRangeError } = useMemo(
+    () => parseAxisRange(currentDraft.min, currentDraft.max, view !== "nyquist"),
+    [currentDraft.min, currentDraft.max, view],
+  );
   const traces = useMemo(() => eisTraces(file, view, rawVisible, fitVisible), [file, view, rawVisible, fitVisible]);
   const { fit } = file;
   const draft = fit && (fit.model !== model || fit.weighting !== weighting
     || fit.requestedRange[0] !== Number(lower) || fit.requestedRange[1] !== Number(upper));
   const tabs = [["nyquist", "Nyquist"], ["bode", "Bode"], ["residual", "残差"]] as const;
+
+  function setAxisDraft(field: "min" | "max", value: string) {
+    setAxisDrafts((current) => ({
+      ...current,
+      [axisBucket]: { ...current[axisBucket], [field]: value },
+    }));
+  }
+
+  function resetAxisDraft() {
+    setAxisDrafts((current) => ({
+      ...current,
+      [axisBucket]: { min: "", max: "" },
+    }));
+  }
 
   async function runFit() {
     setBusy(true);
@@ -201,9 +247,53 @@ function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void 
             <span><i className="chi-dot chi-fit-dot" />虚部残差</span>
           </div>}
         </div>
-        <ChiChart view={view} traces={traces} filename={file.name.replace(/\.[^.]+$/, "") + "_" + view} />
+        <ChiChart
+          view={view}
+          traces={traces}
+          filename={file.name.replace(/\.[^.]+$/, "") + "_" + view}
+          xRange={xRange}
+          equalAspect={equalAspect}
+        />
+        <div className="chi-axis-bar" role="group" aria-label="下轴范围设置">
+          <span>{view === "nyquist" ? "下轴 Z′ (Ω)" : "下轴 频率 (Hz)"}</span>
+          <input
+            type="number"
+            step="any"
+            min={view === "nyquist" ? undefined : "0"}
+            aria-label="下轴最小值"
+            placeholder="自动"
+            value={currentDraft.min}
+            onChange={(event) => setAxisDraft("min", event.target.value)}
+          />
+          <span>–</span>
+          <input
+            type="number"
+            step="any"
+            min={view === "nyquist" ? undefined : "0"}
+            aria-label="下轴最大值"
+            placeholder="自动"
+            value={currentDraft.max}
+            onChange={(event) => setAxisDraft("max", event.target.value)}
+          />
+          {(currentDraft.min !== "" || currentDraft.max !== "") && (
+            <button type="button" className="chi-axis-reset" onClick={resetAxisDraft}>
+              全范围
+            </button>
+          )}
+          {view === "nyquist" && (
+            <label className="ml-auto">
+              <input
+                type="checkbox"
+                checked={equalAspect}
+                onChange={(event) => setEqualAspect(event.target.checked)}
+              />
+              保持横纵轴等比例
+            </label>
+          )}
+          {xRangeError && <span className="chi-axis-invalid" role="alert">{xRangeError}</span>}
+        </div>
         <div className="chi-figure-note">
-          {view === "nyquist" ? "横纵轴等比例" : view === "residual" ? "残差 = 拟合值 − 实测值" : "频率使用对数坐标"}
+          {view === "nyquist" ? (equalAspect ? "横纵轴等比例" : "横纵轴自由比例") : view === "residual" ? "残差 = 拟合值 − 实测值" : "频率使用对数坐标"}
           {fit && fitVisible && view !== "residual" && fit.count < file.pointCount && <span>淡蓝色为拟合频段外的原始点</span>}
         </div>
       </div>

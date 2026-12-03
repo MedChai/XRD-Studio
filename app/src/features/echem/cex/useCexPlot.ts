@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { cexCommand, errorText, type CexPlotKind, type CexSeries } from "./model";
+import {
+  cexCommand, errorText,
+  type CexDirectionFilter, type CexOverlayInfo, type CexPlotKind, type CexRetentionInfo, type CexSeries,
+} from "./model";
 
 interface PlotRequest {
   key: string;
@@ -7,7 +10,10 @@ interface PlotRequest {
   kind: CexPlotKind;
   first: number;
   last: number;
-  cycle?: number;
+  cycles?: string;
+  direction?: CexDirectionFilter;
+  ignoreRest?: boolean;
+  baseCycle?: number;
   recordStart?: number;
   recordEnd?: number;
   preview: boolean;
@@ -17,6 +23,8 @@ interface PlotResult {
   key: string;
   kind: CexPlotKind;
   series: CexSeries[];
+  retention?: CexRetentionInfo;
+  overlay?: CexOverlayInfo;
   error?: string;
 }
 
@@ -39,10 +47,14 @@ export function useCexPlot(request: PlotRequest) {
           const { key, ...payload } = current;
           const { kind, preview } = payload;
           try {
-            const { series } = await cexCommand<{ series: CexSeries[] }>("plot", payload);
+            const { series, retention, overlay } = await cexCommand<{
+              series: CexSeries[];
+              retention?: CexRetentionInfo;
+              overlay?: CexOverlayInfo;
+            }>("plot", payload);
             const next = wanted.current;
             if (next?.key === key || (preview && next?.preview && next.kind === kind)) {
-              setPlot({ key, kind, series });
+              setPlot({ key, kind, series, retention, overlay });
             }
           } catch (error) {
             if (!preview && wanted.current?.key === key) setPlot({ key, kind, series: [], error: errorText(error) });

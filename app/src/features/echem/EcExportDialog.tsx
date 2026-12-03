@@ -54,9 +54,9 @@ export function EcExportDialog(props: EcExportDialogProps) {
       title={t.plot.exportEcTitle}
       name={name}
       hint={t.plot.exportEcHint}
-      build={(size, font) =>
+      build={(size, font, figureTitle) =>
         buildEcFigure({
-          title: name,
+          title: figureTitle,
           view: snapshot.view,
           series: snapshot.series.map((item) => ({
             name: item.name,
