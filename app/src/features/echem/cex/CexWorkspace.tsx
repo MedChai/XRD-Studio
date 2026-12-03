@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
-import { Activity, BatteryCharging, Download, FolderOpen, Info, Layers, X } from "lucide-react";
+import { Activity, BatteryCharging, Download, FolderOpen, Info, Layers, Pencil, X } from "lucide-react";
 import { Button } from "../../../components/controls";
 import { cn } from "../../../components/cn";
 import { COMPARE_COLORS } from "../../../services/engine";
@@ -8,7 +8,7 @@ import { useSelectionStore, useUiStore } from "../../../stores";
 import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
 import { CexDataPane, CexTable } from "./CexDataPane";
 import { CexCycleOverview } from "./CexCycleOverview";
-import { CexExportDialog, CexInfoDialog } from "./CexDialogs";
+import { CexExportDialog, CexInfoDialog, CexMassDialog } from "./CexDialogs";
 import { CexDqdvView } from "./CexDqdvView";
 import {
   CEX_COLUMNS, CEX_PLOTS, cexCommand, elapsed, errorText, formatValue, scaled, unitLabel,
@@ -132,6 +132,7 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
   const [base, setBase] = useState(false);
   const [focus, setFocus] = useState<CexLocation | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [massOpen, setMassOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [recordWindow, setRecordWindow] = useState<{ first: number; end: number } | null>(null);
   const [sideBySide, setSideBySide] = useState(() => window.matchMedia(sideBySideQuery).matches);
@@ -148,9 +149,9 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
   const last = selectedCycle ?? activeRange.last;
   const preview = dragRange != null && (selectedCycle == null || selectedCycle !== cycle);
   const request = useMemo(() => ({
-    key: [doc.id, kind, first, last, recordStart, recordEnd, preview].join(":"),
+    key: [doc.id, kind, first, last, recordStart, recordEnd, preview, doc.massMg ?? "none"].join(":"),
     id: doc.id, kind, first, last, cycle: selectedCycle, recordStart, recordEnd, preview,
-  }), [doc.id, kind, first, last, selectedCycle, recordStart, recordEnd, preview]);
+  }), [doc.id, kind, first, last, selectedCycle, recordStart, recordEnd, preview, doc.massMg]);
   const plot = useCexPlot(request);
   const currentPlot = plot?.key === request.key;
 
@@ -209,6 +210,10 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
             <span>{doc.counts.records.toLocaleString()} 条记录</span>
           </div>
         </div>
+        <Button kind="ghost" onClick={() => setMassOpen(true)} title="修改并保存活性物质质量到当前文件">
+          <Pencil size={13} />
+          {doc.massMg != null ? "活性物质 " + Number(doc.massMg.toFixed(4)) + " mg" : "设置活性物质"}
+        </Button>
         <Button kind="ghost" onClick={() => setInfoOpen(true)}><Info size={14} />工作信息</Button>
         <Button kind="ghost" onClick={() => setExportOpen(true)}><Download size={14} />导出数据</Button>
         {doc.cellId == null && (
@@ -281,7 +286,14 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
           <CexDataPane doc={doc} {...range} base={base} focus={focus} locate={locate} selectCycle={setCycle} />
         </Panel>
       </Group>
-      {infoOpen && <CexInfoDialog doc={doc} onClose={() => setInfoOpen(false)} />}
+      {infoOpen && (
+        <CexInfoDialog
+          doc={doc}
+          onClose={() => setInfoOpen(false)}
+          onEditMass={() => { setInfoOpen(false); setMassOpen(true); }}
+        />
+      )}
+      {massOpen && <CexMassDialog doc={doc} onClose={() => setMassOpen(false)} />}
       {exportOpen && <CexExportDialog doc={doc} cycles={size ? range.first + "-" + range.last : ""} onClose={() => setExportOpen(false)} />}
     </>
   );

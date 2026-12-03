@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import struct
 from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import chain, pairwise
@@ -22,6 +23,7 @@ from ..processing.downsample import select_minmax_indices
 from ..services.data_store import DataStore, sha256_of_file
 from .cex_dqdv import ALGORITHM, DqdvSettings, calculate_cycle
 from .cex_native import (
+    CEX_HEADER_BYTES,
     CYCLE_COLUMNS,
     RECORD_COLUMNS,
     REST_MODE,
@@ -29,7 +31,9 @@ from .cex_native import (
     CexError,
     CexFile,
     LandCex,
+    patch_cex_mass_header,
 )
+from .folder_scan import path_key
 
 EXPORT_COLUMNS = {
     "cycles": {"number": "循环序号", **{key: c.heading for key, c in CYCLE_COLUMNS.items()}},
@@ -201,6 +205,121 @@ class CexViewer:
                 raise
         except OSError as exc:
             raise CexError(f"无法读取 CEX 文件：{exc}") from exc
+
+    def set_mass(self, p: dict) -> dict:
+        doc = self._document(p.get("id"))
+        raw = p.get("massMg")
+        if raw is None or raw == "":
+            mass_mg = None
+            new_mass_g = 0.0
+        else:
+            if isinstance(raw, bool) or type(raw) not in (int, float):
+                try:
+                    raw = float(raw)
+                except (TypeError, ValueError) as exc:
+                    raise CexError("请输入有效的活性物质质量（mg）") from exc
+            mass_mg = float(raw)
+            if not math.isfinite(mass_mg) or mass_mg < 0 or mass_mg > 1e9:
+                raise CexError("活性物质质量必须是 0 或正数")
+            if mass_mg == 0:
+                mass_mg = None
+                new_mass_g = 0.0
+            else:
+                new_mass_g = mass_mg / 1000.0
+
+        if doc.source.suffix.lower() != ".cex" or not doc.source.is_file():
+            raise CexError("找不到当前 CEX 文件，无法保存修改")
+        try:
+            if _stamp(doc.source) != doc.stamp:
+                raise CexError("当前 CEX 文件已被外部修改，请重新打开后再保存")
+            with doc.path.open("rb") as work_stream:
+                old_work_header = work_stream.read(CEX_HEADER_BYTES)
+            with doc.source.open("rb") as src_stream:
+                old_src_header = src_stream.read(CEX_HEADER_BYTES)
+        except OSError as exc:
+            raise CexError(f"无法读取当前 CEX 文件：{exc}") from exc
+
+        if old_work_header != old_src_header:
+            raise CexError("当前 CEX 文件已被外部修改，请重新打开后再保存")
+
+        old_file = self._file(doc)
+        current_mass_g = old_file.mass_mg / 1000.0 if old_file.mass_mg is not None else None
+        new_header = patch_cex_mass_header(old_work_header, current_mass_g, new_mass_g)
+        expected_counts = dict(old_file.counts)
+
+        # Close native handle before patching working copy, then re-open via DLL to verify.
+        self._close_file()
+        try:
+            with doc.path.open("r+b") as work_stream:
+                work_stream.seek(0)
+                work_stream.write(new_header)
+                work_stream.flush()
+            verified = self._file(doc)
+            if verified.counts != expected_counts:
+                raise CexError("修改后的 CEX 校验失败，已取消保存")
+            verified_g = 0.0 if verified.mass_mg is None else verified.mass_mg / 1000.0
+            expected_written_g = struct.unpack_from("<f", new_header, 0x1C)[0]
+            if abs(verified_g - expected_written_g) > max(1e-5, abs(expected_written_g) * 1e-4):
+                raise CexError("修改后的活性物质校验不一致，已取消保存")
+        except Exception as exc:
+            self._close_file()
+            with doc.path.open("r+b") as work_stream:
+                work_stream.seek(0)
+                work_stream.write(old_work_header)
+                work_stream.flush()
+            if isinstance(exc, CexError):
+                raise
+            raise CexError(f"修改后的 CEX 校验失败：{exc}") from exc
+
+        try:
+            with doc.source.open("r+b") as src_stream:
+                src_stream.seek(0)
+                src_stream.write(new_header)
+                src_stream.flush()
+        except OSError as exc:
+            self._close_file()
+            with doc.path.open("r+b") as work_stream:
+                work_stream.seek(0)
+                work_stream.write(old_work_header)
+                work_stream.flush()
+            raise CexError(f"无法写入当前 CEX 文件：{exc}") from exc
+
+        old_digest = doc.digest
+        doc.stamp = _stamp(doc.source)
+        doc.digest = sha256_of_file(doc.path)
+        doc.info["massMg"] = verified.mass_mg
+
+        with self.db.transaction() as conn:
+            cell_id = doc.info.get("cellId")
+            if cell_id is not None:
+                conn.execute(
+                    """UPDATE ec_cells
+                       SET active_mass_mg = ?, file_hash = ?, updated_at = datetime('now'),
+                           dirty = 1, sync_rev = sync_rev + 1
+                       WHERE id = ?""",
+                    (verified.mass_mg, doc.digest, cell_id),
+                )
+            else:
+                resolved_src = doc.source.resolve()
+                for wroot in conn.execute("SELECT id, path FROM ec_watch_roots").fetchall():
+                    try:
+                        rel = resolved_src.relative_to(Path(wroot["path"]).resolve()).as_posix()
+                    except ValueError:
+                        continue
+                    conn.execute(
+                        """UPDATE ec_watch_files
+                           SET size = ?, mtime_ns = ?, digest = ?,
+                               seen_digest = CASE WHEN seen_digest = ? THEN ? ELSE seen_digest END
+                           WHERE root_id = ? AND key = ?""",
+                        (doc.stamp[0], doc.stamp[1], doc.digest, old_digest, doc.digest, wroot["id"], path_key(rel)),
+                    )
+                abs_key = path_key(str(resolved_src))
+                conn.execute(
+                    """UPDATE ec_copy_records SET digest = ?
+                       WHERE (target_path_key = ? OR source_path_key = ?) AND digest = ?""",
+                    (doc.digest, abs_key, abs_key, old_digest),
+                )
+        return dict(doc.info)
 
     def close_document(self, key: str) -> None:
         if self.active_file is not None and self.active_file[0] == key:

@@ -40,6 +40,48 @@ export interface SeenScope {
   version: number;
 }
 
+export interface CopiedFromInfo {
+  sourcePath: string;
+  sourceName: string;
+  copiedAt: string;
+}
+
+export interface CopiedToInfo {
+  count: number;
+  lastTarget: string;
+  targets: string[];
+  copiedAt: string;
+}
+
+export interface WatchRenameResult {
+  root: TrackedFolder | null;
+  oldPath: string;
+  newPath: string;
+  newName: string;
+  isFolder: boolean;
+  renamedFiles: { oldPath: string; newPath: string }[];
+}
+
+export type WatchCopyConflictAction = "ask" | "overwrite" | "rename";
+
+export type WatchCopyResult =
+  | {
+      status: "conflict";
+      targetPath: string;
+      name: string;
+      isFolder: boolean;
+    }
+  | {
+      status: "copied";
+      root: TrackedFolder | null;
+      targetDir: string;
+      targetPath: string;
+      targetName: string;
+      copiedCount: number;
+      totalFiles: number;
+      isFolder: boolean;
+    };
+
 type RunningScan = FolderScanTask & { status: "queued" | "running" | "cancelling" };
 
 export function scanInProgress(task: FolderScanTask | null): task is RunningScan {
@@ -170,5 +212,38 @@ export function useEcFolderWatch() {
     }
   }
 
-  return { root, task, choose, refresh, cancel, markSeen };
+  async function rename(rootId: number, key: string, newName: string) {
+    const generation = selection.current;
+    const result = await ecCommand<WatchRenameResult>("watch_rename", { rootId, key, newName });
+    if (selection.current === generation && result.root) {
+      setRoot((previous) => newestSnapshot(previous, result.root));
+    }
+    return result;
+  }
+
+  async function copy(
+    rootId: number,
+    key: string,
+    targetDir: string,
+    conflict: WatchCopyConflictAction = "ask",
+  ) {
+    const generation = selection.current;
+    const result = await ecCommand<WatchCopyResult>("watch_copy", { rootId, key, targetDir, conflict });
+    if (selection.current === generation && result.status === "copied" && result.root) {
+      setRoot((previous) => newestSnapshot(previous, result.root));
+    }
+    return result;
+  }
+
+  async function clearCopy(rootId: number, key: string) {
+    const generation = selection.current;
+    try {
+      const state = await ecCommand<FolderWatchState>("watch_clear_copy", { rootId, key });
+      if (selection.current === generation) setRoot((previous) => newestSnapshot(previous, state.root));
+    } catch (error) {
+      if (selection.current === generation) reportError(error);
+    }
+  }
+
+  return { root, task, choose, refresh, cancel, markSeen, rename, copy, clearCopy };
 }

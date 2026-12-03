@@ -7,6 +7,16 @@
 
 ---
 
+## 2026-12-03：电化学本地文件夹操作增强与蓝电 CEX 活性物质写回
+
+- **电化学本地文件夹树功能增强（`EcFolderSidebar` / `FolderWatch` / `SCHEMA_VERSION = 15`）**：
+  - **定位本地**：文件和文件夹（含根目录与子文件夹）右键/「⋯」菜单支持「定位本地文件 / 定位本地文件夹」，在资源管理器中定位目标。
+  - **重命名（连同本地文件/目录）**：新增 `ec.watch_rename`，文件默认保留原扩展名并支持 Windows 仅大小写改名；同步更新磁盘文件/目录、`ec_watch_*` 记录（不误报 `New`）、`ec_copy_records`、已归档 `ec_cells`/`chi_datasets` 的 `source_path` 以及已打开的 CEX/CHI 标签页。
+  - **复制到选定文件夹与专属标识**：新增 `ec_copy_records` 表与 `ec.watch_copy` / `ec.watch_clear_copy`，支持文件与子文件夹复制到记住的目标目录（含同名冲突「保留两者 / 覆盖」弹窗与防自嵌套校验）。在原文件显示「已复制」，在目标副本显示琥珀色「复制副本」徽标与高亮（父文件夹显示 `副本 N`）且不误标为仪器新数据 `New`；右键菜单提供「清除复制提示」消除标识。
+- **蓝电 `.cex` 活性物质质量直接修改并保存（`cex.set_mass`）**：
+  - 验证并适配 LAND `.cex` 文件头布局（魔数 `10 11 09 88`、`0x1C` float32 活性物质质量 g、`0x3C` 30 个 uint16 字求和校验和）。
+  - 蓝电工作区顶部栏与「工作信息」弹窗支持直接编辑活性物质质量（mg）或清空质量，先在工作副本修改并经 `LANDCex_x64.dll` 二次打开校验通过后再写入当前 `.cex` 文件，同时刷新比容量曲线、循环/工步/记录表格、dQ/dV、监控指纹（不误报更新）与归档 `ec_cells.active_mass_mg`。
+
 ## 2026-12-01：0.5.0 数据导出导入与多端同步（`MedChai/feat-data-export-import`）
 
 - **数据库底座升级（`SCHEMA_VERSION = 14`）**：为 12 张业务实体表（项目/实验/批次/XRD 数据集/分析/峰/高镍结果/预设/材料档案/蓝电 CEX/电化学分析/辰华 CHI）补齐全局 `uuid`、`dirty`、`sync_rev` 与自动触发器，新增 `sync_meta`、`sync_tombstones`（彻底删除墓碑）、`sync_conflicts`；同步密钥经 Windows DPAPI 加密独立保存在 `sync_secrets.dat`。

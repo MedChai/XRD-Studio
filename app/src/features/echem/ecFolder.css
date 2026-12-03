@@ -15,6 +15,23 @@
   background-color: color-mix(in srgb, var(--success) 21%, var(--selected));
 }
 
+.ec-source-copied {
+  background-color: color-mix(in srgb, var(--warning) 11%, transparent);
+  box-shadow: inset 2px 0 color-mix(in srgb, var(--warning) 80%, transparent);
+}
+
+.ec-source-copied:hover {
+  background-color: color-mix(in srgb, var(--warning) 15%, var(--hover));
+}
+
+.ec-source-copied[aria-current="true"] {
+  background-color: color-mix(in srgb, var(--warning) 14%, var(--selected));
+}
+
+.ec-source-copied[aria-current="true"]:hover {
+  background-color: color-mix(in srgb, var(--warning) 19%, var(--selected));
+}
+
 .ec-source-row:focus-visible,
 .ec-source-more:focus-visible {
   outline: 2px solid var(--accent);

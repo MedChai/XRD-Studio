@@ -2,23 +2,26 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
-  Activity, BatteryCharging, Check, ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus,
-  MoreHorizontal, Plus, RefreshCw,
+  Activity, BatteryCharging, Check, ChevronDown, ChevronRight, Copy, Eraser, Folder, FolderOpen,
+  FolderPlus, FolderSearch, MoreHorizontal, Pencil, Plus, RefreshCw,
 } from "lucide-react";
 import { cn } from "../../components/cn";
 import { Button } from "../../components/controls";
 import { t } from "../../i18n";
-import { useSelectionStore, useUiStore } from "../../stores";
+import { revealPath } from "../../services/engine";
+import { useEcLibraryStore, useSelectionStore, useUiStore } from "../../stores";
+import { CexDialog } from "./cex/CexDialogs";
 import { openCexFiles, useCexSession } from "./cex/session";
 import { errorText } from "./chi/model";
 import { openChiFiles, useChiSession } from "./chi/session";
 import { pathArchiveItem, useEcArchive, type EcKind } from "./EcArchiveDialog";
 import {
-  scanInProgress, useEcFolderWatch, type FolderChanges, type FolderScanTask,
-  type SeenScope, type TrackedFolder,
+  scanInProgress, useEcFolderWatch, type CopiedFromInfo, type CopiedToInfo,
+  type FolderChanges, type FolderScanTask, type SeenScope, type TrackedFolder,
+  type WatchCopyConflictAction,
 } from "./folderWatch";
 import { ecCommand } from "./open";
-import { lastEcDir, rememberEcDir } from "./recent";
+import { lastEcCopyDir, lastEcDir, rememberEcCopyDir, rememberEcDir } from "./recent";
 import "./ecFolder.css";
 
 interface FolderEntry {
@@ -28,6 +31,9 @@ interface FolderEntry {
   key: string;
   changes: FolderChanges;
   archived?: { sample: string; count: number };
+  copiedFrom?: CopiedFromInfo;
+  copiedTo?: CopiedToInfo;
+  copiedInCount?: number;
 }
 
 interface Listing {
@@ -64,6 +70,9 @@ function describe(entry: FolderEntry) {
   const labels = [];
   if (changes?.new) labels.push(entry.kind === "folder" ? copy.newCount(changes.new) : copy.newFile);
   if (changes?.updated) labels.push(entry.kind === "folder" ? copy.updatedCount(changes.updated) : copy.updatedFile);
+  if (entry.copiedFrom) labels.push(copy.copiedFromTip(entry.copiedFrom.sourcePath));
+  if (entry.copiedTo) labels.push(copy.copiedToTip(entry.copiedTo.targets));
+  if (entry.kind === "folder" && entry.copiedInCount) labels.push(copy.copiedInFolderTip(entry.copiedInCount));
   return labels;
 }
 
@@ -73,6 +82,40 @@ function NewBadge({ entry }: { entry: FolderEntry }) {
       {copy.newBadge}
     </span>
   ) : null;
+}
+
+function CopiedFromBadge({ entry }: { entry: FolderEntry }) {
+  if (entry.kind === "folder") {
+    return entry.copiedInCount ? (
+      <span
+        aria-hidden="true"
+        title={copy.copiedInFolderTip(entry.copiedInCount)}
+        className="shrink-0 rounded px-1 text-[10px] font-semibold"
+        style={{ backgroundColor: "color-mix(in srgb, var(--warning) 18%, transparent)", color: "var(--warning)" }}
+      >
+        {copy.copiedInFolderBadge(entry.copiedInCount)}
+      </span>
+    ) : null;
+  }
+  return entry.copiedFrom ? (
+    <span
+      aria-hidden="true"
+      title={copy.copiedFromTip(entry.copiedFrom.sourcePath)}
+      className="shrink-0 rounded px-1 text-[10px] font-semibold"
+      style={{ backgroundColor: "color-mix(in srgb, var(--warning) 18%, transparent)", color: "var(--warning)" }}
+    >
+      {copy.copiedFromBadge}
+    </span>
+  ) : null;
+}
+
+async function revealEntry(entry: FolderEntry) {
+  const res = await revealPath(entry.path);
+  if (!res.ok) {
+    useUiStore.getState().showToast("error", res.error);
+  } else if (res.mode === "degraded") {
+    useUiStore.getState().showToast("success", t.library.revealPath(res.path));
+  }
 }
 
 function openEntry(entry: FolderEntry) {
@@ -154,10 +197,17 @@ function ScanStatus({ root, task, cancel }: { root: TrackedFolder; task: FolderS
 }
 
 export function EcFolderSidebar({ active }: { active: boolean }) {
-  const { root, task, choose, refresh, cancel, markSeen } = useEcFolderWatch();
+  const { root, task, choose, refresh, cancel, markSeen, rename, copy: copyEntry, clearCopy } = useEcFolderWatch();
   const [picking, setPicking] = useState(false);
   const [collapsedRoot, setCollapsedRoot] = useState<number | null>(null);
   const [menu, setMenu] = useState<{ entry: FolderEntry; scope?: SeenScope } | null>(null);
+  const [renamingEntry, setRenamingEntry] = useState<FolderEntry | null>(null);
+  const [copyConflict, setCopyConflict] = useState<{
+    entry: FolderEntry;
+    targetDir: string;
+    name: string;
+    isFolder: boolean;
+  } | null>(null);
   const anchor = useRef<{ getBoundingClientRect: () => DOMRect } | null>(null);
   const archiveRevision = useEcArchive((s) => s.revision);
   const viewing = useSelectionStore((s) => s.cexActive ? s.ecDocKind : null);
@@ -172,11 +222,82 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
   const rootId = root?.id;
   const showMenu = useCallback((entry: FolderEntry, version: number, x: number, y: number) => {
     anchor.current = { getBoundingClientRect: () => new DOMRect(x, y, 0, 0) };
-    const scope = rootId !== undefined && version && describe(entry).length ? {
+    const scope = rootId !== undefined && version && (entry.changes?.new || entry.changes?.updated) ? {
       rootId, key: entry.key, subtree: entry.kind === "folder", version,
     } : undefined;
     setMenu({ entry, scope });
   }, [rootId]);
+
+  async function handleRename(entry: FolderEntry, newName: string) {
+    if (!root) return;
+    const result = await rename(root.id, entry.key, newName);
+    const byOld = new Map(result.renamedFiles.map((item) => [item.oldPath.toLowerCase(), item.newPath]));
+    if (byOld.size) {
+      useCexSession.setState((state) => ({
+        documents: state.documents.map((doc) => {
+          const nextPath = byOld.get(doc.path.toLowerCase());
+          if (!nextPath) return doc;
+          const filename = nextPath.split(/[\\/]/).pop() ?? doc.filename;
+          const stem = filename.replace(/\.[^.\\/]+$/, "");
+          return { ...doc, path: nextPath, filename, name: doc.cellId == null ? stem : doc.name };
+        }),
+      }));
+      useChiSession.setState((state) => ({
+        documents: state.documents.map((doc) => {
+          const nextPath = byOld.get(doc.path.toLowerCase());
+          if (!nextPath) return doc;
+          const filename = nextPath.split(/[\\/]/).pop() ?? doc.filename;
+          const stem = filename.replace(/\.[^.\\/]+$/, "");
+          return { ...doc, path: nextPath, filename, name: doc.chiId == null ? stem : doc.name };
+        }),
+      }));
+      useEcLibraryStore.getState().invalidate();
+    }
+    useUiStore.getState().showToast("success", copy.renamed(result.newName));
+  }
+
+  async function runCopy(entry: FolderEntry, targetDir: string, conflict: WatchCopyConflictAction) {
+    if (!root) return;
+    const result = await copyEntry(root.id, entry.key, targetDir, conflict);
+    if (result.status === "conflict") {
+      setCopyConflict({ entry, targetDir, name: result.name, isFolder: result.isFolder });
+      return;
+    }
+    setCopyConflict(null);
+    useUiStore.getState().showToast(
+      "success",
+      result.isFolder
+        ? copy.copiedFolder(result.targetName, result.copiedCount, result.targetDir)
+        : copy.copiedFile(result.targetName, result.targetDir),
+    );
+  }
+
+  async function startCopy(entry: FolderEntry) {
+    if (!root) return;
+    const notify = useUiStore.getState().showToast;
+    try {
+      let targetDir: string | null = null;
+      if (isTauri) {
+        const { open } = await import("@tauri-apps/plugin-dialog");
+        targetDir = await open({
+          directory: true,
+          multiple: false,
+          defaultPath: lastEcCopyDir() ?? root.path,
+          title: copy.copyTitle,
+        });
+      } else {
+        targetDir = window.prompt(
+          "输入目标文件夹路径（预览模式）",
+          lastEcCopyDir() ?? `${root.path}\\已整理`,
+        );
+      }
+      if (!targetDir) return;
+      rememberEcCopyDir(targetDir);
+      await runCopy(entry, targetDir, "ask");
+    } catch (error) {
+      notify("error", errorText(error));
+    }
+  }
 
   async function pickFolder() {
     setPicking(true);
@@ -260,14 +381,36 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
         <Popover.Portal>
           <Popover.Content align="start" sideOffset={3} collisionPadding={6} aria-label={copy.menu}
             onCloseAutoFocus={(event) => event.preventDefault()}
-            className="z-50 w-40 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-dialog)]">
+            className="z-50 w-48 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-dialog)]">
             {menuEntry?.kind === "folder" ? (
-              <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
-                setMenu(null);
-                void archiveFolder(menuEntry.path);
-              }}>
-                <FolderPlus size={14} /> {copy.archiveAll}
-              </button>
+              <>
+                <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
+                  setMenu(null);
+                  void archiveFolder(menuEntry.path);
+                }}>
+                  <FolderPlus size={14} /> {copy.archiveAll}
+                </button>
+                <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
+                  setMenu(null);
+                  void revealEntry(menuEntry);
+                }}>
+                  <FolderSearch size={14} /> {copy.revealFolder}
+                </button>
+                {menuEntry.key !== "" && (
+                  <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
+                    setMenu(null);
+                    setRenamingEntry(menuEntry);
+                  }}>
+                    <Pencil size={14} /> {copy.rename}
+                  </button>
+                )}
+                <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
+                  setMenu(null);
+                  void startCopy(menuEntry);
+                }}>
+                  <Copy size={14} /> {copy.copyTo}
+                </button>
+              </>
             ) : menuEntry && (
               <>
                 <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
@@ -282,6 +425,24 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                 }}>
                   <Plus size={14} /> {copy.archive}
                 </button>
+                <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
+                  setMenu(null);
+                  void revealEntry(menuEntry);
+                }}>
+                  <FolderSearch size={14} /> {copy.revealFile}
+                </button>
+                <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
+                  setMenu(null);
+                  setRenamingEntry(menuEntry);
+                }}>
+                  <Pencil size={14} /> {copy.rename}
+                </button>
+                <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
+                  setMenu(null);
+                  void startCopy(menuEntry);
+                }}>
+                  <Copy size={14} /> {copy.copyTo}
+                </button>
               </>
             )}
             {menu?.scope && (
@@ -292,9 +453,31 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                 <Check size={14} /> {copy.markSeen}
               </button>
             )}
+            {menuEntry && root && (menuEntry.copiedFrom || menuEntry.copiedTo || (menuEntry.kind === "folder" && (menuEntry.copiedInCount ?? 0) > 0)) && (
+              <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
+                setMenu(null);
+                void clearCopy(root.id, menuEntry.key);
+              }}>
+                <Eraser size={14} /> {copy.clearCopy}
+              </button>
+            )}
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>
+      {renamingEntry && (
+        <EcRenameDialog
+          entry={renamingEntry}
+          onClose={() => setRenamingEntry(null)}
+          onSubmit={(newName) => handleRename(renamingEntry, newName)}
+        />
+      )}
+      {copyConflict && (
+        <EcCopyConflictDialog
+          conflict={copyConflict}
+          onClose={() => setCopyConflict(null)}
+          onResolve={(action) => runCopy(copyConflict.entry, copyConflict.targetDir, action)}
+        />
+      )}
     </div>
   );
 }
@@ -335,8 +518,12 @@ const FolderContents = memo(function FolderContents({ folderKey, ...access }: Fo
           }}>
             <button type="button" title={[entry.path, ...labels].join(" · ")} aria-label={ariaLabel}
               aria-current={selected ? "true" : undefined}
-              className={cn(rowClass, "w-full pr-7", selected && "bg-[var(--selected)] text-[var(--accent)]",
-                entry.changes?.updated && "ec-source-updated")}
+              className={cn(
+                rowClass,
+                "w-full pr-7",
+                selected && "bg-[var(--selected)] text-[var(--accent)]",
+                entry.changes?.updated ? "ec-source-updated" : entry.copiedFrom ? "ec-source-copied" : undefined,
+              )}
               onClick={() => openEntry(entry)}>
               {entry.kind === "cex"
                 ? <BatteryCharging size={14} className="ml-3.5 shrink-0" />
@@ -346,9 +533,22 @@ const FolderContents = memo(function FolderContents({ folderKey, ...access }: Fo
               )}
               <span className="truncate">{entry.name}</span>
               <NewBadge entry={entry} />
-              {entry.archived && (
-                <span className="ml-auto shrink-0 text-[10px] text-[var(--success)]"
-                  title={copy.archivedAt(entry.archived.sample)}>{copy.archived}</span>
+              <CopiedFromBadge entry={entry} />
+              {(entry.copiedTo || entry.archived) && (
+                <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                  {entry.copiedTo && (
+                    <span
+                      className="text-[10px] font-medium text-[var(--warning)]"
+                      title={copy.copiedToTip(entry.copiedTo.targets)}
+                    >
+                      {copy.copiedToBadge}
+                    </span>
+                  )}
+                  {entry.archived && (
+                    <span className="text-[10px] text-[var(--success)]"
+                      title={copy.archivedAt(entry.archived.sample)}>{copy.archived}</span>
+                  )}
+                </span>
               )}
             </button>
             <MoreButton entry={entry} show={show} />
@@ -384,12 +584,17 @@ function FolderRow({ entry, show, ...access }: FolderAccess & { entry: FolderEnt
         show(event.clientX || rect.left, event.clientY || rect.bottom);
       }}>
         <button type="button" title={[entry.path, ...labels].join(" · ")} aria-label={[entry.name, ...labels].join(" · ")}
-          aria-expanded={expanded} className={cn(rowClass, "w-full pr-7", entry.changes?.updated && "ec-source-updated")}
+          aria-expanded={expanded} className={cn(
+            rowClass,
+            "w-full pr-7",
+            entry.changes?.updated ? "ec-source-updated" : entry.copiedInCount ? "ec-source-copied" : undefined,
+          )}
           onClick={() => setExpanded(!expanded)}>
           <Chevron size={12} className="shrink-0 text-[var(--text-secondary)]" />
           <Icon size={14} className="shrink-0 text-[var(--text-secondary)]" />
           <span className="truncate">{entry.name}</span>
           <NewBadge entry={entry} />
+          <CopiedFromBadge entry={entry} />
         </button>
         <MoreButton entry={entry} show={show} />
       </div>
@@ -399,5 +604,140 @@ function FolderRow({ entry, show, ...access }: FolderAccess & { entry: FolderEnt
         </div>
       )}
     </li>
+  );
+}
+
+function splitEntryName(entry: FolderEntry): { stem: string; ext: string } {
+  if (entry.kind === "folder") return { stem: entry.name, ext: "" };
+  const idx = entry.name.lastIndexOf(".");
+  if (idx <= 0) return { stem: entry.name, ext: "" };
+  return { stem: entry.name.slice(0, idx), ext: entry.name.slice(idx) };
+}
+
+function EcRenameDialog({
+  entry,
+  onClose,
+  onSubmit,
+}: {
+  entry: FolderEntry;
+  onClose: () => void;
+  onSubmit: (newName: string) => Promise<void>;
+}) {
+  const { stem: initialStem, ext } = splitEntryName(entry);
+  const [stem, setStem] = useState(initialStem);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  async function submit() {
+    const trimmed = stem.trim();
+    if (!trimmed || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onSubmit(ext ? `${trimmed}${ext}` : trimmed);
+      onClose();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <CexDialog
+      title={entry.kind === "folder" ? copy.renameFolderTitle : copy.renameTitle}
+      description={entry.path}
+      onClose={onClose}
+      busy={busy}
+    >
+      <div className="mt-4 flex flex-col gap-1.5 text-[12px]">
+        <label htmlFor="ec-rename-input" className="text-[var(--text-secondary)]">
+          {copy.renameLabel}
+        </label>
+        <div className="flex items-center gap-2">
+          <input
+            id="ec-rename-input"
+            ref={inputRef}
+            className="cex-input min-w-0 flex-1"
+            value={stem}
+            disabled={busy}
+            onChange={(event) => setStem(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) void submit();
+            }}
+          />
+          {ext && <span aria-hidden="true" className="shrink-0 text-[var(--text-secondary)]">{ext}</span>}
+        </div>
+        {error && <p role="alert" className="mt-1 break-all text-[var(--danger)]">{error}</p>}
+      </div>
+      <div className="mt-5 flex justify-end gap-2">
+        <Button kind="ghost" disabled={busy} onClick={onClose}>
+          {t.rename.cancel}
+        </Button>
+        <Button kind="primary" disabled={!stem.trim() || busy} onClick={() => void submit()}>
+          {busy ? copy.renaming : copy.renameConfirm}
+        </Button>
+      </div>
+    </CexDialog>
+  );
+}
+
+function EcCopyConflictDialog({
+  conflict,
+  onClose,
+  onResolve,
+}: {
+  conflict: { entry: FolderEntry; targetDir: string; name: string; isFolder: boolean };
+  onClose: () => void;
+  onResolve: (action: "overwrite" | "rename") => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function resolve(action: "overwrite" | "rename") {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onResolve(action);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <CexDialog
+      title={copy.copyConflictTitle}
+      description={copy.copyConflictDesc(conflict.targetDir)}
+      onClose={onClose}
+      busy={busy}
+    >
+      <p className="mt-4 text-[13px] text-[var(--text-primary)]">
+        {copy.copyConflictHint(conflict.name, conflict.isFolder)}
+      </p>
+      {error && <p role="alert" className="mt-2 break-all text-[12px] text-[var(--danger)]">{error}</p>}
+      <div className="mt-5 flex flex-wrap justify-end gap-2">
+        <Button kind="ghost" disabled={busy} onClick={onClose}>
+          {t.rename.cancel}
+        </Button>
+        <Button kind="secondary" disabled={busy} onClick={() => void resolve("rename")}>
+          {busy ? copy.copyBusy : copy.copyKeepBoth}
+        </Button>
+        <Button kind="danger" disabled={busy} onClick={() => void resolve("overwrite")}>
+          {busy ? copy.copyBusy : copy.copyOverwrite}
+        </Button>
+      </div>
+    </CexDialog>
   );
 }

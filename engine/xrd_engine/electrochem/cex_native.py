@@ -14,6 +14,41 @@ from ..services.data_store import sha256_of_file
 
 DLL_SHA256 = "7f2c81bd86d7cd09a85963e4c312824fc8eeb122a947d95861b936273816f7cb"
 REST_MODE = 0x70
+CEX_MAGIC = b"\x10\x11\x09\x88"
+CEX_HEADER_BYTES = 64
+_CEX_MASS_OFFSET = 0x1C
+_CEX_CHECKSUM_OFFSET = 0x3C
+
+
+def patch_cex_mass_header(
+    header: bytes,
+    current_mass_g: float | None,
+    new_mass_g: float,
+) -> bytes:
+    """Validate LAND CEX v7 header layout and return a 64-byte header with updated mass."""
+    if len(header) < CEX_HEADER_BYTES:
+        raise CexError("CEX 文件头不完整，无法修改活性物质质量")
+    if header[:4] != CEX_MAGIC:
+        raise CexError("当前 CEX 文件头格式不受支持，无法直接写回")
+    buf = bytearray(header[:CEX_HEADER_BYTES])
+    expected_sum = sum(struct.unpack_from("<30H", buf, 0))
+    stored_sum = struct.unpack_from("<I", buf, _CEX_CHECKSUM_OFFSET)[0]
+    if stored_sum != expected_sum:
+        raise CexError("CEX 文件头校验和异常，已取消写入以保护原文件")
+    stored_mass = struct.unpack_from("<f", buf, _CEX_MASS_OFFSET)[0]
+    expected_mass = 0.0 if current_mass_g is None else float(current_mass_g)
+    if not math.isfinite(stored_mass) or abs(stored_mass - expected_mass) > max(1e-5, abs(expected_mass) * 1e-4):
+        raise CexError("当前 CEX 文件的活性物质存储位置与预期不一致，已取消写入")
+    if not math.isfinite(new_mass_g) or not 0.0 <= new_mass_g <= 1e6:
+        raise CexError("活性物质质量超出合理范围")
+    struct.pack_into("<f", buf, _CEX_MASS_OFFSET, float(new_mass_g))
+    # Verify float32 round-trip stays finite
+    written_mass = struct.unpack_from("<f", buf, _CEX_MASS_OFFSET)[0]
+    if not math.isfinite(written_mass):
+        raise CexError("活性物质质量数值无效")
+    new_sum = sum(struct.unpack_from("<30H", buf, 0))
+    struct.pack_into("<I", buf, _CEX_CHECKSUM_OFFSET, new_sum)
+    return bytes(buf)
 
 
 class CexError(ValueError):

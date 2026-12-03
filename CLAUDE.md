@@ -365,7 +365,7 @@ Inspector 参数预设区、峰表双击左界/右界。
 
 ### 环境事实(不是缺口,但会影响判断)
 
-- 数据库 `SCHEMA_VERSION = 14`；v14 为 12 张业务实体表新增 `uuid`/`dirty`/`sync_rev`（含自动填充 UUIDv4 触发器）以及 `sync_meta`/`sync_tombstones`/`sync_conflicts`，支持 `.xrdpkg` 归档迁移与 WebDAV/S3 多端增量同步；同步凭据经 Windows DPAPI 存于 `XRDStudio/library/sync_secrets.dat`（不入 SQLite 与归档包）；整库恢复前自动热备份至 `XRDStudio/library/backups/`；`ec_watch_*` 为本机跟踪状态，不参与导出与同步；`analyses`+`peaks`+`domain_results` 按原子快照同步并在双端并发修改时进入 `sync_conflicts`。
+- 数据库 `SCHEMA_VERSION = 15`；v15 新增 `ec_copy_records` 本地复制追踪表（记录源文件与副本关系，与 `ec_watch_*` 同属本机跟踪状态、不参与导出与同步），支持 `ec.watch_rename`、`ec.watch_copy`、`ec.watch_clear_copy`，以及 `cex.set_mass`（校验并写回蓝电 `.cex` 文件头 `0x1C` 活性物质质量与 `0x3C` 校验和，经 `LANDCex_x64.dll` 二次校验后落盘）。v14 为 12 张业务实体表新增 `uuid`/`dirty`/`sync_rev`（含自动填充 UUIDv4 触发器）以及 `sync_meta`/`sync_tombstones`/`sync_conflicts`，支持 `.xrdpkg` 归档迁移与 WebDAV/S3 多端增量同步；同步凭据经 Windows DPAPI 存于 `XRDStudio/library/sync_secrets.dat`（不入 SQLite 与归档包）；整库恢复前自动热备份至 `XRDStudio/library/backups/`；`ec_watch_*` 为本机跟踪状态，不参与导出与同步；`analyses`+`peaks`+`domain_results` 按原子快照同步并在双端并发修改时进入 `sync_conflicts`。
   v13 新增 `ec_watch_*` 源文件跟踪表，与归档独立。
   v9/v10 为项目/样品增加固定归档目录(`storage_folder`),
   v12 为 `chi_datasets` 加 `deleted_at`/`updated_at`(回收站与重命名;SQLite 的 ADD COLUMN

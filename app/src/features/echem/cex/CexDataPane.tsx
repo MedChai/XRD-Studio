@@ -29,8 +29,10 @@ function readHiddenColumns(): HiddenColumns {
   }
 }
 
-function usePage<K extends CexLevel>(id: string, level: K, start: number, count: number) {
-  const key = [id, level, start, count].join(":");
+function usePage<K extends CexLevel>(
+  id: string, level: K, start: number, count: number, revision?: string,
+) {
+  const key = [id, level, start, count, revision ?? ""].join(":");
   const [state, setState] = useState<{ key: string; rows: CexRows[K][]; error?: string }>();
   useEffect(() => {
     if (!count) return;
@@ -224,18 +226,18 @@ function pageOf(number: number, start: number) {
 }
 
 function RecordTable({
-  id, start, count, base, focus, locate, columns,
+  id, start, count, base, focus, locate, columns, revision,
 }: {
   id: string; start: number; count: number; base: boolean;
   focus: CexLocation | null; locate: (number: number) => void;
-  columns: TableColumns["records"];
+  columns: TableColumns["records"]; revision?: string;
 }) {
   const number = focus?.record.number;
   const [offset, setOffset] = useState(0);
   useEffect(() => {
     if (number != null && number > start && number <= start + count) setOffset(pageOf(number, start));
   }, [number, start, count]);
-  const page = usePage(id, "records", start + offset, Math.min(PAGE_SIZE, Math.max(0, count - offset)));
+  const page = usePage(id, "records", start + offset, Math.min(PAGE_SIZE, Math.max(0, count - offset)), revision);
   return (
     <div className="bg-[var(--bg-panel)]" aria-label="原始记录表">
       <PageNav {...{ start, count, offset, setOffset }} onCopy={page.rows.length
@@ -259,11 +261,11 @@ function RecordTable({
 }
 
 function StepTable({
-  id, start, count, base, focus, locate, columns,
+  id, start, count, base, focus, locate, columns, revision,
 }: {
   id: string; start: number; count: number; base: boolean;
   focus: CexLocation | null; locate: (number: number) => void;
-  columns: TableColumns;
+  columns: TableColumns; revision?: string;
 }) {
   const [offset, setOffset] = useState(0);
   const [expanded, setExpanded] = useState<number | null>(null);
@@ -274,7 +276,7 @@ function StepTable({
       setExpanded(focusStep);
     }
   }, [focusStep, focus?.record.number, start, count]);
-  const page = usePage(id, "steps", start + offset, Math.min(PAGE_SIZE, Math.max(0, count - offset)));
+  const page = usePage(id, "steps", start + offset, Math.min(PAGE_SIZE, Math.max(0, count - offset)), revision);
   function toggle(step: CexStep) {
     setExpanded((old) => old === step.number ? null : step.number);
   }
@@ -292,7 +294,7 @@ function StepTable({
             <div className="border-l border-[var(--divider)] pl-2">
               <RecordTable
                 key={row.number} id={id} start={row.firstRecord} count={row.recordCount}
-                base={base} focus={focus} locate={locate} columns={columns.records}
+                base={base} focus={focus} locate={locate} columns={columns.records} revision={revision}
               />
             </div>
           )}
@@ -303,11 +305,11 @@ function StepTable({
 }
 
 function CycleTable({
-  id, start, count, base, focus, locate, selectCycle, columns,
+  id, start, count, base, focus, locate, selectCycle, columns, revision,
 }: {
   id: string; start: number; count: number; base: boolean;
   focus: CexLocation | null; locate: (number: number) => void; selectCycle: (number: number) => void;
-  columns: TableColumns;
+  columns: TableColumns; revision?: string;
 }) {
   const [offset, setOffset] = useState(0);
   const [expanded, setExpanded] = useState<number | null>(null);
@@ -318,7 +320,7 @@ function CycleTable({
       setExpanded(cycle);
     }
   }, [cycle, focus?.record.number, start, count]);
-  const page = usePage(id, "cycles", start + offset, Math.min(PAGE_SIZE, Math.max(0, count - offset)));
+  const page = usePage(id, "cycles", start + offset, Math.min(PAGE_SIZE, Math.max(0, count - offset)), revision);
   function toggle(row: CexCycle) {
     setExpanded((old) => old === row.number ? null : row.number);
     selectCycle(row.number);
@@ -336,7 +338,7 @@ function CycleTable({
           extra={(row) => expanded === row.number && (
             <StepTable
               key={row.number} id={id} start={row.firstStep} count={row.stepCount}
-              base={base} focus={focus} locate={locate} columns={columns}
+              base={base} focus={focus} locate={locate} columns={columns} revision={revision}
             />
           )}
         />
@@ -351,6 +353,7 @@ export const CexDataPane = memo(function CexDataPane({
   doc: CexDocument; first: number; last: number; base: boolean;
   focus: CexLocation | null; locate: (number: number) => void; selectCycle: (number: number) => void;
 }) {
+  const revision = String(doc.massMg ?? "none");
   const hierarchy = doc.counts.cycles ? "cycles" : "steps";
   const [view, setView] = useState<CexLevel>(doc.counts.cycles || doc.counts.steps ? hierarchy : "records");
   const [recordNumber, setRecordNumber] = useState("");
@@ -421,12 +424,12 @@ export const CexDataPane = memo(function CexDataPane({
         {view === "cycles" && (
           <CycleTable
             key={first + ":" + last} id={doc.id} start={first - 1} count={last - first + 1}
-            base={base} {...{ focus, locate, selectCycle, columns }}
+            base={base} {...{ focus, locate, selectCycle, columns, revision }}
           />
         )}
-        {view === "steps" && <StepTable id={doc.id} start={0} count={doc.counts.steps} {...{ base, focus, locate, columns }} />}
+        {view === "steps" && <StepTable id={doc.id} start={0} count={doc.counts.steps} {...{ base, focus, locate, columns, revision }} />}
         {view === "records" && (
-          <RecordTable id={doc.id} start={0} count={doc.counts.records} {...{ base, focus, locate }} columns={columns.records} />
+          <RecordTable id={doc.id} start={0} count={doc.counts.records} {...{ base, focus, locate, revision }} columns={columns.records} />
         )}
       </div>
     </section>

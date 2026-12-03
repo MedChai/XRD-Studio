@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 SYNC_TABLES: tuple[str, ...] = (
     "projects",
@@ -407,6 +407,20 @@ CREATE TABLE IF NOT EXISTS ec_watch_gaps (
     baseline INTEGER NOT NULL,
     PRIMARY KEY (root_id, key)
 );
+
+-- v15: 电化学本地文件复制记录，用于在源/目标目录中展示复制状态与副本标识。
+CREATE TABLE IF NOT EXISTS ec_copy_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_path_key TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    target_path_key TEXT NOT NULL,
+    target_path TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    copied_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (source_path_key, target_path_key)
+);
+CREATE INDEX IF NOT EXISTS idx_ec_copy_source ON ec_copy_records(source_path_key);
+CREATE INDEX IF NOT EXISTS idx_ec_copy_target ON ec_copy_records(target_path_key);
 
 -- v14: 多端同步状态、删除墓碑与并发冲突队列（非涉密配置）
 CREATE TABLE IF NOT EXISTS sync_meta (

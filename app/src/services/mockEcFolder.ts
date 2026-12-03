@@ -9,14 +9,20 @@ interface DemoFile {
 }
 
 const key = "xrd-mock-ec-watch";
-const demo = [
+const demo: DemoFile[] = [
   { key: "循环/A01.cex", kind: "cex", change: "updated", introduced: 1 },
   { key: "阻抗/B02.txt", kind: "EIS", change: "new", introduced: 2 },
-] as const satisfies readonly DemoFile[];
-const branches = ["循环", "阻抗"];
+];
+const branches: string[] = ["循环", "阻抗"];
+interface MockCopyRecord {
+  sourcePath: string;
+  targetPath: string;
+  copiedAt: string;
+}
 interface MockRoot {
   root: TrackedFolder;
   seen: string[];
+  copies?: MockCopyRecord[];
 }
 
 function restore(): MockRoot[] {
@@ -69,13 +75,50 @@ function start() {
 function listing(scope: string) {
   if (!active) return { entries: [] };
   const { path, version, seenRevision } = active.root;
+  const copies = active.copies ?? [];
+  const norm = (value: string) => value.replace(/\\/g, "/").toLowerCase();
   const entries = scope
-    ? demo.filter((file) => file.key.startsWith(`${scope}/`) && file.introduced <= Math.max(1, version))
-    : branches.map((branch) => ({ key: branch, kind: "folder" }));
-  return { version, seenRevision, entries: entries.map((entry) => ({
-    ...entry, path: `${path}\\${entry.key.replace(/\//g, "\\")}`, name: entry.key.split("/").pop(),
-    changes: changes(entry.key),
-  })) };
+    ? demo.filter((file) => {
+        const parent = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
+        return parent === scope && file.introduced <= Math.max(1, version);
+      })
+    : branches.map((branch) => ({ key: branch, kind: "folder" as const }));
+  return {
+    version,
+    seenRevision,
+    entries: entries.map((entry) => {
+      const fullPath = `${path}\\${entry.key.replace(/\//g, "\\")}`;
+      const fullNorm = norm(fullPath);
+      const fromRec = copies.find((item) => norm(item.targetPath) === fullNorm);
+      const toRecs = copies.filter((item) => norm(item.sourcePath) === fullNorm);
+      const folderPrefix = `${fullNorm}/`;
+      const copiedInCount = entry.kind === "folder"
+        ? copies.filter((item) => norm(item.targetPath).startsWith(folderPrefix)).length
+        : 0;
+      return {
+        ...entry,
+        path: fullPath,
+        name: entry.key.split("/").pop(),
+        changes: changes(entry.key),
+        ...(fromRec ? {
+          copiedFrom: {
+            sourcePath: fromRec.sourcePath,
+            sourceName: fromRec.sourcePath.split(/[\\/]/).pop() ?? fromRec.sourcePath,
+            copiedAt: fromRec.copiedAt,
+          },
+        } : {}),
+        ...(toRecs.length ? {
+          copiedTo: {
+            count: toRecs.length,
+            lastTarget: toRecs[toRecs.length - 1].targetPath,
+            targets: toRecs.map((item) => item.targetPath),
+            copiedAt: toRecs[toRecs.length - 1].copiedAt,
+          },
+        } : {}),
+        ...(copiedInCount > 0 ? { copiedInCount } : {}),
+      };
+    }),
+  };
 }
 
 function ok(data: unknown): EngineResponse<unknown> { return { ok: true, data }; }
@@ -132,6 +175,90 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
         });
         active.seen = [...seen];
       }
+      active.root.seenRevision += 1;
+      store();
+      return ok(state());
+    }
+    case "ec.watch_rename": {
+      if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹已切换，请重新选择");
+      const entryKey = String(payload.key ?? "");
+      const newName = String(payload.newName ?? "").trim();
+      if (!entryKey || !newName) return fail("名称不能为空");
+      const rootPath = active.root.path;
+      const fileIdx = demo.findIndex((file) => file.key === entryKey);
+      const renamedFiles: { oldPath: string; newPath: string }[] = [];
+      let oldPath = `${rootPath}\\${entryKey.replace(/\//g, "\\")}`;
+      let newPath = oldPath;
+      let isFolder = false;
+      if (fileIdx >= 0) {
+        const parent = entryKey.includes("/") ? entryKey.slice(0, entryKey.lastIndexOf("/")) : "";
+        const nextKey = parent ? `${parent}/${newName}` : newName;
+        newPath = `${rootPath}\\${nextKey.replace(/\//g, "\\")}`;
+        demo[fileIdx] = { ...demo[fileIdx], key: nextKey };
+        renamedFiles.push({ oldPath, newPath });
+      } else if (branches.includes(entryKey)) {
+        isFolder = true;
+        branches[branches.indexOf(entryKey)] = newName;
+        newPath = `${rootPath}\\${newName}`;
+        demo.forEach((file, i) => {
+          if (file.key.startsWith(`${entryKey}/`)) {
+            const oldF = `${rootPath}\\${file.key.replace(/\//g, "\\")}`;
+            const nextKey = `${newName}${file.key.slice(entryKey.length)}`;
+            const newF = `${rootPath}\\${nextKey.replace(/\//g, "\\")}`;
+            demo[i] = { ...file, key: nextKey };
+            renamedFiles.push({ oldPath: oldF, newPath: newF });
+          }
+        });
+      } else {
+        return fail("条目不存在");
+      }
+      active.root.version += 1;
+      active.root.seenRevision += 1;
+      store();
+      return ok({
+        root: state().root,
+        oldPath,
+        newPath,
+        newName,
+        isFolder,
+        renamedFiles,
+      });
+    }
+    case "ec.watch_copy": {
+      if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹已切换，请重新选择");
+      const entryKey = String(payload.key ?? "");
+      const targetDir = String(payload.targetDir ?? "").trim().replace(/[\\/]+$/, "");
+      if (!targetDir) return fail("请选择目标文件夹");
+      const name = entryKey ? entryKey.split("/").pop() ?? entryKey : active.root.path.split(/[\\/]/).pop() ?? "data";
+      const srcPath = entryKey ? `${active.root.path}\\${entryKey.replace(/\//g, "\\")}` : active.root.path;
+      const dstPath = `${targetDir}\\${name}`;
+      const isFolder = !demo.some((file) => file.key === entryKey);
+      active.copies = active.copies ?? [];
+      active.copies.push({ sourcePath: srcPath, targetPath: dstPath, copiedAt: new Date().toISOString() });
+      active.root.seenRevision += 1;
+      store();
+      return ok({
+        status: "copied",
+        root: state().root,
+        targetDir,
+        targetPath: dstPath,
+        targetName: name,
+        copiedCount: isFolder ? 1 : 1,
+        totalFiles: 1,
+        isFolder,
+      });
+    }
+    case "ec.watch_clear_copy": {
+      if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹已切换，请重新选择");
+      const entryKey = String(payload.key ?? "");
+      const norm = (value: string) => value.replace(/\\/g, "/").toLowerCase();
+      const targetPath = entryKey ? `${active.root.path}\\${entryKey.replace(/\//g, "\\")}` : active.root.path;
+      const targetNorm = norm(targetPath);
+      const isFolder = !demo.some((file) => file.key === entryKey);
+      const copies = active.copies ?? [];
+      active.copies = isFolder
+        ? copies.filter((item) => !norm(item.targetPath).startsWith(`${targetNorm}/`))
+        : copies.filter((item) => norm(item.targetPath) !== targetNorm && norm(item.sourcePath) !== targetNorm);
       active.root.seenRevision += 1;
       store();
       return ok(state());

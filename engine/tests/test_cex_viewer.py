@@ -4,6 +4,8 @@ import csv
 import json
 import os
 import shutil
+import struct
+import time
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -11,7 +13,7 @@ import pytest
 from openpyxl import load_workbook
 
 from xrd_engine.api.commands import Engine
-from xrd_engine.electrochem.cex_native import CexError
+from xrd_engine.electrochem.cex_native import CEX_MAGIC, CexError, patch_cex_mass_header
 from xrd_engine.electrochem.cex_viewer import DRAG_POINTS, cycle_indices
 from xrd_engine.services.data_store import sha256_of_file
 
@@ -298,5 +300,88 @@ def test_cex_same_name_and_purge_preserve_sibling_archives(tmp_path, official_sa
         assert command(engine, "meta.purge", all=True)["removedFiles"] == 2
         assert not second.exists() and not engine.store.abs_path(legacy_path).exists()
         assert source.exists() and (official_samples / "_079_2.cex").exists()
+    finally:
+        engine.close()
+
+
+def test_patch_cex_mass_header_validates_and_recomputes_checksum():
+    hdr = bytearray(64)
+    hdr[:4] = CEX_MAGIC
+    struct.pack_into("<f", hdr, 0x1C, 1.8)
+    struct.pack_into("<I", hdr, 0x3C, sum(struct.unpack_from("<30H", hdr, 0)))
+
+    patched = patch_cex_mass_header(bytes(hdr), 1.8, 0.0125)
+    assert struct.unpack_from("<f", patched, 0x1C)[0] == pytest.approx(0.0125)
+    assert struct.unpack_from("<I", patched, 0x3C)[0] == sum(struct.unpack_from("<30H", patched, 0))
+
+    with pytest.raises(CexError, match="格式"):
+        patch_cex_mass_header(b"BAD!" + bytes(60), None, 0.01)
+    bad_sum = bytearray(hdr)
+    bad_sum[0x3C] ^= 1
+    with pytest.raises(CexError, match="校验和"):
+        patch_cex_mass_header(bytes(bad_sum), 1.8, 0.01)
+    with pytest.raises(CexError, match="不一致"):
+        patch_cex_mass_header(bytes(hdr), 0.5, 0.01)
+
+
+def test_cex_set_mass_saves_to_local_file_and_archived_cell(tmp_path, official_samples):
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    local_cex = watched / "sample.cex"
+    shutil.copy2(official_samples / "_079_2.cex", local_cex)
+    zero_cex = watched / "zero.cex"
+    shutil.copy2(official_samples / "_079_8.cex", zero_cex)
+
+    engine = Engine(tmp_path / "library")
+    try:
+        sel = command(engine, "ec.watch_select", path=str(watched))
+        task_id = sel["task"]["id"]
+        while command(engine, "ec.watch_status", taskId=task_id)["status"] in {"queued", "running", "cancelling"}:
+            time.sleep(0.01)
+        assert command(engine, "ec.watch_state")["root"]["changes"] == {"new": 0, "updated": 0}
+
+        # 给原本无活性物质的 CEX 写入 12.5 mg 并保存到当前文件
+        zdoc = command(engine, "cex.open", path=str(zero_cex))
+        assert zdoc["massMg"] is None
+        updated_z = command(engine, "cex.set_mass", id=zdoc["id"], massMg=12.5)
+        assert updated_z["massMg"] == pytest.approx(12.5, rel=1e-4)
+        row_z = command(engine, "cex.page", id=zdoc["id"], level="cycles", start=0, count=1)["rows"][0]
+        assert row_z["sqCharge"] == pytest.approx(row_z["qCharge"] * 1000.0 / 12.5, rel=1e-4)
+        command(engine, "cex.close", id=zdoc["id"])
+
+        # 关闭后重新从磁盘打开，确认质量已持久化到原 .cex 文件
+        reopened_z = command(engine, "cex.open", path=str(zero_cex))
+        assert reopened_z["massMg"] == pytest.approx(12.5, rel=1e-4)
+
+        # 修改已有质量并清零，再改回 3600 mg；且文件夹监控不误报为外部更新
+        doc = command(engine, "cex.open", path=str(local_cex))
+        assert doc["massMg"] == pytest.approx(1800.0, rel=1e-4)
+        cleared = command(engine, "cex.set_mass", id=doc["id"], massMg=None)
+        assert cleared["massMg"] is None
+        assert command(engine, "cex.page", id=doc["id"], level="cycles", start=0, count=1)["rows"][0]["sqCharge"] is None
+
+        updated = command(engine, "cex.set_mass", id=doc["id"], massMg=3600.0)
+        assert updated["massMg"] == pytest.approx(3600.0, rel=1e-4)
+        row = command(engine, "cex.page", id=doc["id"], level="cycles", start=0, count=1)["rows"][0]
+        assert row["sqCharge"] == pytest.approx(row["qCharge"] * 1000.0 / 3600.0, rel=1e-4)
+
+        refresh_task = command(engine, "ec.watch_start", rootId=sel["root"]["id"])
+        while command(engine, "ec.watch_status", taskId=refresh_task["id"])["status"] in {"queued", "running", "cancelling"}:
+            time.sleep(0.01)
+        assert command(engine, "ec.watch_state")["root"]["changes"] == {"new": 0, "updated": 0}
+
+        # 归档到样品库后打开，修改质量也会同步更新库内副本与 ec_cells.active_mass_mg
+        proj = command(engine, "projects.create", name="P")["projectId"]
+        sample = command(engine, "samples.create", project_id=proj, name="S")["sampleId"]
+        cell_id = command(engine, "cex.archive", ids=[doc["id"]], sample_id=sample, names={doc["id"]: "archived"})["imported"][0]["cellId"]
+        command(engine, "cex.close", id=doc["id"])
+
+        arch_doc = command(engine, "cex.open", cell_id=cell_id)
+        arch_updated = command(engine, "cex.set_mass", id=arch_doc["id"], massMg=900.0)
+        assert arch_updated["massMg"] == pytest.approx(900.0, rel=1e-4)
+        cell_row = engine.db.query_one("SELECT active_mass_mg, file_hash FROM ec_cells WHERE id = ?", (cell_id,))
+        assert cell_row["active_mass_mg"] == pytest.approx(900.0, rel=1e-4)
+        stored = Path(command(engine, "meta.file_path", table="ec_cells", id=cell_id, kind="stored")["path"])
+        assert cell_row["file_hash"] == sha256_of_file(stored)
     finally:
         engine.close()

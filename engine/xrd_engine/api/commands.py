@@ -2080,6 +2080,39 @@ class Engine:
             raise EngineError("请选择要标记为已看的条目")
         return self.folder_watch.mark_seen(p.get("rootId"), key, p.get("subtree") is True, version)
 
+    def _cmd_ec_watch_rename(self, p: dict) -> dict:
+        result = self.folder_watch.rename(p.get("rootId"), p.get("key"), p.get("newName"))
+        renamed_map = {
+            os.path.normcase(os.path.abspath(item["oldPath"])): Path(item["newPath"])
+            for item in result.get("renamedFiles", [])
+        }
+        if renamed_map:
+            for doc in self.cex.documents.values():
+                if new_path := renamed_map.get(os.path.normcase(os.path.abspath(str(doc.source)))):
+                    doc.source = new_path
+                    doc.info["path"] = str(new_path)
+                    doc.info["filename"] = new_path.name
+                    if doc.info.get("cellId") is None:
+                        doc.info["name"] = new_path.stem
+            for doc in self.chi.documents.values():
+                if new_path := renamed_map.get(os.path.normcase(os.path.abspath(doc.source))):
+                    doc.source = str(new_path)
+                    doc.filename = new_path.name
+                    if doc.chi_id is None:
+                        doc.name = new_path.stem
+        return result
+
+    def _cmd_ec_watch_copy(self, p: dict) -> dict:
+        return self.folder_watch.copy(
+            p.get("rootId"),
+            p.get("key"),
+            p.get("targetDir"),
+            p.get("conflict", "ask"),
+        )
+
+    def _cmd_ec_watch_clear_copy(self, p: dict) -> dict:
+        return self.folder_watch.clear_copy(p.get("rootId"), p.get("key"))
+
     def _cmd_ec_watch_listing(self, p: dict) -> dict:
         key = p.get("key", "")
         if not isinstance(key, str):
@@ -2269,6 +2302,9 @@ class Engine:
 
     def _cmd_cex_open(self, p: dict) -> dict:
         return self.cex.open(p)
+
+    def _cmd_cex_set_mass(self, p: dict) -> dict:
+        return self.cex.set_mass(p)
 
     def _cmd_cex_close(self, p: dict) -> dict:
         self.cex.close_document(p["id"])

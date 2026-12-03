@@ -11,6 +11,7 @@ interface CexSession {
   comparing: boolean;
   pending: number;
   select: (id: string) => void;
+  update: (doc: CexDocument) => void;
   compare: () => void;
   close: (id: string) => void;
 }
@@ -27,6 +28,9 @@ export const useCexSession = create<CexSession>((set, get) => ({
       useSelectionStore.getState().selectCex(doc.sampleId, doc.cellId);
     }
   },
+  update: (doc) => set((state) => ({
+    documents: state.documents.map((item) => item.id === doc.id ? doc : item),
+  })),
   compare: () => {
     set({ comparing: true });
     useSelectionStore.getState().selectCex();

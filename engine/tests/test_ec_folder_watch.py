@@ -232,3 +232,137 @@ def test_changed_file_during_read_keeps_previous_snapshot(tmp_path, engine, monk
     assert deferred["changes"] == EMPTY
     assert deferred["issues"] == ["a.cex"]
     assert refresh(engine)["changes"] == {"new": 0, "updated": 1}
+
+
+def test_watch_rename_file_and_folder_updates_disk_watch_archive_and_sessions(tmp_path, engine):
+    root = tmp_path / "source"
+    cycles = root / "cycles"
+    eis_dir = root / "eis"
+    cycles.mkdir(parents=True)
+    eis_dir.mkdir()
+    cex = cycles / "A01.cex"
+    eis = eis_dir / "B02.txt"
+    cex.write_bytes(b"cex-data")
+    eis.write_text('A.C. Impedance\nInstrument Model: CHI760E\nFreq/Hz, Z\'/ohm, Z"/ohm, Z/ohm, Phase/deg\n1000, 10, -2, 10.2, -11.3\n100, 15, -5, 15.8, -18.4\n')
+
+    baseline = wait(engine, call(engine, "select", path=str(root))["task"])
+
+    proj = engine.handle("projects.create", {"name": "P1"})["data"]["projectId"]
+    sample = engine.handle("samples.create", {"project_id": proj, "name": "S1"})["data"]["sampleId"]
+    opened_chi = engine.handle("chi.open", {"path": str(eis)})
+    assert opened_chi["ok"], opened_chi
+    archived = engine.handle("ec.archive", {"sample_id": sample, "items": [{"path": str(eis), "name": "B02"}]})
+    assert archived["ok"] and len(archived["data"]["imported"]) == 1
+    chi_id = archived["data"]["imported"][0]["chiId"]
+
+    # 重命名文件（传不含扩展名的名称也会自动保留原扩展名）
+    renamed = call(engine, "rename", rootId=baseline["id"], key="eis/b02.txt", newName="B02_renamed")
+    new_eis = eis_dir / "B02_renamed.txt"
+    assert not eis.exists() and new_eis.is_file()
+    assert renamed["newName"] == "B02_renamed.txt"
+
+    eis_entries = listing(engine, renamed["root"], "eis")
+    assert set(eis_entries) == {"eis/b02_renamed.txt"}
+    assert eis_entries["eis/b02_renamed.txt"]["changes"] == EMPTY
+    assert eis_entries["eis/b02_renamed.txt"]["archived"]["sample"] == "S1"
+
+    # 归档记录的原始路径与已打开的 CHI 文档同步更新
+    located = engine.handle("meta.file_path", {"table": "chi_datasets", "id": chi_id, "kind": "source"})
+    assert located["ok"] and Path(located["data"]["path"]) == new_eis
+    chi_doc = engine.chi.documents[opened_chi["data"]["id"]]
+    assert Path(chi_doc.source) == new_eis
+    assert chi_doc.filename == "B02_renamed.txt"
+
+    # Windows 下仅改大小写也应成功
+    case_res = call(engine, "rename", rootId=baseline["id"], key="eis/b02_renamed.txt", newName="b02_renamed.txt")
+    assert case_res["newName"] == "b02_renamed.txt"
+
+    # 非法名称、扩展名不一致或重名冲突均拒绝
+    assert not engine.handle("ec.watch_rename", {"rootId": baseline["id"], "key": "eis/b02_renamed.txt", "newName": "bad.csv"})["ok"]
+    assert not engine.handle("ec.watch_rename", {"rootId": baseline["id"], "key": "eis/b02_renamed.txt", "newName": "a/b.txt"})["ok"]
+    (eis_dir / "other.txt").write_bytes(b"x")
+    assert not engine.handle("ec.watch_rename", {"rootId": baseline["id"], "key": "eis/b02_renamed.txt", "newName": "other.txt"})["ok"]
+
+    # 重命名子文件夹，子文件跟着同步且不误报 New
+    folder_res = call(engine, "rename", rootId=baseline["id"], key="cycles", newName="cycles_v2")
+    assert not cycles.exists() and (root / "cycles_v2" / "A01.cex").is_file()
+    root_entries = listing(engine, folder_res["root"])
+    assert "cycles_v2" in root_entries and "cycles" not in root_entries
+    assert listing(engine, folder_res["root"], "cycles_v2")["cycles_v2/a01.cex"]["changes"] == EMPTY
+
+
+def test_watch_copy_file_and_folder_with_provenance_badges_and_conflicts(tmp_path, engine):
+    root = tmp_path / "source"
+    raw = root / "raw"
+    selected = root / "selected"
+    raw.mkdir(parents=True)
+    selected.mkdir()
+    eis = raw / "eis_01.txt"
+    eis.write_bytes(EIS)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    baseline = wait(engine, call(engine, "select", path=str(root))["task"])
+
+    # 复制单个文件到外部目录
+    copied = call(engine, "copy", rootId=baseline["id"], key="raw/eis_01.txt", targetDir=str(outside))
+    assert copied["status"] == "copied"
+    assert (outside / "eis_01.txt").is_file()
+    raw_entries = listing(engine, copied["root"], "raw")
+    assert raw_entries["raw/eis_01.txt"]["copiedTo"]["count"] == 1
+    assert Path(raw_entries["raw/eis_01.txt"]["copiedTo"]["lastTarget"]) == outside / "eis_01.txt"
+
+    # 冲突检测：ask 返回 conflict；rename 保留两者；overwrite 覆盖
+    conflict = call(engine, "copy", rootId=baseline["id"], key="raw/eis_01.txt", targetDir=str(outside), conflict="ask")
+    assert conflict["status"] == "conflict" and conflict["name"] == "eis_01.txt"
+
+    keep_both = call(engine, "copy", rootId=baseline["id"], key="raw/eis_01.txt", targetDir=str(outside), conflict="rename")
+    assert keep_both["status"] == "copied"
+    assert (outside / "eis_01 (副本).txt").is_file()
+    assert listing(engine, keep_both["root"], "raw")["raw/eis_01.txt"]["copiedTo"]["count"] == 2
+
+    overwrite = call(engine, "copy", rootId=baseline["id"], key="raw/eis_01.txt", targetDir=str(outside), conflict="overwrite")
+    assert overwrite["status"] == "copied"
+
+    # 不能将文件夹复制到自身或其子目录
+    assert not engine.handle("ec.watch_copy", {"rootId": baseline["id"], "key": "raw", "targetDir": str(raw)})["ok"]
+
+    # 复制文件夹到当前监控目录的 selected 子目录下：目标不误标 New，且有副本标识与文件夹计数
+    folder_copy = call(engine, "copy", rootId=baseline["id"], key="raw", targetDir=str(selected))
+    assert folder_copy["status"] == "copied" and folder_copy["copiedCount"] == 1
+    assert folder_copy["root"]["changes"] == EMPTY
+    sel_entries = listing(engine, folder_copy["root"], "selected")
+    assert sel_entries["selected/raw"]["copiedInCount"] == 1
+    assert sel_entries["selected/raw"]["changes"] == EMPTY
+    copied_inner = listing(engine, folder_copy["root"], "selected/raw")["selected/raw/eis_01.txt"]
+    assert copied_inner["changes"] == EMPTY
+    assert Path(copied_inner["copiedFrom"]["sourcePath"]) == eis
+
+    # 重命名复制后的目录，复制标识跟随同步
+    renamed_copy = call(engine, "rename", rootId=baseline["id"], key="selected/raw", newName="raw_v2")
+    renamed_inner = listing(engine, renamed_copy["root"], "selected/raw_v2")["selected/raw_v2/eis_01.txt"]
+    assert Path(renamed_inner["copiedFrom"]["sourcePath"]) == eis
+    assert any(Path(p) == selected / "raw_v2" / "eis_01.txt"
+               for p in listing(engine, renamed_copy["root"], "raw")["raw/eis_01.txt"]["copiedTo"]["targets"])
+
+    # 切换到外部目标目录，刷新或首次扫描也保留复制副本标识且不标 New
+    out_root = wait(engine, call(engine, "select", path=str(outside))["task"])
+    assert out_root["changes"] == EMPTY
+    out_entries = listing(engine, out_root)
+    assert Path(out_entries["eis_01.txt"]["copiedFrom"]["sourcePath"]) == eis
+    assert Path(out_entries["eis_01 (副本).txt"]["copiedFrom"]["sourcePath"]) == eis
+
+    # 右键「清除复制提示」：单文件清除目标副本提示，不影响同目录另一副本
+    cleared_one = call(engine, "clear_copy", rootId=out_root["id"], key="eis_01.txt")["root"]
+    out_after = listing(engine, cleared_one)
+    assert "copiedFrom" not in out_after["eis_01.txt"]
+    assert "copiedFrom" in out_after["eis_01 (副本).txt"]
+
+    # 切回 source 目录，对文件夹清除复制提示会清掉其下副本标识，对源文件清除会清掉「已复制」标识
+    src_root = wait(engine, call(engine, "select", path=str(root))["task"])
+    cleared_dir = call(engine, "clear_copy", rootId=src_root["id"], key="selected")["root"]
+    assert "copiedInCount" not in listing(engine, cleared_dir, "selected")["selected/raw_v2"]
+    assert "copiedFrom" not in listing(engine, cleared_dir, "selected/raw_v2")["selected/raw_v2/eis_01.txt"]
+
+    cleared_src = call(engine, "clear_copy", rootId=src_root["id"], key="raw/eis_01.txt")["root"]
+    assert "copiedTo" not in listing(engine, cleared_src, "raw")["raw/eis_01.txt"]

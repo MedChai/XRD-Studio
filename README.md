@@ -6,7 +6,7 @@ XRD Studio 是面向材料实验室的 Windows 桌面软件，支持 XRD 图谱�
 
 - **XRD 图谱**：导入与管理样品，平滑、扣背景、裁剪、寻峰，切换 2θ、d、Q 显示并对比多条图谱。
 - **高镍结构分析**：查看 Li/Ni 混排风险指标、层状结构峰分裂、晶胞参数和跨样品结构趋势。
-- **蓝电 CEX 与辰华 CHI**：打开和归档原生测试文件，查看循环与工步记录，计算 dQ/dV 曲线、演变热图与 CV/EIS 拟合。[蓝电 CEX 使用说明](docs/DEVELOPMENT_EC.md)
+- **蓝电 CEX 与辰华 CHI**：打开和归档原生测试文件，管理本地电化学文件夹（定位本地、重命名本地文件、复制到选定文件夹与复制提示），直接修改并保存 `.cex` 活性物质质量，查看循环与工步记录，计算 dQ/dV 曲线、演变热图与 CV/EIS 拟合。[蓝电 CEX 使用说明](docs/DEVELOPMENT_EC.md)
 - **归档迁移与多端同步**：支持 `.xrdpkg` 归档包（整库/项目/实验）导出导入，以及基于 WebDAV / S3 兼容对象存储的多设备增量同步。
 
 在项目目录双击 `start.bat` 启动已有的本地安装版或开发环境。[启动与打包说明](LAUNCHER.md)
@@ -647,6 +647,7 @@ export.figure / export.data / export.peaks
 
 —— 蓝电 CEX ——
 cex.open            { path | cell_id } → { id, counts, massMg, ... }
+cex.set_mass        { id, massMg } → { id, massMg, ... }
 cex.cells           { sample_id } → { cells[], historyCount }
 cex.dqdv            { id, cycles?, settings?, offset?, limit? } → { results[], total, sha256, algorithm }
 cex.dqdv_source     { id, record } → { record, step, cycle, points[] }
