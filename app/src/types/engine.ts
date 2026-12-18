@@ -533,7 +533,15 @@ export interface SyncTaskStatus {
   error: string;
   detail: string;
   result: {
-    pulled?: { ops: number; datasets: number; ec_cells: number; chi_datasets: number; conflicts: number };
+    pulled?: {
+      ops: number;
+      datasets: number;
+      ec_cells: number;
+      chi_datasets: number;
+      updated?: number;
+      deleted?: number;
+      conflicts: number;
+    };
     pushed?: { blobs: number; opSeq: number | null };
     lastSyncAt?: string | null;
     dirtyCount?: number;

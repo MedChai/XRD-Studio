@@ -38,6 +38,7 @@ export const t = {
   /** 顶栏工作区切换:XRD 谱图 与 电化学数据 各自独立。 */
   workspace: {
     xrd: "谱图",
+    xrdCompare: "叠加对比",
     ec: "电化学数据",
   },
 
@@ -281,13 +282,16 @@ export const t = {
     layoutWrapHint: "拖动图例左右边缘可调整换行宽度。",
     layoutNoTargets: "当前图中没有可调整的图例或峰标签。",
     layoutLegend: "图例",
+    layoutLegendRenameHint: "可直接修改各图例名称",
+    layoutRenameLegendItem: (label: string) => `修改图例名称 ${label}`,
+    layoutResetLegendNames: "恢复原名",
     layoutDeleteLegend: "删除图例",
     layoutDeleteLegendItem: (label: string) => `删除图例项 ${label}`,
     layoutHideAllLegend: "隐藏全部图例",
     layoutRestoreLegend: "恢复图例",
     layoutLegendDeleted: "已隐藏全部图例",
     layoutLegendPartial: (hidden: number) => `已隐藏 ${hidden} 项图例`,
-    layoutDeleteHint: "选中图例可点右上角 × 或按 Delete 删除；下方也可逐项移除。",
+    layoutDeleteHint: "选中图例可点右上角 × 或按 Delete 删除；下方可直接改名或逐项移除。",
     layoutPeak: (text: string) => `峰标签 ${text}`,
     layoutScale: "等比缩放图例",
     layoutWrapLeft: "调整图例左边缘",
@@ -569,6 +573,30 @@ export const t = {
     revealFailed: (err: string) => `无法打开:${err}`,
     exportLibraryPackage: "导出整库备份 (.xrdpkg)",
     importLibraryPackage: "导入归档包 / 恢复备份",
+    landDllTitle: "蓝电 CEX 读取组件（LANDCex_x64.dll）",
+    landDllHint: "支持自动检测本机蓝电安装目录，也可手动指定 64 位 LANDCex_x64.dll 路径",
+    landDllMissing: "未检测到 LANDCex_x64.dll，打开 .cex 前请先安装蓝电 64 位版本或手动选择组件",
+    landDllChoose: "选择 LANDCex_x64.dll…",
+    landDllAutoDetect: "自动检测",
+    landDllSaved: "已加载蓝电读取组件",
+    landDllResetOk: "已恢复自动检测",
+    landDllResetMissing: "已清除手动路径，但当前未自动检测到 LANDCex_x64.dll",
+    landDllSource: (source: string) => {
+      switch (source) {
+        case "config":
+          return "手动指定";
+        case "env":
+          return "环境变量";
+        case "bundled":
+          return "软件目录";
+        case "registry":
+          return "注册表自动检测";
+        case "auto":
+          return "磁盘自动检测";
+        default:
+          return "未找到";
+      }
+    },
   },
 
   transfer: {
@@ -626,6 +654,7 @@ export const t = {
     saveConfig: "保存配置",
     saving: "保存中…",
     syncNow: "立即同步",
+    fullResync: "完整校验拉取",
     syncing: "同步中…",
     saved: "同步配置已保存",
     testOk: (initialized: boolean, ops: number) =>
@@ -639,8 +668,15 @@ export const t = {
     keepLocal: "保留本机",
     useRemote: "采用远端",
     resolved: "冲突已解决",
-    syncDone: (pulled: number, pushed: number) =>
-      `同步完成（拉取 ${pulled} 条数据，${pushed ? "已推送本地变更" : "本地无新变更"}）`,
+    syncDone: (pulledFiles: number, pulledChanges: number, pushed: number) => {
+      const pullPart =
+        pulledFiles > 0
+          ? `新增 ${pulledFiles} 条数据`
+          : pulledChanges > 0
+            ? `更新 ${pulledChanges} 处变更`
+            : "远端无新变更";
+      return `同步完成（${pullPart}，${pushed ? "已推送本地变更" : "本地无新变更"}）`;
+    },
   },
 
   empty: {

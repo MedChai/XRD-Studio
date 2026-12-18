@@ -101,7 +101,7 @@ function XRDChartInner({ onPeakClick }: Props) {
    *
    * 主曲线永远在最上面一条 lane —— 它是当前分析对象,放中间会让用户以为
    * 那也是一条参考曲线。lane 高度与 compareSeries 保持一致(55)。 */
-  const mainShift = mode === "stacked" ? compareCurves.length * 55 : 0;
+  const mainShift = mode === "stacked" ? compareCurves.length * 115 : 0;
 
   const seriesData = useMemo<[number, number][] | null>(() => {
     if (!curve) return null;
@@ -136,7 +136,7 @@ function XRDChartInner({ onPeakClick }: Props) {
   const compareSeries = useMemo(() => {
     return compareCurves.map((c) => {
       const peakY = c.curve.y.reduce((m, v) => (v > m ? v : m), 0) || 1;
-      const shift = mode === "stacked" ? compareCurves.indexOf(c) * 55 : 0;
+      const shift = mode === "stacked" ? compareCurves.indexOf(c) * 115 : 0;
       const data: [number, number][] = new Array(c.curve.x.length);
       // 每条对比曲线用**自己的**采集轴/波长换算到同一显示视图 —— 不同靶
       // 的 λ 不同,共用当前曲线的 λ 会让 d/Q 对齐整体错位。
@@ -403,7 +403,10 @@ function XRDChartInner({ onPeakClick }: Props) {
               itemWidth: 10,
               itemHeight: 8,
               textStyle: { color: cssVar("--text-secondary"), fontSize: 10 },
-              data: compareSeries.map((c) => c.name),
+              data: mode === "stacked"
+                ? ["spectrum", ...[...compareSeries].reverse().map((c) => c.name)]
+                : ["spectrum", ...compareSeries.map((c) => c.name)],
+              formatter: (name: string) => (name === "spectrum" ? "当前谱图" : name),
             }
           : { show: false },
         series: [
@@ -417,7 +420,8 @@ function XRDChartInner({ onPeakClick }: Props) {
             // silent:对比曲线只供目视比较,不参与点击选峰 —— 否则用户点
             // 一条参考曲线的峰,选中的却是当前数据集的峰,张冠李戴。
             silent: true,
-            lineStyle: { color: c.color, width: 1, opacity: 0.85 },
+            itemStyle: { color: c.color },
+            lineStyle: { color: c.color, width: 1.2, opacity: 0.9 },
             data: c.data,
           })),
           ...(bgData && showBackground
@@ -449,6 +453,7 @@ function XRDChartInner({ onPeakClick }: Props) {
             sampling: "lttb",
             large: true,
             largeThreshold: 2000,
+            itemStyle: { color: cssVar("--plot-line") },
             lineStyle: { color: cssVar("--plot-line"), width: 1.5 },
             data: seriesData ?? [],
             // 必须**永远**传对象:setOption 用的是 notMerge:false 合并模式,

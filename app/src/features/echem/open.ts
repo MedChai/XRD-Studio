@@ -114,3 +114,9 @@ export function showXrdWorkspace() {
     .getState()
     .selectDataset(null, useAnalysisStore.getState().loadedDatasetId);
 }
+
+/** 进入 XRD 叠加/堆叠对比专业配置工作区。 */
+export function showXrdCompareWorkspace() {
+  useUiStore.getState().setLibraryView("samples");
+  useSelectionStore.getState().selectXrdCompare();
+}

@@ -22,6 +22,14 @@ const TABS: readonly { id: SettingsTabId; label: string }[] = [
   { id: "About", label: t.settings.tabAbout },
 ] as const;
 
+interface LandDllInfo {
+  configuredPath: string;
+  resolvedPath: string | null;
+  source: string;
+  available: boolean;
+  verified: boolean;
+}
+
 export function SettingsDialog() {
   const open = useUiStore((s) => s.settingsOpen);
   const tab = useUiStore((s) => s.settingsTab);
@@ -34,20 +42,71 @@ export function SettingsDialog() {
     logFile: string;
     logExists: boolean;
   } | null>(null);
+  const [landDll, setLandDll] = useState<LandDllInfo | null>(null);
+  const [landBusy, setLandBusy] = useState(false);
 
-  // 打开 Data 页时取一次路径(装完软件第一个问题:"数据存在哪了")
+  // 打开 Data 页时取路径与蓝电组件检测结果
   useEffect(() => {
-    if (!open || tab !== "Data" || dataPaths != null) return;
-    void engineCommand<{ dataRoot: string; logFile: string; logExists: boolean }>(
-      "meta.paths",
-    ).then((r) => {
-      if (r.ok) setDataPaths(r.data);
+    if (!open || tab !== "Data") return;
+    if (dataPaths == null) {
+      void engineCommand<{ dataRoot: string; logFile: string; logExists: boolean }>(
+        "meta.paths",
+      ).then((r) => {
+        if (r.ok) setDataPaths(r.data);
+      });
+    }
+    void engineCommand<LandDllInfo>("cex.dll_info").then((r) => {
+      if (r.ok) setLandDll(r.data);
     });
   }, [open, tab, dataPaths]);
 
   async function reveal(path: string) {
     const r = await revealPath(path);
     if (!r.ok) showToast("error", t.settings.revealFailed(r.error));
+  }
+
+  async function chooseLandDll() {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      showToast("error", "请在 Windows 桌面版中选择 LANDCex_x64.dll");
+      return;
+    }
+    try {
+      const { open: openDialog } = await import("@tauri-apps/plugin-dialog");
+      const picked = await openDialog({
+        multiple: false,
+        directory: false,
+        title: "选择蓝电 64 位组件 LANDCex_x64.dll",
+        filters: [{ name: "蓝电 64 位组件 (LANDCex_x64.dll)", extensions: ["dll"] }],
+      });
+      if (!picked || typeof picked !== "string") return;
+      setLandBusy(true);
+      const r = await engineCommand<LandDllInfo>("cex.dll_set", { path: picked });
+      setLandBusy(false);
+      if (!r.ok) {
+        showToast("error", r.error);
+        return;
+      }
+      setLandDll(r.data);
+      showToast("success", t.settings.landDllSaved);
+    } catch (err) {
+      setLandBusy(false);
+      showToast("error", String(err));
+    }
+  }
+
+  async function resetLandDllAuto() {
+    setLandBusy(true);
+    const r = await engineCommand<LandDllInfo>("cex.dll_set", { path: "" });
+    setLandBusy(false);
+    if (!r.ok) {
+      showToast("error", r.error);
+      return;
+    }
+    setLandDll(r.data);
+    showToast(
+      r.data.available ? "success" : "error",
+      r.data.available ? t.settings.landDllResetOk : t.settings.landDllResetMissing,
+    );
   }
 
   return (
@@ -127,7 +186,7 @@ export function SettingsDialog() {
               </div>
             )}
             {tab === "Data" && (
-              <div className="flex flex-col gap-3">
+              <div className="flex h-full flex-col gap-3 overflow-y-auto pr-1">
                 <h3 className="text-[17px] font-semibold">{t.settings.dataTitle}</h3>
                 <div className="text-[12px] text-[var(--text-secondary)]">
                   {t.settings.dataRootHint}
@@ -158,7 +217,45 @@ export function SettingsDialog() {
                     {t.settings.openLog}
                   </button>
                 </div>
-                <div className="mt-2 border-t border-[var(--divider)] pt-3">
+                <div className="mt-1 border-t border-[var(--divider)] pt-3">
+                  <div className="mb-1 text-[12px] font-medium text-[var(--text-primary)]">
+                    {t.settings.landDllTitle}
+                  </div>
+                  <div className="mb-2 text-[11px] text-[var(--text-tertiary)]">
+                    {t.settings.landDllHint}
+                  </div>
+                  <div className="mb-2 rounded-[var(--radius-control)] bg-[var(--bg-elevated)] px-3 py-2 text-[11px]">
+                    {landDll?.available && landDll.resolvedPath ? (
+                      <>
+                        <div className="mb-0.5 text-[var(--text-tertiary)]">
+                          状态：已就绪（{t.settings.landDllSource(landDll.source)}）
+                        </div>
+                        <div className="font-mono break-all text-[var(--text-primary)]">
+                          {landDll.resolvedPath}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="text-[var(--danger)]">{t.settings.landDllMissing}</div>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      className="tr rounded-[var(--radius-control)] border border-[var(--divider)] px-3 py-1.5 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
+                      disabled={landBusy}
+                      onClick={() => void chooseLandDll()}
+                    >
+                      {t.settings.landDllChoose}
+                    </button>
+                    <button
+                      className="tr rounded-[var(--radius-control)] border border-[var(--divider)] px-3 py-1.5 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
+                      disabled={landBusy}
+                      onClick={() => void resetLandDllAuto()}
+                    >
+                      {t.settings.landDllAutoDetect}
+                    </button>
+                  </div>
+                </div>
+                <div className="mt-1 border-t border-[var(--divider)] pt-3">
                   <div className="mb-2 text-[12px] font-medium text-[var(--text-primary)]">
                     整库归档迁移（含 XRD 与电化学）
                   </div>

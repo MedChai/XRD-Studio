@@ -119,6 +119,28 @@ export function FigureLayoutEditor({ figure, preview, layout, onChange }: Props)
     onChange({ ...layout, legendExcluded: next });
   }
 
+  function renameLegendItem(id: string, value: string) {
+    onChange({
+      ...layout,
+      legendLabels: { ...(layout.legendLabels ?? {}), [id]: value },
+    });
+  }
+
+  function cleanupLegendItemName(id: string, value: string, defaultLabel: string) {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === defaultLabel) {
+      const next = { ...(layout.legendLabels ?? {}) };
+      delete next[id];
+      const { legendLabels: _prev, ...rest } = layout;
+      onChange(Object.keys(next).length ? { ...rest, legendLabels: next } : rest);
+    }
+  }
+
+  function resetLegendNames() {
+    const { legendLabels: _prev, ...rest } = layout;
+    onChange(rest);
+  }
+
   function restoreLegend() {
     const { legendHidden: _hidden, legendExcluded: _excluded, ...rest } = layout;
     onChange(rest);
@@ -213,27 +235,56 @@ export function FigureLayoutEditor({ figure, preview, layout, onChange }: Props)
       const excludedSet = new Set(layout.legendExcluded ?? []);
       const visibleItems = layout.legendHidden ? [] : preview.legendItems.filter((item) => !excludedSet.has(item.id));
       const hiddenCount = layout.legendHidden ? preview.legendItems.length : preview.legendItems.length - visibleItems.length;
+      const customLabels = layout.legendLabels ?? {};
+      const hasCustomLabels = Object.values(customLabels).some((value) => value.trim() !== "");
       return (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-[var(--radius-control)] border border-line bg-[var(--bg-sidebar)]/50 px-2.5 py-1.5 text-[11px]">
-          <span className="shrink-0 font-medium text-ink-2">{t.plot.layoutLegend}</span>
-          {visibleItems.map((item) => (
-            <span
-              key={item.id}
-              className="inline-flex max-w-44 items-center gap-1 rounded border border-line bg-panel px-1.5 py-0.5 text-ink"
-            >
-              <span className="truncate" title={item.label}>{item.label}</span>
+          <span className="shrink-0 font-medium text-ink-2" title={t.plot.layoutLegendRenameHint}>
+            {t.plot.layoutLegend}
+          </span>
+          {visibleItems.map((item) => {
+            const draft = Object.prototype.hasOwnProperty.call(customLabels, item.id)
+              ? customLabels[item.id]
+              : item.label;
+            const displayName = draft.trim() || item.label;
+            return (
+              <span
+                key={item.id}
+                className="inline-flex items-center gap-1 rounded border border-line bg-panel px-1.5 py-0.5 text-ink focus-within:border-accent"
+              >
+                <input
+                  type="text"
+                  aria-label={t.plot.layoutRenameLegendItem(item.label)}
+                  title={t.plot.layoutLegendRenameHint}
+                  placeholder={item.label}
+                  value={draft}
+                  size={Math.min(26, Math.max(8, (draft || item.label).length + 2))}
+                  onChange={(e) => renameLegendItem(item.id, e.target.value)}
+                  onBlur={(e) => cleanupLegendItemName(item.id, e.target.value, item.label)}
+                  className="min-w-[68px] max-w-[190px] bg-transparent text-[11px] text-ink outline-none placeholder:text-ink-3"
+                />
+                <button
+                  type="button"
+                  aria-label={t.plot.layoutDeleteLegendItem(displayName)}
+                  title={t.plot.layoutDeleteLegendItem(displayName)}
+                  onClick={() => excludeLegendItem(item.id)}
+                  className="shrink-0 rounded p-0.5 text-ink-2 hover:bg-hover hover:text-danger"
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            );
+          })}
+          <span className="ml-auto flex shrink-0 items-center gap-2">
+            {hasCustomLabels && (
               <button
                 type="button"
-                aria-label={t.plot.layoutDeleteLegendItem(item.label)}
-                title={t.plot.layoutDeleteLegendItem(item.label)}
-                onClick={() => excludeLegendItem(item.id)}
-                className="shrink-0 rounded p-0.5 text-ink-2 hover:bg-hover hover:text-danger"
+                onClick={resetLegendNames}
+                className="text-ink-2 hover:text-accent hover:underline"
               >
-                <X size={11} />
+                {t.plot.layoutResetLegendNames}
               </button>
-            </span>
-          ))}
-          <span className="ml-auto flex shrink-0 items-center gap-2">
+            )}
             {hiddenCount > 0 && (
               <>
                 <span className="text-ink-3">
@@ -268,7 +319,7 @@ export function FigureLayoutEditor({ figure, preview, layout, onChange }: Props)
         {legend && t.plot.layoutDeleteHint}
       </p>
       <Button
-        disabled={!layout.legend && !layout.legendHidden && !(layout.legendExcluded?.length) && !Object.keys(layout.peaks ?? {}).length}
+        disabled={!layout.legend && !layout.legendHidden && !(layout.legendExcluded?.length) && !Object.keys(layout.legendLabels ?? {}).length && !Object.keys(layout.peaks ?? {}).length}
         onClick={() => { end(); select(null); onChange({}); }}
       >
         {t.plot.layoutReset}

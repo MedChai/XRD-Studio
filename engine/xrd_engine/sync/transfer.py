@@ -513,13 +513,21 @@ class TransferManager:
                 self.store.remove_stored(rel)
 
 
-def _should_apply_incoming(row: Any, incoming: dict[str, Any], *, mark_dirty: bool) -> bool:
+def _should_apply_incoming(
+    row: Any,
+    incoming: dict[str, Any],
+    *,
+    mark_dirty: bool,
+    strict_lww: bool = False,
+) -> bool:
     """判断远端/导入记录是否应更新本地已存在行。
 
-    同步拉取（mark_dirty=False）且本地行未修改（dirty=0）时直接采用远端版本，
-    避免同一秒内两次 datetime('now') 相等导致更新被跳过。
+    常规前向同步拉取（mark_dirty=False 且非历史重放 strict_lww=False）且本地行未修改
+    （dirty=0）时直接采用远端版本，避免同一秒内两次 datetime('now') 相等导致更新被跳过。
+    历史重放（strict_lww=True）或本地已有未推送改动时，严格按 (updated_at, sync_rev) 比较，
+    防止旧操作覆盖本地更新状态。
     """
-    if not mark_dirty and int(row["dirty"]) == 0:
+    if not mark_dirty and not strict_lww and int(row["dirty"]) == 0:
         return True
     in_key = (parse_ts(incoming.get("updated_at")), int(incoming.get("sync_rev", 0)))
     cur_key = (parse_ts(row["updated_at"]), int(row["sync_rev"]))
@@ -537,11 +545,20 @@ def apply_serialized_payload(
     match_project_by_name: bool = False,
     target_project_id: int | None = None,
     created_stored_out: list[str] | None = None,
+    strict_lww: bool = False,
 ) -> dict[str, int]:
     """将序列化后的库数据落入本地 SQLite 与 DataStore（导入与同步共用）。"""
     dirty_val = 1 if mark_dirty else 0
     created_stored = created_stored_out if created_stored_out is not None else []
-    counts = {"projects": 0, "samples": 0, "datasets": 0, "ec_cells": 0, "chi_datasets": 0, "skipped": 0}
+    counts = {
+        "projects": 0,
+        "samples": 0,
+        "datasets": 0,
+        "ec_cells": 0,
+        "chi_datasets": 0,
+        "updated": 0,
+        "skipped": 0,
+    }
 
     def _local_blob_by_hash(sha: str) -> Path | None:
         resolved = blob_resolver(sha)
@@ -583,7 +600,7 @@ def apply_serialized_payload(
             )
         if row is not None:
             proj_id_by_uuid[p["uuid"]] = row["id"]
-            if _should_apply_incoming(row, p, mark_dirty=mark_dirty):
+            if _should_apply_incoming(row, p, mark_dirty=mark_dirty, strict_lww=strict_lww):
                 db.execute(
                     """UPDATE projects SET name=?, description=?, updated_at=?, deleted_at=?,
                               dirty=?, sync_rev=MAX(sync_rev, ?) WHERE id=?""",
@@ -592,6 +609,7 @@ def apply_serialized_payload(
                         p.get("deleted_at"), dirty_val, int(p.get("sync_rev", 0)), row["id"],
                     ),
                 )
+                counts["updated"] += 1
         else:
             pid = db.insert(
                 """INSERT INTO projects
@@ -619,7 +637,7 @@ def apply_serialized_payload(
         row = db.query_one("SELECT * FROM samples WHERE uuid = ?", (s["uuid"],))
         if row is not None:
             samp_id_by_uuid[s["uuid"]] = row["id"]
-            if _should_apply_incoming(row, s, mark_dirty=mark_dirty):
+            if _should_apply_incoming(row, s, mark_dirty=mark_dirty, strict_lww=strict_lww):
                 db.execute(
                     """UPDATE samples SET project_id=?, name=?, sample_code=?, batch=?, material=?,
                               temperature=?, duration=?, preparation_date=?, radiation_target=?,
@@ -634,6 +652,7 @@ def apply_serialized_payload(
                         s.get("deleted_at"), dirty_val, int(s.get("sync_rev", 0)), row["id"],
                     ),
                 )
+                counts["updated"] += 1
         else:
             sid = db.insert(
                 """INSERT INTO samples
@@ -667,7 +686,7 @@ def apply_serialized_payload(
         row = db.query_one("SELECT * FROM batches WHERE uuid = ?", (b["uuid"],))
         if row is not None:
             batch_id_by_uuid[b["uuid"]] = row["id"]
-            if _should_apply_incoming(row, b, mark_dirty=mark_dirty):
+            if _should_apply_incoming(row, b, mark_dirty=mark_dirty, strict_lww=strict_lww):
                 db.execute(
                     """UPDATE batches SET name=?, source_path=?, notes=?, updated_at=?, deleted_at=?,
                               dirty=?, sync_rev=MAX(sync_rev, ?) WHERE id=?""",
@@ -677,6 +696,7 @@ def apply_serialized_payload(
                         dirty_val, int(b.get("sync_rev", 0)), row["id"],
                     ),
                 )
+                counts["updated"] += 1
         else:
             bid = db.insert(
                 """INSERT INTO batches
@@ -690,6 +710,7 @@ def apply_serialized_payload(
                 ),
             )
             batch_id_by_uuid[b["uuid"]] = bid
+            counts["updated"] += 1
 
     # 4. Analysis Presets
     for pr in payload.get("analysis_presets", []):
@@ -703,7 +724,7 @@ def apply_serialized_payload(
         row = db.query_one("SELECT * FROM analysis_presets WHERE uuid = ?", (pr["uuid"],))
         if row is not None:
             preset_id_by_uuid[pr["uuid"]] = row["id"]
-            if _should_apply_incoming(row, pr, mark_dirty=mark_dirty):
+            if _should_apply_incoming(row, pr, mark_dirty=mark_dirty, strict_lww=strict_lww):
                 db.execute(
                     """UPDATE analysis_presets SET name=?, pipeline_json=?, updated_at=?,
                               dirty=?, sync_rev=MAX(sync_rev, ?) WHERE id=?""",
@@ -713,6 +734,7 @@ def apply_serialized_payload(
                         dirty_val, int(pr.get("sync_rev", 0)), row["id"],
                     ),
                 )
+                counts["updated"] += 1
         else:
             pr_id = db.insert(
                 """INSERT INTO analysis_presets
@@ -726,6 +748,7 @@ def apply_serialized_payload(
                 ),
             )
             preset_id_by_uuid[pr["uuid"]] = pr_id
+            counts["updated"] += 1
 
     # 5. Datasets (XRD)
     for d in payload.get("datasets", []):
@@ -761,7 +784,7 @@ def apply_serialized_payload(
 
         if row is not None:
             ds_id_by_uuid[d["uuid"]] = row["id"]
-            if _should_apply_incoming(row, d, mark_dirty=mark_dirty):
+            if _should_apply_incoming(row, d, mark_dirty=mark_dirty, strict_lww=strict_lww):
                 db.execute(
                     """UPDATE datasets SET sample_id=?, batch_id=?, name=?, x_axis_type=?,
                               acquisition_wavelength=?, x_column=?, y_column=?, x_min=?, x_max=?,
@@ -775,6 +798,7 @@ def apply_serialized_payload(
                         d.get("deleted_at"), dirty_val, int(d.get("sync_rev", 0)), row["id"],
                     ),
                 )
+                counts["updated"] += 1
         else:
             blob_path = _local_blob_by_hash(d["file_hash"])
             if blob_path is None:
@@ -828,6 +852,23 @@ def apply_serialized_payload(
         row = db.query_one("SELECT * FROM material_profiles WHERE uuid = ?", (mp["uuid"],))
         if row is not None:
             profile_id_by_uuid[mp["uuid"]] = row["id"]
+            if _should_apply_incoming(row, mp, mark_dirty=mark_dirty, strict_lww=strict_lww):
+                db.execute(
+                    """UPDATE material_profiles
+                       SET project_id=?, name=?, family=?, formula=?, ni_fraction=?, li_tm_ratio=?,
+                           dopants_json=?, wavelength=?, instrument_name=?, reference_dataset_id=?,
+                           thresholds_json=?, updated_at=?, dirty=?, sync_rev=MAX(sync_rev, ?)
+                       WHERE id=?""",
+                    (
+                        pid, mp["name"], mp.get("family", "high_ni_layered"),
+                        mp.get("formula", ""), mp.get("ni_fraction"), mp.get("li_tm_ratio"),
+                        mp.get("dopants_json", "{}"), mp.get("wavelength"), mp.get("instrument_name", ""),
+                        ref_ds_id, mp.get("thresholds_json", "{}"),
+                        mp.get("updated_at") or row["updated_at"],
+                        dirty_val, int(mp.get("sync_rev", 0)), row["id"],
+                    ),
+                )
+                counts["updated"] += 1
         else:
             mp_id = db.insert(
                 """INSERT INTO material_profiles
@@ -846,6 +887,7 @@ def apply_serialized_payload(
                 ),
             )
             profile_id_by_uuid[mp["uuid"]] = mp_id
+            counts["updated"] += 1
 
     # 7. Analyses (atomic snapshots with peaks & domain_results)
     for a in payload.get("analyses", []):
@@ -870,6 +912,8 @@ def apply_serialized_payload(
             )
         if existing is not None:
             if duplicate_policy == "skip" and existing["uuid"] != a["uuid"] and existing["pipeline_json"] != "{}":
+                continue
+            if strict_lww and not _should_apply_incoming(existing, a, mark_dirty=mark_dirty, strict_lww=True):
                 continue
             local_snap = {
                 "pipeline_json": existing["pipeline_json"],
@@ -908,6 +952,7 @@ def apply_serialized_payload(
                         dirty_val, int(a.get("sync_rev", 0)), aid,
                     ),
                 )
+            counts["updated"] += 1
         else:
             aid = db.insert(
                 """INSERT INTO analyses
@@ -922,6 +967,7 @@ def apply_serialized_payload(
                     dirty_val, int(a.get("sync_rev", 0)),
                 ),
             )
+            counts["updated"] += 1
 
         with db.transaction() as conn:
             for pk in a.get("peaks", []):
@@ -970,7 +1016,7 @@ def apply_serialized_payload(
             sid = sr["id"]
             samp_id_by_uuid[c["sample_uuid"]] = sid
         row = db.query_one("SELECT * FROM ec_cells WHERE uuid = ?", (c["uuid"],))
-        if row is None:
+        if row is None and match_project_by_name:
             dup = db.query_one(
                 """SELECT c.* FROM ec_cells c
                    JOIN samples s ON s.id = c.sample_id
@@ -987,17 +1033,34 @@ def apply_serialized_payload(
 
         if row is not None:
             cell_id_by_uuid[c["uuid"]] = row["id"]
-            if _should_apply_incoming(row, c, mark_dirty=mark_dirty):
+            if _should_apply_incoming(row, c, mark_dirty=mark_dirty, strict_lww=strict_lww):
+                new_stored = row["stored_path"]
+                new_hash = row["file_hash"]
+                if c.get("file_hash") and c["file_hash"] != row["file_hash"]:
+                    blob_path = _local_blob_by_hash(c["file_hash"])
+                    if blob_path is not None:
+                        srow = db.query_one("SELECT project_id FROM samples WHERE id = ?", (sid,))
+                        proj_folder = db.project_storage_folder(srow["project_id"])
+                        samp_folder = db.sample_storage_folder(sid)
+                        replaced_stored, _ = store.import_sample_cex(blob_path, proj_folder, samp_folder, c["name"])
+                        created_stored.append(replaced_stored)
+                        old_stored = row["stored_path"]
+                        new_stored = replaced_stored
+                        new_hash = c["file_hash"]
+                        if old_stored and old_stored != new_stored:
+                            store.remove_stored(old_stored)
                 db.execute(
-                    """UPDATE ec_cells SET sample_id=?, name=?, active_mass_mg=?, meta_json=?,
-                              updated_at=?, deleted_at=?, dirty=?, sync_rev=MAX(sync_rev, ?)
+                    """UPDATE ec_cells SET sample_id=?, name=?, stored_path=?, file_hash=?,
+                              active_mass_mg=?, meta_json=?, updated_at=?, deleted_at=?,
+                              dirty=?, sync_rev=MAX(sync_rev, ?)
                        WHERE id=?""",
                     (
-                        sid, c["name"], c.get("active_mass_mg"), c.get("meta_json", "{}"),
-                        c.get("updated_at") or row["updated_at"], c.get("deleted_at"),
-                        dirty_val, int(c.get("sync_rev", 0)), row["id"],
+                        sid, c["name"], new_stored, new_hash, c.get("active_mass_mg"),
+                        c.get("meta_json", "{}"), c.get("updated_at") or row["updated_at"],
+                        c.get("deleted_at"), dirty_val, int(c.get("sync_rev", 0)), row["id"],
                     ),
                 )
+                counts["updated"] += 1
         else:
             blob_path = _local_blob_by_hash(c["file_hash"])
             if blob_path is None:
@@ -1052,7 +1115,7 @@ def apply_serialized_payload(
             cid = cr["id"]
         row = db.query_one("SELECT * FROM ec_analyses WHERE uuid = ?", (ea["uuid"],))
         if row is not None:
-            if _should_apply_incoming(row, ea, mark_dirty=mark_dirty):
+            if _should_apply_incoming(row, ea, mark_dirty=mark_dirty, strict_lww=strict_lww):
                 db.execute(
                     """UPDATE ec_analyses SET kind=?, params_json=?, params_hash=?, result_json=?,
                               is_active=?, updated_at=?, dirty=?, sync_rev=MAX(sync_rev, ?)
@@ -1064,6 +1127,7 @@ def apply_serialized_payload(
                         dirty_val, int(ea.get("sync_rev", 0)), row["id"],
                     ),
                 )
+                counts["updated"] += 1
         else:
             db.insert(
                 """INSERT INTO ec_analyses
@@ -1079,6 +1143,7 @@ def apply_serialized_payload(
                     dirty_val, int(ea.get("sync_rev", 0)),
                 ),
             )
+            counts["updated"] += 1
 
     # 10. CHI datasets
     for h in payload.get("chi_datasets", []):
@@ -1090,7 +1155,7 @@ def apply_serialized_payload(
             sid = sr["id"]
             samp_id_by_uuid[h["sample_uuid"]] = sid
         row = db.query_one("SELECT * FROM chi_datasets WHERE uuid = ?", (h["uuid"],))
-        if row is None:
+        if row is None and match_project_by_name:
             dup = db.query_one(
                 """SELECT h.* FROM chi_datasets h
                    JOIN samples s ON s.id = h.sample_id
@@ -1111,12 +1176,13 @@ def apply_serialized_payload(
                             dirty_val, int(h.get("sync_rev", 0)), dup["id"],
                         ),
                     )
+                    counts["updated"] += 1
                 else:
                     counts["skipped"] += 1
                 continue
 
         if row is not None:
-            if _should_apply_incoming(row, h, mark_dirty=mark_dirty):
+            if _should_apply_incoming(row, h, mark_dirty=mark_dirty, strict_lww=strict_lww):
                 db.execute(
                     """UPDATE chi_datasets SET sample_id=?, name=?, fit_json=?, updated_at=?,
                               deleted_at=?, dirty=?, sync_rev=MAX(sync_rev, ?) WHERE id=?""",
@@ -1126,6 +1192,7 @@ def apply_serialized_payload(
                         dirty_val, int(h.get("sync_rev", 0)), row["id"],
                     ),
                 )
+                counts["updated"] += 1
         else:
             blob_path = _local_blob_by_hash(h["sha256"])
             if blob_path is None:

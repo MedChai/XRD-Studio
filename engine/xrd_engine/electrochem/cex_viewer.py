@@ -22,15 +22,19 @@ from ..database.db import Database
 from ..processing.downsample import select_minmax_indices
 from ..services.data_store import DataStore, sha256_of_file
 from .cex_dqdv import ALGORITHM, DqdvSettings, calculate_cycle
+from .cex_gitt import GITT_ALGORITHM, GittSettings, detect_gitt, fit_gitt, pulse_detail
 from .cex_native import (
     CEX_HEADER_BYTES,
     CYCLE_COLUMNS,
+    DLL_SHA256,
     RECORD_COLUMNS,
     REST_MODE,
     STEP_COLUMNS,
     CexError,
     CexFile,
     LandCex,
+    _resolve_dll_candidate,
+    find_land_dll,
     patch_cex_mass_header,
 )
 from .folder_scan import path_key
@@ -56,6 +60,17 @@ DQDV_COLUMNS = [
     "record_first", "record_last", "current_mA", "sample_interval_mV", "charge_CV_mAh",
     "capacity_source", "mass_mg", "mass_source", "has_both_directions", "algorithm", "voltage_grid_mV",
     "smoothing_FWHM_mV", "unit", "voltage_V", "dQdV", "unsmoothed_dQdV", "source_record", "discharge_sign",
+]
+GITT_EXPORT_COLUMNS = [
+    "sample", "filename", "source_sha256", "channel", "protocol_style", "segment_id", "segment_label",
+    "direction", "cycle", "step", "pulse_index", "valid", "issues",
+    "tau_s", "pre_rest_s", "post_rest_s", "sample_dt_s", "current_mA",
+    "cum_capacity_mAh", "cum_specific_capacity_mAh_g", "soc_pct",
+    "E0_V", "E_start_V", "E_end_V", "E_post_start_V", "E_ocv_V",
+    "dEs_mV", "dEt_mV", "dEt_fit_mV", "dEt_two_point_mV", "R2",
+    "D_Li_cm2_s", "log10_D", "D_Li_two_point_cm2_s",
+    "IR_on_mV", "IR_off_mV", "R_IR_ohm", "overpotential_mV", "tail_drift_mV_h",
+    "geometry_mode", "L_char_cm", "mass_mg", "mass_source", "method", "fit_skip_s", "algorithm",
 ]
 
 
@@ -114,6 +129,8 @@ class CexViewer:
         self.active_file: tuple[str, CexFile] | None = None
         self.api: LandCex | None = None
         self.dqdv_cache: OrderedDict[tuple[str, str, int, DqdvSettings], dict] = OrderedDict()
+        self.gitt_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
+        self.gitt_last: dict[str, tuple[dict, str, dict]] = {}
         self.activation_cache: OrderedDict[str, tuple[int | None, str]] = OrderedDict()
 
     def _document(self, key: str) -> Document:
@@ -121,12 +138,54 @@ class CexViewer:
             raise CexError("CEX 查看会话已结束，请重新打开文件")
         return self.documents[key]
 
+    def resolve_dll(self) -> tuple[Path | None, str]:
+        configured = self.db.get_meta("land_dll_path")
+        return find_land_dll(configured_path=configured, extra_dirs=[self.store.root])
+
+    def get_dll_info(self) -> dict:
+        configured = self.db.get_meta("land_dll_path") or ""
+        path, source = self.resolve_dll()
+        verified = False
+        if path is not None and path.is_file():
+            try:
+                verified = sha256_of_file(path) == DLL_SHA256
+            except OSError:
+                verified = False
+        return {
+            "configuredPath": configured,
+            "resolvedPath": str(path) if path is not None else None,
+            "source": source,
+            "available": path is not None,
+            "verified": verified,
+        }
+
+    def set_dll_path(self, raw_path: str | None) -> dict:
+        text = (raw_path or "").strip()
+        if not text:
+            self._close_file()
+            self.api = None
+            self.db.set_meta("land_dll_path", "")
+            return self.get_dll_info()
+        candidate = _resolve_dll_candidate(text)
+        if candidate is None:
+            raise CexError("所选路径不存在或目录中未找到 LANDCex_x64.dll")
+        # 立即校验可加载且导出 ABI 完整，防止保存无效/32 位 DLL
+        loaded = LandCex(candidate)
+        self._close_file()
+        self.api = loaded
+        self.db.set_meta("land_dll_path", str(loaded.path))
+        return self.get_dll_info()
+
     def _file(self, doc: Document) -> CexFile:
         if self.active_file is not None and self.active_file[0] == doc.id:
             return self.active_file[1]
         if self.api is None:
-            dll = os.environ.get("XRD_LAND_DLL") or r"D:\LAND\LANDCex_x64.dll"
-            self.api = LandCex(Path(dll).absolute())
+            dll_path, _ = self.resolve_dll()
+            if dll_path is None:
+                raise CexError(
+                    "未找到蓝电 LANDCex_x64.dll，请在「设置 → 数据」中指定蓝电安装位置（或设置环境变量 XRD_LAND_DLL）"
+                )
+            self.api = LandCex(dll_path)
         # Keep only one SDK handle alive. Multiple tabs retain their snapshots.
         self._close_file()
         file = self.api.open(doc.path)
@@ -297,6 +356,9 @@ class CexViewer:
         doc.stamp = _stamp(doc.source)
         doc.digest = sha256_of_file(doc.path)
         doc.info["massMg"] = verified.mass_mg
+        self.gitt_last.pop(doc.id, None)
+        for cache_key in [k for k in self.gitt_cache if k[0] == old_digest]:
+            self.gitt_cache.pop(cache_key, None)
 
         with self.db.transaction() as conn:
             cell_id = doc.info.get("cellId")
@@ -333,6 +395,7 @@ class CexViewer:
     def close_document(self, key: str) -> None:
         if self.active_file is not None and self.active_file[0] == key:
             self._close_file()
+        self.gitt_last.pop(key, None)
         if key in self.documents:
             self.documents.pop(key).path.unlink(missing_ok=True)
 
@@ -340,6 +403,8 @@ class CexViewer:
         self._close_file()
         self.documents.clear()
         self.dqdv_cache.clear()
+        self.gitt_cache.clear()
+        self.gitt_last.clear()
         self.activation_cache.clear()
         if self.directory.is_dir():
             shutil.rmtree(self.directory, ignore_errors=True)
@@ -486,6 +551,204 @@ class CexViewer:
             written = _write_table(target, "csv", DQDV_COLUMNS, rows())
         except OSError as exc:
             raise CexError(f"无法保存 dQ/dV 曲线：{exc}") from exc
+        return {"path": str(target), "rows": written}
+
+    def _linked_cell_id(self, doc: Document) -> int | None:
+        cell_id = doc.info.get("cellId")
+        if cell_id is not None:
+            return int(cell_id)
+        row = self.db.query_one(
+            """SELECT c.id FROM ec_cells c JOIN samples s ON s.id = c.sample_id
+               JOIN projects p ON p.id = s.project_id
+               WHERE c.file_hash = ? AND c.format = 'cex' AND c.deleted_at IS NULL
+                 AND s.deleted_at IS NULL AND p.deleted_at IS NULL
+               ORDER BY c.id LIMIT 1""",
+            (doc.digest,),
+        )
+        return int(row["id"]) if row is not None else None
+
+    def _load_saved_gitt(self, doc: Document) -> dict | None:
+        cell_id = self._linked_cell_id(doc)
+        if cell_id is None:
+            return None
+        row = self.db.query_one(
+            """SELECT params_json, result_json, updated_at
+               FROM ec_analyses
+               WHERE cell_id = ? AND kind = 'gitt' AND is_active = 1
+               ORDER BY id DESC LIMIT 1""",
+            (cell_id,),
+        )
+        if row is None:
+            return None
+        try:
+            params = json.loads(row["params_json"]) if row["params_json"] else {}
+            result = json.loads(row["result_json"]) if row["result_json"] else None
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(result, dict):
+            return None
+        return {
+            "params": params,
+            "result": result,
+            "updatedAt": row["updated_at"],
+            "cellId": cell_id,
+        }
+
+    def _save_gitt(self, cell_id: int, params: dict, params_hash: str, result: dict) -> None:
+        params_text = json.dumps(params, ensure_ascii=False, allow_nan=False)
+        result_text = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        with self.db.transaction() as conn:
+            existing = conn.execute(
+                """SELECT id FROM ec_analyses
+                   WHERE cell_id = ? AND kind = 'gitt' AND is_active = 1
+                   ORDER BY id DESC LIMIT 1""",
+                (cell_id,),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    """UPDATE ec_analyses
+                       SET params_json = ?, params_hash = ?, result_json = ?,
+                           updated_at = datetime('now'), dirty = 1, sync_rev = sync_rev + 1
+                       WHERE id = ?""",
+                    (params_text, params_hash, result_text, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO ec_analyses
+                       (uuid, cell_id, kind, params_json, params_hash, result_json, is_active, dirty, sync_rev)
+                       VALUES (?, ?, 'gitt', ?, ?, ?, 1, 1, 1)""",
+                    (str(uuid4()), cell_id, params_text, params_hash, result_text),
+                )
+
+    @staticmethod
+    def _parse_mass_override(raw) -> float | None:
+        if raw is None or raw == "":
+            return None
+        if isinstance(raw, bool):
+            raise CexError("活性物质质量覆盖值无效")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise CexError("活性物质质量覆盖值无效") from exc
+        if not math.isfinite(value) or value <= 0 or value > 1e9:
+            raise CexError("活性物质质量覆盖值必须是大于零的有限数值")
+        return value
+
+    def gitt_detect(self, p: dict) -> dict:
+        doc = self._document(p.get("id"))
+        settings = GittSettings.read(p.get("settings"))
+        result = detect_gitt(self._file(doc), settings)
+        cell_id = self._linked_cell_id(doc)
+        return {
+            **result,
+            "sha256": doc.digest,
+            "canSave": cell_id is not None,
+            "saved": self._load_saved_gitt(doc),
+        }
+
+    def gitt_fit(self, p: dict) -> dict:
+        doc = self._document(p.get("id"))
+        settings = GittSettings.read(p.get("settings"))
+        mass_override = self._parse_mass_override(p.get("massOverrideMg"))
+        raw_segments = p.get("segments")
+        segment_ids: list[str] | None = None
+        if raw_segments is not None:
+            if not isinstance(raw_segments, list) or not all(isinstance(x, str) for x in raw_segments):
+                raise CexError("所选 GITT 半周段参数无效")
+            segment_ids = list(dict.fromkeys(raw_segments))
+        params_hash = settings.stable_hash(mass_override, segment_ids)
+        cache_key = (doc.digest, params_hash)
+        fitted = self.gitt_cache.get(cache_key)
+        if fitted is not None:
+            self.gitt_cache.move_to_end(cache_key)
+        else:
+            fitted = fit_gitt(
+                self._file(doc),
+                settings,
+                segment_ids=segment_ids,
+                mass_override_mg=mass_override,
+            )
+            self.gitt_cache[cache_key] = fitted
+            if len(self.gitt_cache) > 32:
+                self.gitt_cache.popitem(last=False)
+
+        params_record = {
+            "settings": settings.to_dict(),
+            "segments": segment_ids,
+            "massOverrideMg": mass_override,
+        }
+        self.gitt_last[doc.id] = (params_record, params_hash, fitted)
+        cell_id = self._linked_cell_id(doc)
+        saved = False
+        if cell_id is not None and p.get("save", True) is not False:
+            self._save_gitt(cell_id, params_record, params_hash, fitted)
+            saved = True
+        return {
+            **fitted,
+            "sha256": doc.digest,
+            "saved": saved,
+            "canSave": cell_id is not None,
+        }
+
+    def gitt_pulse(self, p: dict) -> dict:
+        doc = self._document(p.get("id"))
+        settings = GittSettings.read(p.get("settings"))
+        mass_override = self._parse_mass_override(p.get("massOverrideMg"))
+        try:
+            step = int(p["step"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CexError("请指定有效的 GITT 脉冲工步序号") from exc
+        return pulse_detail(self._file(doc), step, settings, mass_override_mg=mass_override)
+
+    def export_gitt(self, p: dict, target: Path) -> dict:
+        if target.suffix.lower() != ".csv":
+            raise CexError("GITT 结果表须保存为 CSV 文件")
+        settings = GittSettings.read(p.get("settings"))
+        sources = p.get("sources") or []
+        if not isinstance(sources, list) or not sources:
+            raise CexError("请先完成 GITT 拟合后再导出")
+        prepared = []
+        for src in sources:
+            doc = self._document(src.get("id"))
+            mass_override = self._parse_mass_override(src.get("massOverrideMg"))
+            seg_ids = src.get("segments")
+            if seg_ids is not None and (not isinstance(seg_ids, list) or not all(isinstance(x, str) for x in seg_ids)):
+                raise CexError("导出的 GITT 半周段参数无效")
+            fitted = fit_gitt(
+                self._file(doc),
+                settings,
+                segment_ids=list(dict.fromkeys(seg_ids)) if seg_ids else None,
+                mass_override_mg=mass_override,
+            )
+            label = str(src.get("displayName") or doc.info["name"])
+            prepared.append((doc, label, fitted))
+
+        def rows():
+            for doc, label, fitted in prepared:
+                for seg in fitted["segments"]:
+                    for pulse in seg["pulses"]:
+                        yield [
+                            _csv_value(label), _csv_value(doc.info["filename"]), doc.digest,
+                            _csv_value(doc.info["channel"]), fitted["protocolStyle"],
+                            seg["id"], _csv_value(seg["label"]),
+                            pulse["direction"], pulse["cycle"], pulse["step"], pulse["pulseIndex"],
+                            int(pulse["valid"]), ";".join(pulse["issues"]),
+                            pulse["tauSec"], pulse["preRestSec"], pulse["postRestSec"], pulse["sampleDtSec"],
+                            pulse["currentMa"], pulse["cumCapacityMah"], pulse["cumSpecificCapacity"],
+                            pulse["socPct"], pulse["e0V"], pulse["eStartV"], pulse["eEndV"],
+                            pulse["ePostStartV"], pulse["eOcvV"],
+                            pulse["dEsMv"], pulse["dEtMv"], pulse["dEtFitMv"], pulse["dEtTwoPointMv"],
+                            pulse["r2"], pulse["dLi"], pulse["log10D"], pulse["dLiTwoPoint"],
+                            pulse["irOnMv"], pulse["irOffMv"], pulse["rIrOhm"], pulse["overpotentialMv"],
+                            pulse["tailDriftMvH"],
+                            settings.geometry_mode, fitted["lCharCm"], fitted["massMg"],
+                            fitted["massSource"], settings.method, settings.fit_skip_s, GITT_ALGORITHM,
+                        ]
+
+        try:
+            written = _write_table(target, "csv", GITT_EXPORT_COLUMNS, rows())
+        except OSError as exc:
+            raise CexError(f"无法保存 GITT 拟合结果：{exc}") from exc
         return {"path": str(target), "rows": written}
 
     def cells(self, p: dict) -> dict:
@@ -682,6 +945,17 @@ class CexViewer:
         sources = p.get("sources") or []
         if not sources:
             raise CexError("请选中参加循环对比的文件")
+        mode = str(p.get("mode") or "voltageCapacity")
+        if mode not in {"voltageCapacity", "cycling"}:
+            raise CexError("未知的循环对比模式")
+
+        if mode == "cycling":
+            return self._compare_cycling(sources, p)
+
+        direction_filter = str(p.get("direction") or "both")
+        if direction_filter not in {"both", "charge", "discharge"}:
+            raise CexError("请选择充电、放电或充放电")
+        directions = ("charge", "discharge") if direction_filter == "both" else (direction_filter,)
         selected = []
         for source in sources:
             doc = self._document(source["id"])
@@ -697,14 +971,172 @@ class CexViewer:
         for doc, index in selected:
             file = self._file(doc)
             name = f"{doc.info['name']} · 第 {index + 1} 圈"
-            curves, row = _cycle_series(file, index, name, ignore_rest, point_limit)
+            curves, row = _cycle_series(file, index, name, ignore_rest, point_limit, directions=directions)
             series.extend({**s, "id": f"{doc.id}:{index}:{s['name']}"} for s in curves)
             rows.append({
                 **row, "id": doc.id, "filename": doc.info["filename"],
                 "channel": doc.info["channel"], "barcode": doc.info["barcode"],
                 "startTime": doc.info["startTime"],
             })
-        return {"series": series, "rows": rows}
+        return {"mode": "voltageCapacity", "series": series, "rows": rows}
+
+    def _compare_cycling(self, sources: list[dict], p: dict) -> dict:
+        metric = str(p.get("metric") or "specificDischarge")
+        metric_map = {
+            "specificDischarge": ("sqDischarge", "放电比容量", "mAh/g"),
+            "specificCharge": ("sqCharge", "充电比容量", "mAh/g"),
+            "discharge": ("qDischarge", "放电容量", "mAh"),
+            "charge": ("qCharge", "充电容量", "mAh"),
+            "retention": ("retention", "容量保持率", "%"),
+            "efficiency": ("efficiency", "库仑效率", "%"),
+        }
+        if metric not in metric_map:
+            raise CexError("未知的循环性能对比指标")
+        col_key, metric_label, metric_unit = metric_map[metric]
+        show_efficiency = bool(p.get("showEfficiency")) and metric not in {"retention", "efficiency"}
+        align_from_base = bool(p.get("alignFromBase"))
+        global_expr = str(p.get("cycles") or "").strip()
+
+        series: list[dict] = []
+        summary_rows: list[dict] = []
+        for source in sources:
+            doc = self._document(source["id"])
+            file = self._file(doc)
+            total = file.counts["cycles"]
+            if total <= 0:
+                continue
+            expr = str(source.get("cycles") or global_expr or "").strip()
+            indices = cycle_indices(expr, total) if expr else list(range(total))
+            if not indices:
+                continue
+
+            auto_base, auto_reason = self._activation_base(doc, file)
+            raw_override = source.get("baseCycle")
+            if raw_override not in (None, ""):
+                try:
+                    override = int(raw_override)
+                except (TypeError, ValueError) as exc:
+                    raise CexError("基准圈序号无效") from exc
+                if not 1 <= override <= total:
+                    raise CexError(f"基准圈 {override} 超出 {doc.info['name']} 的循环范围（共 {total} 圈）")
+                base_cycle, base_reason = override, f"手动指定第 {override} 圈"
+            else:
+                base_cycle, base_reason = auto_base, auto_reason
+
+            base_idx = base_cycle - 1 if base_cycle is not None else 0
+            x_offset = base_idx if align_from_base else 0
+
+            # Compute discharge capacity baseline for retention (prefer specific capacity when mass present)
+            has_mass = file.mass_mg is not None and file.mass_mg > 0
+            ret_col = CYCLE_COLUMNS["sqDischarge" if has_mass else "qDischarge"]
+            base_ret_cap = file.value(ret_col, base_idx) if 0 <= base_idx < total else None
+            valid_base = base_ret_cap is not None and base_ret_cap > 0
+
+            filtered_indices = [idx for idx in indices if (not align_from_base or idx >= base_idx)]
+            if not filtered_indices:
+                filtered_indices = indices
+
+            positions = np.asarray([idx - x_offset for idx in filtered_indices], dtype=np.int64)
+            if metric == "retention":
+                vals = np.fromiter(
+                    (
+                        (v / base_ret_cap * 100.0)
+                        if (valid_base and idx >= base_idx and (v := file.value(ret_col, idx)) is not None and v > 0)
+                        else np.nan
+                        for idx in filtered_indices
+                    ),
+                    dtype=np.float64,
+                    count=len(filtered_indices),
+                )
+            else:
+                column = CYCLE_COLUMNS[col_key]
+                vals = np.fromiter(
+                    (
+                        v if (v := file.value(column, idx)) is not None else np.nan
+                        for idx in filtered_indices
+                    ),
+                    dtype=np.float64,
+                    count=len(filtered_indices),
+                )
+
+            label = doc.info["name"]
+            if np.any(np.isfinite(vals)):
+                s_main = _series_from_values(positions, vals, label, 0, filter_nan_for_downsample=True)
+                series.append({**s_main, "id": f"{doc.id}:{metric}", "group": doc.id})
+
+            if show_efficiency:
+                ce_col = CYCLE_COLUMNS["efficiency"]
+                ce_vals = np.fromiter(
+                    (
+                        v if (v := file.value(ce_col, idx)) is not None else np.nan
+                        for idx in filtered_indices
+                    ),
+                    dtype=np.float64,
+                    count=len(filtered_indices),
+                )
+                if np.any(np.isfinite(ce_vals)):
+                    s_ce = _series_from_values(
+                        positions, ce_vals, f"{label} · 库仑效率", 1, dashed=True, filter_nan_for_downsample=True,
+                    )
+                    series.append({**s_ce, "id": f"{doc.id}:ce", "group": doc.id})
+
+            # Build per-file cycling summary
+            end_cycle = None
+            end_sq = None
+            end_q = None
+            retention_val = None
+            for idx in reversed(filtered_indices):
+                q_val = file.value(CYCLE_COLUMNS["qDischarge"], idx)
+                sq_val = file.value(CYCLE_COLUMNS["sqDischarge"], idx)
+                val_for_ret = sq_val if has_mass else q_val
+                if val_for_ret is not None and val_for_ret > 0:
+                    end_cycle = idx + 1
+                    end_q = q_val
+                    end_sq = sq_val
+                    if valid_base and idx >= base_idx:
+                        retention_val = val_for_ret / base_ret_cap * 100.0
+                    break
+
+            formal_ce = [
+                v for idx in filtered_indices
+                if idx >= base_idx
+                and (v := file.value(CYCLE_COLUMNS["efficiency"], idx)) is not None
+                and 0 < v <= 200
+            ]
+            ice = file.value(CYCLE_COLUMNS["efficiency"], 0) if total > 0 else None
+            base_sq = file.value(CYCLE_COLUMNS["sqDischarge"], base_idx) if 0 <= base_idx < total else None
+            base_q = file.value(CYCLE_COLUMNS["qDischarge"], base_idx) if 0 <= base_idx < total else None
+
+            summary_rows.append({
+                "id": doc.id,
+                "filename": doc.info["filename"],
+                "name": label,
+                "channel": doc.info["channel"],
+                "totalCycles": total,
+                "massMg": doc.info.get("massMg"),
+                "baseCycle": base_cycle,
+                "autoBaseCycle": auto_base,
+                "baseReason": base_reason,
+                "ice": ice,
+                "baseSqDischarge": base_sq,
+                "baseQDischarge": base_q,
+                "endCycle": end_cycle,
+                "endSqDischarge": end_sq,
+                "endQDischarge": end_q,
+                "retention": retention_val,
+                "meanEfficiency": float(np.mean(formal_ce)) if formal_ce else None,
+            })
+
+        return {
+            "mode": "cycling",
+            "metric": metric,
+            "metricLabel": metric_label,
+            "metricUnit": metric_unit,
+            "showEfficiency": show_efficiency,
+            "alignFromBase": align_from_base,
+            "series": series,
+            "summaryRows": summary_rows,
+        }
 
     def archive(self, p: dict) -> dict:
         keys = list(dict.fromkeys(p.get("ids") or []))
@@ -776,6 +1208,19 @@ class CexViewer:
                     """INSERT INTO ec_cycles (cell_id, cycle_index, q_charge, q_discharge, ce)
                        VALUES (?,?,?,?,?)""", _cycle_summaries(file, cell_id),
                 )
+                if doc.id in self.gitt_last:
+                    params_rec, params_hash, fitted = self.gitt_last[doc.id]
+                    conn.execute(
+                        """INSERT INTO ec_analyses
+                           (uuid, cell_id, kind, params_json, params_hash, result_json, is_active, dirty, sync_rev)
+                           VALUES (?, ?, 'gitt', ?, ?, ?, 1, 1, 1)""",
+                        (
+                            str(uuid4()), cell_id,
+                            json.dumps(params_rec, ensure_ascii=False, allow_nan=False),
+                            params_hash,
+                            json.dumps(fitted, ensure_ascii=False, allow_nan=False),
+                        ),
+                    )
             return "imported", {
                 "cellId": cell_id, "sampleId": sample_id, "name": name,
                 "sample": target["name"], "project": target["project"],

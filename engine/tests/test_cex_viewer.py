@@ -279,6 +279,37 @@ def test_cex_native_hierarchy_and_cross_file_comparison(tmp_path, official_sampl
         # Only _079_2 has active mass set, so specific-capacity curves are returned for _079_2 (charge + discharge).
         assert len(comp["series"]) == 2
         assert comp["series"][1]["points"][-1][0] == pytest.approx(comp["rows"][0]["sqDischarge"], rel=1e-4)
+
+        # Direction filter on voltageCapacity comparison
+        comp_dis = command(
+            engine, "cex.compare", mode="voltageCapacity", direction="discharge",
+            sources=[{"id": pair[0]["id"]}], cycles="r2", ignoreRest=True,
+        )
+        assert len(comp_dis["series"]) == 1
+        assert "放电" in comp_dis["series"][0]["name"]
+
+        # Upgraded cycling performance comparison (multi-file specific discharge + CE overlay + retention + formal alignment)
+        comp_cyc = command(
+            engine, "cex.compare", mode="cycling", metric="specificDischarge",
+            showEfficiency=True, alignFromBase=True,
+            sources=[{"id": doc["id"]} for doc in pair],
+        )
+        assert comp_cyc["mode"] == "cycling"
+        assert comp_cyc["alignFromBase"] is True
+        assert len(comp_cyc["summaryRows"]) == 2
+        assert comp_cyc["summaryRows"][0]["baseCycle"] == 2
+        assert comp_cyc["summaryRows"][0]["retention"] == pytest.approx(568.3409 / 569.1047 * 100.0, rel=1e-4)
+        # Aligned formal cycle starts at 1
+        assert comp_cyc["series"][0]["points"][0][0] == 1
+        assert any(s["axis"] == 1 for s in comp_cyc["series"])
+
+        comp_ret = command(
+            engine, "cex.compare", mode="cycling", metric="retention",
+            sources=[{"id": pair[0]["id"], "baseCycle": 2}],
+        )
+        assert comp_ret["summaryRows"][0]["baseCycle"] == 2
+        assert comp_ret["series"][0]["points"][0][1] is None
+        assert comp_ret["series"][0]["points"][1] == [2, pytest.approx(100.0, rel=1e-4), None]
     finally:
         engine.close()
 
@@ -502,5 +533,41 @@ def test_cex_set_mass_saves_to_local_file_and_archived_cell(tmp_path, official_s
         assert cell_row["active_mass_mg"] == pytest.approx(900.0, rel=1e-4)
         stored = Path(command(engine, "meta.file_path", table="ec_cells", id=cell_id, kind="stored")["path"])
         assert cell_row["file_hash"] == sha256_of_file(stored)
+    finally:
+        engine.close()
+
+
+def test_land_dll_discovery_and_settings_commands(tmp_path):
+    from xrd_engine.electrochem.cex_native import find_land_dll
+
+    # 1. 支持传入目录或文件路径
+    fake_dir = tmp_path / "CustomLand"
+    fake_dir.mkdir()
+    fake_dll = fake_dir / "LANDCex_x64.dll"
+    fake_dll.write_bytes(b"not-a-real-dll")
+
+    hit_file, src_file = find_land_dll(configured_path=str(fake_dll))
+    assert hit_file == fake_dll.resolve() and src_file == "config"
+    hit_dir, src_dir = find_land_dll(configured_path=str(fake_dir))
+    assert hit_dir == fake_dll.resolve() and src_dir == "config"
+    hit_extra, src_extra = find_land_dll(extra_dirs=[fake_dir])
+    assert hit_extra == fake_dll.resolve() and src_extra == "bundled"
+
+    # 2. cex.dll_set 必须校验可加载性，无效 DLL 应被拒绝且不落库
+    engine = Engine(tmp_path / "lib")
+    try:
+        bad = engine.handle("cex.dll_set", {"path": str(fake_dll)})
+        assert not bad["ok"]
+        info = command(engine, "cex.dll_info")
+        assert info["configuredPath"] == ""
+        # 如果本机安装了蓝电，验证自动检测与手动配置/恢复自动检测
+        if info["available"] and info["resolvedPath"]:
+            real_path = info["resolvedPath"]
+            saved = command(engine, "cex.dll_set", path=real_path)
+            assert saved["source"] == "config"
+            assert saved["configuredPath"] == real_path
+            reset = command(engine, "cex.dll_set", path="")
+            assert reset["configuredPath"] == ""
+            assert reset["available"] is True
     finally:
         engine.close()

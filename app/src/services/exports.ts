@@ -232,6 +232,23 @@ export async function exportCexDqdvCurves(payload: Record<string, unknown>) {
   return result.ok ? { ok: true } : { ok: false, error: result.error };
 }
 
+export async function exportCexGittTable(
+  defaultName: string,
+  payload: Record<string, unknown>,
+  browserRows?: { columns: string[]; rows: (string | number | null)[][] },
+): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> {
+  const filename = `${defaultName.replace(/\.[^.]+$/, "")}.csv`;
+  if (!isTauri) {
+    if (!browserRows) return { ok: false, error: "当前浏览器演示模式没有可导出的表格" };
+    downloadText(filename, [browserRows.columns, ...browserRows.rows].map((row) => row.map(csvCell).join(",")).join("\r\n"));
+    return { ok: true };
+  }
+  const path = await choosePath(filename, "csv");
+  if (path == null) return { ok: false, cancelled: true };
+  const result = await engineCommand("cex.gitt_export", { ...payload, path });
+  return result.ok ? { ok: true } : { ok: false, error: result.error };
+}
+
 /** SVG 导出(F6)。走 blob 下载,不经引擎 —— SVG 是纯文本,浏览器/
  *  WebView 的 <a download> 足够;引擎 export.figure 目前只认 PNG 魔数。 */
 export async function exportFigureSvg(

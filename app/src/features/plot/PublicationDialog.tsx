@@ -84,6 +84,29 @@ export function PublicationSheet({
   const [format, setFormat] = useState<FigureFormat>(initialFormat);
   const [layouts, setLayouts] = useState<Partial<Record<FigureSize, FigureLayout>>>({});
   const layout = layouts[size] ?? AUTO_LAYOUT;
+  const updateLayout = (next: FigureLayout) => {
+    setLayouts((previous) => {
+      const otherSize: FigureSize = size === "single" ? "double" : "single";
+      const otherPrev = previous[otherSize];
+      const sharedLegend: Pick<FigureLayout, "legendHidden" | "legendExcluded" | "legendLabels"> = {
+        ...(next.legendHidden ? { legendHidden: true } : {}),
+        ...(next.legendExcluded?.length ? { legendExcluded: next.legendExcluded } : {}),
+        ...(next.legendLabels && Object.keys(next.legendLabels).length ? { legendLabels: next.legendLabels } : {}),
+      };
+      const otherNext: FigureLayout | undefined = otherPrev || Object.keys(sharedLegend).length
+        ? {
+            ...(otherPrev?.legend ? { legend: otherPrev.legend } : {}),
+            ...(otherPrev?.peaks ? { peaks: otherPrev.peaks } : {}),
+            ...sharedLegend,
+          }
+        : undefined;
+      return {
+        ...previous,
+        [size]: next,
+        ...(otherNext ? { [otherSize]: otherNext } : {}),
+      };
+    });
+  };
   const [busy, setBusy] = useState(false);
   const preview = useMemo(() => {
     if (!figure) return null;
@@ -123,7 +146,7 @@ export function PublicationSheet({
           <Dialog.Title className="text-[17px] font-semibold">{title}</Dialog.Title>
           {figure && preview ? (
             <FigureLayoutEditor key={size} figure={figure} preview={preview} layout={layout}
-              onChange={(next) => setLayouts((previous) => ({ ...previous, [size]: next }))} />
+              onChange={updateLayout} />
           ) : (
             <div role="status" className="flex h-40 items-center justify-center text-[12px]">{t.plot.exportFailed}</div>
           )}

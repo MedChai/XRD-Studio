@@ -116,9 +116,14 @@ export function SyncStatusDialog() {
                       取消
                     </Button>
                   ) : (
-                    <Button kind="primary" onClick={() => void startSync(false)}>
-                      <RefreshCw size={13} /> {t.sync.syncNow}
-                    </Button>
+                    <>
+                      <Button kind="ghost" onClick={() => void startSync(false, { fullResync: true })}>
+                        {t.sync.fullResync}
+                      </Button>
+                      <Button kind="primary" onClick={() => void startSync(false)}>
+                        <RefreshCw size={13} /> {t.sync.syncNow}
+                      </Button>
+                    </>
                   )}
                 </div>
               </div>

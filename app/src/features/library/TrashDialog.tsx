@@ -13,8 +13,9 @@ import { useEffect, useState } from "react";
 import { Database, FolderOpen, RotateCcw, Trash2, X } from "lucide-react";
 import { Button } from "../../components/controls";
 import { usePlotStore, useProjectStore, useUiStore } from "../../stores";
-import { COMPARE_COLORS, DISPLAY_MAX_POINTS, engineCommand, revealInExplorer } from "../../services/engine";
-import type { CurvePayload } from "../../types/engine";
+import { showXrdCompareWorkspace } from "../echem/open";
+import { useXrdCompareStore } from "../compare/xrdCompareStore";
+import { revealInExplorer } from "../../services/engine";
 import type { TrashItem, TrashKind } from "../../types/engine";
 import { t } from "../../i18n";
 import { cn } from "../../components/cn";
@@ -167,34 +168,6 @@ export function TrashDialog() {
 }
 
 /** 侧栏条目上的「⋯」菜单项集合,复用同一套文案与危险色。 */
-/** 把一条数据集加入对比。曲线走 datasets.curve 单独取 —— 不走 analysisStore,
- *  因为对比曲线不是"当前分析对象",不该影响峰表与指标。 */
-async function addCompare(
-  datasetId: number,
-  name: string,
-  showToast: (kind: "success" | "error", msg: string) => void,
-): Promise<void> {
-  const store = usePlotStore.getState();
-  if (store.compareCurves.length >= 6) {
-    showToast("error", t.library.compareFull);
-    return;
-  }
-  const r = await engineCommand<CurvePayload>("datasets.curve", {
-    id: datasetId,
-    max_points: DISPLAY_MAX_POINTS,
-  });
-  if (!r.ok) {
-    showToast("error", r.error);
-    return;
-  }
-  store.addCompareCurve({
-    datasetId,
-    name,
-    color: COMPARE_COLORS[store.compareCurves.length % COMPARE_COLORS.length],
-    curve: r.data,
-  });
-}
-
 export function RowMenuItems({
   table,
   id,
@@ -212,9 +185,8 @@ export function RowMenuItems({
   const setEditingSample = useUiStore((s) => s.setEditingSample);
   const setTransferDialog = useUiStore((s) => s.setTransferDialog);
   const deleteItem = useProjectStore((s) => s.deleteItem);
-  const showToast = useUiStore((s) => s.showToast);
-  const inCompare = usePlotStore((s) =>
-    s.compareCurves.some((c) => c.datasetId === id),
+  const inCompare = useXrdCompareStore((s) =>
+    s.items.some((c) => c.datasetId === id),
   );
   return (
     <div className="flex flex-col">
@@ -273,11 +245,17 @@ export function RowMenuItems({
           className="tr flex items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-[13px] text-[var(--text-primary)] hover:bg-[var(--hover)]"
           onClick={() => {
             onClose();
+            const cmp = useXrdCompareStore.getState();
             if (inCompare) {
+              cmp.removeDataset(id);
               usePlotStore.getState().removeCompareCurve(id);
               return;
             }
-            void addCompare(id, name, showToast);
+            showXrdCompareWorkspace();
+            void (async () => {
+              if (cmp.items.length === 0) await cmp.seedFromWorkspace();
+              await cmp.addDataset(id);
+            })();
           }}
         >
           {inCompare ? t.library.removeFromCompare : t.library.addToCompare}

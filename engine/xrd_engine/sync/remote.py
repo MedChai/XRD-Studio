@@ -124,7 +124,7 @@ class _HttpClientMixin:
         self._host_header = parsed.netloc
         self._hostname = parsed.hostname or ""
         self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        self._base_path = parsed.path.rstrip("/")
+        self._base_path = unquote(parsed.path.rstrip("/"))
         self._verify_tls = verify_tls
         self._timeout = timeout
 
@@ -397,7 +397,7 @@ class WebDAVRemote(_HttpClientMixin):
         if status == 404:
             return []
         # 部分服务器不允许 Depth: infinity，降级为 Depth: 1 递归列举
-        if status == 403:
+        if status in (400, 403, 405, 501):
             return self._list_depth_one(norm_p)
         if status in (401,):
             raise RemoteError("WebDAV 认证失败", f"PROPFIND {status}")

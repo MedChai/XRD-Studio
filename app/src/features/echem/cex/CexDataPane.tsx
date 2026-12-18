@@ -113,7 +113,7 @@ async function copyRows<T>(
   }
 }
 
-export function CexTable<T extends { number: number }>({
+export function CexTable<T extends object>({
   columns, rows, base, rowNumber, rowKey, highlighted, extra, onRowDoubleClick,
 }: {
   columns: CexColumn<T>[];
@@ -135,16 +135,20 @@ export function CexTable<T extends { number: number }>({
         </tr>
       </thead>
       <tbody>
-        {rows.map((row) => {
+        {rows.map((row, rowIndex) => {
           const expanded = extra?.(row);
+          const num = "number" in row && typeof (row as { number?: unknown }).number === "number"
+            ? (row as { number: number }).number
+            : undefined;
+          const isHighlighted = highlighted != null && num != null && highlighted === num;
           return (
-            <Fragment key={rowKey?.(row) ?? row.number}>
+            <Fragment key={rowKey?.(row) ?? num ?? rowIndex}>
               <tr
-                className={highlighted === row.number ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}
+                className={isHighlighted ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}
                 onDoubleClick={onRowDoubleClick ? (event) => {
                   if (!(event.target instanceof Element) || !event.target.closest("button")) onRowDoubleClick(row);
                 } : undefined}
-                data-current-record={highlighted === row.number ? "" : undefined}
+                data-current-record={isHighlighted ? "" : undefined}
               >
                 {columns.map((column) => (
                   <td key={column.key} className={CELL + " border-b border-[var(--divider)]"}>

@@ -479,3 +479,120 @@ class TestSyncWebDavAndS3:
             eng_a.close()
             eng_b.close()
             s3.close()
+
+    def test_selected_projects_incremental_sync_and_safe_replay(self, tmp_path, fixtures_dir):
+        """回归测试：勾选同步指定项目后，后续增量新增样品/数据集与修改分析不能被误过滤，
+        且旧版游标已跳过的历史 op 可通过安全重放补齐而不回退本机更新数据。"""
+        xy = fixtures_dir / "lfp_500c_scan01.xy"
+        if not xy.exists():
+            pytest.skip("fixture 未生成")
+        dav = _MockWebDAVServer()
+        eng_a = Engine(tmp_path / "laptop")
+        eng_b = Engine(tmp_path / "dorm")
+        try:
+            base_cfg = {
+                "protocol": "webdav",
+                "endpoint": dav.endpoint,
+                "prefix": "scoped-repo",
+                "username": "user",
+                "password": "pass",
+            }
+            eng_a.handle("sync.config_set", base_cfg)
+            eng_b.handle("sync.config_set", base_cfg)
+
+            # A 创建两个项目（P1 参与同步，P2 不勾选）
+            p1_id = eng_a.handle("projects.create", {"name": "高镍无钴"})["data"]["projectId"]
+            p2_id = eng_a.handle("projects.create", {"name": "未选项目"})["data"]["projectId"]
+            p1_uuid = eng_a.db.query_one("SELECT uuid FROM projects WHERE id = ?", (p1_id,))["uuid"]
+            imp1 = eng_a.handle(
+                "datasets.import",
+                {"paths": [str(xy)], "project_id": p1_id, "new_sample": {"name": "初始样品"}},
+            )
+            ds1_a = imp1["data"]["imported"][0]["id"]
+            eng_a.handle(
+                "datasets.import",
+                {"paths": [str(xy)], "project_id": p2_id, "new_sample": {"name": "不该拉取样品"}, "import_anyway": True},
+            )
+            assert _wait_sync(eng_a, eng_a.handle("sync.start", {})["data"]["taskId"])["status"] == "done"
+
+            # 两端都仅勾选同步 P1
+            scoped_cfg = {**base_cfg, "selectedProjectUuids": [p1_uuid]}
+            eng_a.handle("sync.config_set", scoped_cfg)
+            eng_b.handle("sync.config_set", scoped_cfg)
+
+            # B 首次拉取：应只看到 P1，不拉取 P2
+            s_init = _wait_sync(eng_b, eng_b.handle("sync.start", {})["data"]["taskId"])
+            assert s_init["status"] == "done", s_init
+            b_projs = eng_b.handle("projects.list", {})["data"]["projects"]
+            assert [p["name"] for p in b_projs] == ["高镍无钴"]
+
+            # A 在已同步项目 P1 内新增样品 + 数据集（P1 本身 dirty=0，不出现在 op.projects 中）
+            # 并修改已有数据集的分析参数（projects/samples/datasets 均不在该变更里）
+            xy2 = tmp_path / "scan2.xy"
+            xy2.write_text(xy.read_text(encoding="utf-8") + "\n85.0 12.0\n", encoding="utf-8")
+            eng_a.handle(
+                "datasets.import",
+                {"paths": [str(xy2)], "project_id": p1_id, "new_sample": {"name": "12.3新样品"}},
+            )
+            eng_a.handle(
+                "analysis.commit",
+                {"dataset_id": ds1_a, "pipeline": {"background": {"enabled": True, "order": 3}}},
+            )
+            s_push = _wait_sync(eng_a, eng_a.handle("sync.start", {})["data"]["taskId"])
+            assert s_push["status"] == "done", s_push
+            assert s_push["result"]["pushed"]["opSeq"] is not None
+
+            # B 同步：必须拉到新样品/新数据集以及已有数据集的分析更新
+            s_pull = _wait_sync(eng_b, eng_b.handle("sync.start", {})["data"]["taskId"])
+            assert s_pull["status"] == "done", s_pull
+            assert s_pull["result"]["pulled"]["datasets"] == 1
+            b_tree = eng_b.handle("library.tree", {})["data"]
+            assert sorted(s["name"] for s in b_tree["samples"]) == ["12.3新样品", "初始样品"]
+            ds1_b = next(
+                s["datasets"][0]["id"] for s in b_tree["samples"] if s["name"] == "初始样品"
+            )
+            st_b = eng_b.handle("analysis.state", {"dataset_id": ds1_b})["data"]
+            assert st_b["pipeline"]["background"]["enabled"] is True
+
+            # 模拟 v0.5.0 遗留状态：B 缺失 A 新推的增量，但游标已越过且 sync_filter_version 缺失，
+            # 同时 B 本机对 ds1_b 做了一次更新（时间更晚），验证自动重放既能补齐漏拉数据又不回退 B 的更新。
+            xy3 = tmp_path / "scan3.xy"
+            xy3.write_text(xy.read_text(encoding="utf-8") + "\n86.0 15.0\n", encoding="utf-8")
+            eng_a.handle(
+                "datasets.import",
+                {"paths": [str(xy3)], "project_id": p1_id, "new_sample": {"name": "漏拉恢复样品"}},
+            )
+            s_push2 = _wait_sync(eng_a, eng_a.handle("sync.start", {})["data"]["taskId"])
+            missed_seq = s_push2["result"]["pushed"]["opSeq"]
+            assert missed_seq is not None
+
+            # B 先在本地改一次分析并推送，让本机 updated_at 晚于 op #1
+            time.sleep(1.1)
+            eng_b.handle(
+                "analysis.commit",
+                {"dataset_id": ds1_b, "pipeline": {"smoothing": {"enabled": True, "window_length": 11}}},
+            )
+            eng_b.db.execute("UPDATE analyses SET dirty = 0")  # 模拟已推送状态
+            # 人为把 B 的游标设为 missed_seq 并清空 sync_filter_version，复现旧版漏拉后的状态
+            eng_b.db.set_meta("last_remote_seq", str(missed_seq))
+            eng_b.db.execute("DELETE FROM sync_meta WHERE key = 'sync_filter_version'")
+
+            s_recover = _wait_sync(eng_b, eng_b.handle("sync.start", {})["data"]["taskId"])
+            assert s_recover["status"] == "done", s_recover
+            assert s_recover["result"]["pulled"]["datasets"] == 1
+            b_tree2 = eng_b.handle("library.tree", {})["data"]
+            assert "漏拉恢复样品" in [s["name"] for s in b_tree2["samples"]]
+            # B 本地更新的分析不应被 op #1 或 earlier op 覆盖回退
+            st_b2 = eng_b.handle("analysis.state", {"dataset_id": ds1_b})["data"]
+            assert st_b2["pipeline"]["smoothing"]["enabled"] is True
+
+            # 扩大同步范围（改为同步全部项目）后，下次同步应补拉先前跳过的 P2
+            eng_b.handle("sync.config_set", {**base_cfg, "selectedProjectUuids": []})
+            s_expand = _wait_sync(eng_b, eng_b.handle("sync.start", {})["data"]["taskId"])
+            assert s_expand["status"] == "done", s_expand
+            b_projs2 = eng_b.handle("projects.list", {})["data"]["projects"]
+            assert sorted(p["name"] for p in b_projs2) == ["未选项目", "高镍无钴"]
+        finally:
+            eng_a.close()
+            eng_b.close()
+            dav.close()

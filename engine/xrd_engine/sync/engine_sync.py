@@ -41,6 +41,8 @@ _OP_RE = re.compile(r"^ops/(\d+)_([^/]+)\.json\.gz$")
 _BASE_RE = re.compile(r"^manifests/base_(\d+)\.json\.gz$")
 _LOCK_TTL_SECONDS = 120
 _COMPACT_EVERY_OPS = 25
+# v2: 修复按项目筛选同步范围（selectedProjectUuids）时增量 op 缺少父级对象被误过滤的问题
+_SYNC_FILTER_VERSION = 2
 
 
 class SyncError(Exception):
@@ -136,6 +138,7 @@ class SyncManager:
         protocol = str(p.get("protocol") or "none").strip().lower()
         if protocol not in ("none", "webdav", "s3"):
             raise SyncError("同步协议仅支持关闭、WebDAV 或 S3")
+        old_selected = set(self._raw_config().get("selectedProjectUuids") or [])
         cfg = {
             "protocol": protocol,
             "endpoint": str(p.get("endpoint") or "").strip(),
@@ -150,7 +153,12 @@ class SyncManager:
                 str(u) for u in (p.get("selectedProjectUuids") or []) if u
             ],
         }
+        new_selected = set(cfg["selectedProjectUuids"])
         self.db.set_meta("config_json", json.dumps(cfg, ensure_ascii=False))
+        # 当同步项目范围扩大（新增勾选项目，或从指定项目切回全部项目）时，
+        # 下次同步安全重放远端历史 op，补齐之前跳过项目的变更。
+        if old_selected and (not new_selected or bool(new_selected - old_selected)):
+            self.db.set_meta("need_replay", "1")
         if p.get("clearPassword"):
             clear_secrets(self.store.root)
         elif p.get("password") not in (None, ""):
@@ -203,10 +211,68 @@ class SyncManager:
             raise SyncError(exc.reason, exc.detail) from exc
 
     def _dirty_count(self) -> int:
+        selected = sorted(set(self._raw_config().get("selectedProjectUuids") or []))
         total = 0
-        for table in SYNC_TABLES:
-            row = self.db.query_one(f"SELECT COUNT(*) AS n FROM {table} WHERE dirty = 1")
-            total += int(row["n"]) if row else 0
+        if not selected:
+            for table in SYNC_TABLES:
+                row = self.db.query_one(f"SELECT COUNT(*) AS n FROM {table} WHERE dirty = 1")
+                total += int(row["n"]) if row else 0
+        else:
+            ph = ",".join("?" for _ in selected)
+            params = tuple(selected)
+            queries = (
+                f"SELECT COUNT(*) AS n FROM projects WHERE dirty = 1 AND uuid IN ({ph})",
+                f"""SELECT COUNT(*) AS n FROM samples s
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE s.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM batches b
+                    JOIN samples s ON s.id = b.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE b.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM analysis_presets pr
+                    JOIN projects p ON p.id = pr.project_id
+                    WHERE pr.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM material_profiles mp
+                    JOIN projects p ON p.id = mp.project_id
+                    WHERE mp.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM datasets d
+                    JOIN samples s ON s.id = d.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE d.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM analyses a
+                    JOIN datasets d ON d.id = a.dataset_id
+                    JOIN samples s ON s.id = d.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE a.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM peaks pk
+                    JOIN analyses a ON a.id = pk.analysis_id
+                    JOIN datasets d ON d.id = a.dataset_id
+                    JOIN samples s ON s.id = d.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE pk.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM domain_results dr
+                    JOIN analyses a ON a.id = dr.analysis_id
+                    JOIN datasets d ON d.id = a.dataset_id
+                    JOIN samples s ON s.id = d.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE dr.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM ec_cells c
+                    JOIN samples s ON s.id = c.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE c.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM ec_analyses ea
+                    JOIN ec_cells c ON c.id = ea.cell_id
+                    JOIN samples s ON s.id = c.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE ea.dirty = 1 AND p.uuid IN ({ph})""",
+                f"""SELECT COUNT(*) AS n FROM chi_datasets h
+                    JOIN samples s ON s.id = h.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE h.sample_id IS NOT NULL AND h.dirty = 1 AND p.uuid IN ({ph})""",
+            )
+            for sql in queries:
+                row = self.db.query_one(sql, params)
+                total += int(row["n"]) if row else 0
         tomb = self.db.query_one("SELECT COUNT(*) AS n FROM sync_tombstones WHERE synced = 0")
         total += int(tomb["n"]) if tomb else 0
         return total
@@ -248,7 +314,8 @@ class SyncManager:
             self._tasks[task.id] = task
             self._active_task_id = task.id
         direction = str((p or {}).get("direction") or "both")
-        Thread(target=self._run_sync, args=(task, cfg, direction), daemon=True).start()
+        full_resync = bool((p or {}).get("fullResync") or (p or {}).get("full_resync"))
+        Thread(target=self._run_sync, args=(task, cfg, direction, full_resync), daemon=True).start()
         return {"taskId": task.id}
 
     def status(self, task_id: str) -> dict[str, Any]:
@@ -362,22 +429,61 @@ class SyncManager:
     def _filter_by_selected_projects(
         self, payload: dict[str, Any], selected_projects: set[str]
     ) -> dict[str, Any]:
+        """按勾选的项目范围过滤拉取载荷（同时兼容全量快照与增量 op）。
+
+        增量 op 只携带发生改动的子对象（例如新增样品、导入数据集或修改分析时，
+        未改动的父项目/父样品/父数据集并不在当前 op 载荷中），因此必须结合
+        selected_projects 与本地数据库中属于已选项目的存量 UUID 集合来判定归属。
+        """
         if not selected_projects:
             return payload
-        projects = [p for p in payload.get("projects", []) if p["uuid"] in selected_projects]
-        proj_uuids = {p["uuid"] for p in projects}
-        samples = [s for s in payload.get("samples", []) if s["project_uuid"] in proj_uuids]
-        samp_uuids = {s["uuid"] for s in samples}
-        batches = [b for b in payload.get("batches", []) if b["sample_uuid"] in samp_uuids]
-        datasets = [d for d in payload.get("datasets", []) if d["sample_uuid"] in samp_uuids]
-        ds_uuids = {d["uuid"] for d in datasets}
-        analyses = [a for a in payload.get("analyses", []) if a["dataset_uuid"] in ds_uuids]
-        ec_cells = [c for c in payload.get("ec_cells", []) if c["sample_uuid"] in samp_uuids]
-        cell_uuids = {c["uuid"] for c in ec_cells}
-        ec_analyses = [ea for ea in payload.get("ec_analyses", []) if ea["cell_uuid"] in cell_uuids]
-        chi_datasets = [h for h in payload.get("chi_datasets", []) if h["sample_uuid"] in samp_uuids]
-        presets = [pr for pr in payload.get("analysis_presets", []) if pr["project_uuid"] in proj_uuids]
-        profiles = [mp for mp in payload.get("material_profiles", []) if mp["project_uuid"] in proj_uuids]
+        allowed_proj_uuids = set(selected_projects)
+        ph = ",".join("?" for _ in allowed_proj_uuids)
+        proj_tuple = tuple(sorted(allowed_proj_uuids))
+
+        local_samp_uuids = {
+            r["uuid"]
+            for r in self.db.query_all(
+                f"""SELECT s.uuid FROM samples s
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE p.uuid IN ({ph})""",
+                proj_tuple,
+            )
+        }
+        local_ds_uuids = {
+            r["uuid"]
+            for r in self.db.query_all(
+                f"""SELECT d.uuid FROM datasets d
+                    JOIN samples s ON s.id = d.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE p.uuid IN ({ph})""",
+                proj_tuple,
+            )
+        }
+        local_cell_uuids = {
+            r["uuid"]
+            for r in self.db.query_all(
+                f"""SELECT c.uuid FROM ec_cells c
+                    JOIN samples s ON s.id = c.sample_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE p.uuid IN ({ph})""",
+                proj_tuple,
+            )
+        }
+
+        projects = [p for p in payload.get("projects", []) if p["uuid"] in allowed_proj_uuids]
+        samples = [s for s in payload.get("samples", []) if s["project_uuid"] in allowed_proj_uuids]
+        allowed_samp_uuids = local_samp_uuids | {s["uuid"] for s in samples}
+        batches = [b for b in payload.get("batches", []) if b["sample_uuid"] in allowed_samp_uuids]
+        datasets = [d for d in payload.get("datasets", []) if d["sample_uuid"] in allowed_samp_uuids]
+        allowed_ds_uuids = local_ds_uuids | {d["uuid"] for d in datasets}
+        analyses = [a for a in payload.get("analyses", []) if a["dataset_uuid"] in allowed_ds_uuids]
+        ec_cells = [c for c in payload.get("ec_cells", []) if c["sample_uuid"] in allowed_samp_uuids]
+        allowed_cell_uuids = local_cell_uuids | {c["uuid"] for c in ec_cells}
+        ec_analyses = [ea for ea in payload.get("ec_analyses", []) if ea["cell_uuid"] in allowed_cell_uuids]
+        chi_datasets = [h for h in payload.get("chi_datasets", []) if h["sample_uuid"] in allowed_samp_uuids]
+        presets = [pr for pr in payload.get("analysis_presets", []) if pr["project_uuid"] in allowed_proj_uuids]
+        profiles = [mp for mp in payload.get("material_profiles", []) if mp["project_uuid"] in allowed_proj_uuids]
         return {
             "projects": projects,
             "samples": samples,
@@ -449,7 +555,7 @@ class SyncManager:
         return None
 
     def _filter_analysis_conflicts(
-        self, payload: dict[str, Any], remote_device: str
+        self, payload: dict[str, Any], remote_device: str, *, strict_lww: bool = False
     ) -> tuple[dict[str, Any], int]:
         """拦截双端同时修改同一分析/拟合结果的冲突，不静默覆盖。"""
         out = dict(payload)
@@ -468,6 +574,11 @@ class SyncManager:
                         (ds_row["id"],),
                     )
             if local is not None and int(local["dirty"]) == 1:
+                if strict_lww:
+                    in_key = (parse_ts(a.get("updated_at")), int(a.get("sync_rev", 0)))
+                    cur_key = (parse_ts(local["updated_at"]), int(local["sync_rev"]))
+                    if in_key <= cur_key:
+                        continue
                 local_snap = serialize_analysis_snapshot(self.db, local)
                 if analysis_content_hash(local_snap) != analysis_content_hash(a):
                     ds_meta = self.db.query_one(
@@ -495,6 +606,11 @@ class SyncManager:
                 and int(local_h["dirty"]) == 1
                 and (local_h["fit_json"] or "") != (h.get("fit_json") or "")
             ):
+                if strict_lww:
+                    in_key = (parse_ts(h.get("updated_at")), int(h.get("sync_rev", 0)))
+                    cur_key = (parse_ts(local_h["updated_at"]), int(local_h["sync_rev"]))
+                    if in_key <= cur_key:
+                        continue
                 title = f"{h['name']}（CHI 拟合）"
                 self._record_conflict(
                     "chi_datasets",
@@ -520,6 +636,11 @@ class SyncManager:
                     or local_ea["result_json"] != ea.get("result_json", "{}")
                 )
             ):
+                if strict_lww:
+                    in_key = (parse_ts(ea.get("updated_at")), int(ea.get("sync_rev", 0)))
+                    cur_key = (parse_ts(local_ea["updated_at"]), int(local_ea["sync_rev"]))
+                    if in_key <= cur_key:
+                        continue
                 self._record_conflict(
                     "ec_analyses",
                     ea["uuid"],
@@ -565,73 +686,107 @@ class SyncManager:
                 (entity_type, entity_uuid, title, local_json, remote_json, remote_device),
             )
 
-    def _apply_remote_tombstones(self, tombstones: list[dict[str, Any]]) -> list[str]:
+    def _apply_remote_tombstones(self, tombstones: list[dict[str, Any]]) -> tuple[list[str], int]:
         removed_paths: list[str] = []
+        deleted_count = 0
         for tomb in tombstones:
             etype = tomb.get("entity_type")
             euuid = tomb.get("entity_uuid")
             if not etype or not euuid:
                 continue
+            tomb_ts = parse_ts(tomb.get("deleted_at"))
             if etype == "projects":
                 row = self.db.query_one("SELECT id, dirty, updated_at FROM projects WHERE uuid = ?", (euuid,))
-                if row and not (int(row["dirty"]) == 1 and parse_ts(row["updated_at"]) > parse_ts(tomb.get("deleted_at"))):
+                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
                     removed_paths.extend(self.db.purge_project(row["id"], record_tombstone=False))
+                    deleted_count += 1
             elif etype == "samples":
                 row = self.db.query_one("SELECT id, dirty, updated_at FROM samples WHERE uuid = ?", (euuid,))
-                if row and not (int(row["dirty"]) == 1 and parse_ts(row["updated_at"]) > parse_ts(tomb.get("deleted_at"))):
+                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
                     removed_paths.extend(self.db.purge_sample(row["id"], record_tombstone=False))
+                    deleted_count += 1
             elif etype == "batches":
-                row = self.db.query_one("SELECT id FROM batches WHERE uuid = ?", (euuid,))
-                if row:
+                row = self.db.query_one("SELECT id, updated_at FROM batches WHERE uuid = ?", (euuid,))
+                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
                     self.db.execute("UPDATE datasets SET batch_id = NULL WHERE batch_id = ?", (row["id"],))
                     self.db.purge_batch(row["id"], record_tombstone=False)
+                    deleted_count += 1
             elif etype == "datasets":
                 row = self.db.query_one("SELECT id, dirty, updated_at FROM datasets WHERE uuid = ?", (euuid,))
-                if row and not (int(row["dirty"]) == 1 and parse_ts(row["updated_at"]) > parse_ts(tomb.get("deleted_at"))):
+                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
                     p = self.db.purge_dataset(row["id"], record_tombstone=False)
                     if p:
                         removed_paths.append(p)
+                    deleted_count += 1
             elif etype == "ec_cells":
                 row = self.db.query_one("SELECT id, dirty, updated_at FROM ec_cells WHERE uuid = ?", (euuid,))
-                if row and not (int(row["dirty"]) == 1 and parse_ts(row["updated_at"]) > parse_ts(tomb.get("deleted_at"))):
+                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
                     removed_paths.extend(self.db.purge_ec_cell(row["id"], record_tombstone=False))
+                    deleted_count += 1
             elif etype == "chi_datasets":
                 row = self.db.query_one("SELECT id, dirty, updated_at FROM chi_datasets WHERE uuid = ?", (euuid,))
-                if row and not (int(row["dirty"]) == 1 and parse_ts(row["updated_at"]) > parse_ts(tomb.get("deleted_at"))):
+                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
                     removed_paths.extend(self.db.purge_chi_dataset(row["id"], record_tombstone=False))
+                    deleted_count += 1
             elif etype == "analysis_presets":
-                self.db.execute("DELETE FROM analysis_presets WHERE uuid = ?", (euuid,))
+                cur = self.db.execute("DELETE FROM analysis_presets WHERE uuid = ?", (euuid,))
+                if cur.rowcount:
+                    deleted_count += 1
             elif etype == "material_profiles":
-                self.db.execute("DELETE FROM material_profiles WHERE uuid = ?", (euuid,))
+                cur = self.db.execute("DELETE FROM material_profiles WHERE uuid = ?", (euuid,))
+                if cur.rowcount:
+                    deleted_count += 1
         for rel in removed_paths:
             self.store.remove_stored(rel)
-        return removed_paths
+        return removed_paths, deleted_count
 
     def _pull_pending(
         self,
         remote: RemoteStore,
         task: SyncTask,
         selected_projects: set[str],
+        *,
+        full_resync: bool = False,
     ) -> dict[str, int]:
         device_id = self.db.get_device_id()
-        last_seq = int(self.db.get_meta("last_remote_seq") or 0)
+        orig_last_seq = int(self.db.get_meta("last_remote_seq") or 0)
+        saved_filter_ver = int(self.db.get_meta("sync_filter_version") or 0)
+        need_replay = (
+            full_resync
+            or (self.db.get_meta("need_replay") == "1")
+            or (saved_filter_ver < _SYNC_FILTER_VERSION and bool(selected_projects) and orig_last_seq > 0)
+        )
+        last_seq = 0 if need_replay else orig_last_seq
+        replay_cutoff_seq = orig_last_seq if need_replay else 0
+
         ops = self._list_remote_ops(remote)
-        pulled_stats = {"ops": 0, "datasets": 0, "ec_cells": 0, "chi_datasets": 0, "conflicts": 0}
+        pulled_stats = {
+            "ops": 0,
+            "datasets": 0,
+            "ec_cells": 0,
+            "chi_datasets": 0,
+            "updated": 0,
+            "deleted": 0,
+            "conflicts": 0,
+        }
 
         with TemporaryDirectory(prefix=".xrd-sync-", dir=self.store.root / "cache") as tmp:
             tmp_dir = Path(tmp)
-            # 初次加入且已有基线快照时，先拉最新 base 再追增量 ops
+            # 初次加入或安全重放且已有基线快照时，先拉最新 base 再追增量 ops
             if last_seq == 0:
                 base = self._latest_base_snapshot(remote)
                 if base is not None:
                     base_seq, base_key = base
+                    is_replay_base = need_replay and base_seq <= replay_cutoff_seq
                     task.phase = f"拉取基线快照 #{base_seq}"
                     raw_gz = remote.get_bytes(base_key, allow_missing=True)
                     if raw_gz is not None:
                         snap = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
                         filtered = self._filter_by_selected_projects(snap, selected_projects)
                         blob_map = self._download_needed_blobs(remote, filtered, tmp_dir, task)
-                        filtered, c_cnt = self._filter_analysis_conflicts(filtered, "snapshot")
+                        filtered, c_cnt = self._filter_analysis_conflicts(
+                            filtered, "snapshot", strict_lww=is_replay_base
+                        )
                         pulled_stats["conflicts"] += c_cnt
                         res = apply_serialized_payload(
                             self.db,
@@ -639,56 +794,83 @@ class SyncManager:
                             filtered,
                             blob_resolver=lambda sha: blob_map.get(sha),
                             mark_dirty=False,
+                            strict_lww=is_replay_base,
                         )
                         pulled_stats["datasets"] += res["datasets"]
                         pulled_stats["ec_cells"] += res["ec_cells"]
                         pulled_stats["chi_datasets"] += res["chi_datasets"]
+                        pulled_stats["updated"] += res["updated"] + res["projects"] + res["samples"]
                         last_seq = base_seq
-                        self.db.set_meta("last_remote_seq", str(last_seq))
+                        self.db.set_meta("last_remote_seq", str(max(orig_last_seq, last_seq)))
 
             pending_ops = [op for op in ops if op[0] > last_seq]
-            if not pending_ops:
-                return pulled_stats
-
-            task.phase = f"拉取远端变更（{len(pending_ops)} 批）"
-            task.total = len(pending_ops)
-            for idx, (seq, op_dev, key) in enumerate(pending_ops):
-                if task.cancel.is_set():
-                    raise SyncError("同步已取消")
-                if op_dev == device_id:
+            if pending_ops:
+                task.phase = (
+                    f"校验并补拉历史变更（{len(pending_ops)} 批）"
+                    if need_replay
+                    else f"拉取远端变更（{len(pending_ops)} 批）"
+                )
+                task.total = len(pending_ops)
+                for idx, (seq, op_dev, key) in enumerate(pending_ops):
+                    if task.cancel.is_set():
+                        raise SyncError("同步已取消")
+                    if op_dev == device_id:
+                        last_seq = seq
+                        self.db.set_meta("last_remote_seq", str(max(orig_last_seq, last_seq)))
+                        task.done = idx + 1
+                        continue
+                    is_replay_op = need_replay and seq <= replay_cutoff_seq
+                    raw_gz = remote.get_bytes(key, allow_missing=False)
+                    op_data = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
+                    upserts = self._filter_by_selected_projects(
+                        op_data.get("upserts") or {}, selected_projects
+                    )
+                    blob_map = self._download_needed_blobs(remote, upserts, tmp_dir, task)
+                    upserts, c_cnt = self._filter_analysis_conflicts(
+                        upserts, op_dev, strict_lww=is_replay_op
+                    )
+                    pulled_stats["conflicts"] += c_cnt
+                    res = apply_serialized_payload(
+                        self.db,
+                        self.store,
+                        upserts,
+                        blob_resolver=lambda sha, bm=blob_map: bm.get(sha),
+                        mark_dirty=False,
+                        strict_lww=is_replay_op,
+                    )
+                    _, del_cnt = self._apply_remote_tombstones(op_data.get("tombstones") or [])
+                    applied_any = (
+                        res["projects"]
+                        + res["samples"]
+                        + res["datasets"]
+                        + res["ec_cells"]
+                        + res["chi_datasets"]
+                        + res["updated"]
+                        + del_cnt
+                    ) > 0
+                    if applied_any or (not is_replay_op and (any(upserts.values()) or bool(op_data.get("tombstones")))):
+                        pulled_stats["ops"] += 1
+                    pulled_stats["datasets"] += res["datasets"]
+                    pulled_stats["ec_cells"] += res["ec_cells"]
+                    pulled_stats["chi_datasets"] += res["chi_datasets"]
+                    pulled_stats["updated"] += res["updated"] + res["projects"] + res["samples"]
+                    pulled_stats["deleted"] += del_cnt
                     last_seq = seq
-                    self.db.set_meta("last_remote_seq", str(last_seq))
+                    self.db.set_meta("last_remote_seq", str(max(orig_last_seq, last_seq)))
                     task.done = idx + 1
-                    continue
-                raw_gz = remote.get_bytes(key, allow_missing=False)
-                op_data = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
-                upserts = self._filter_by_selected_projects(
-                    op_data.get("upserts") or {}, selected_projects
-                )
-                blob_map = self._download_needed_blobs(remote, upserts, tmp_dir, task)
-                upserts, c_cnt = self._filter_analysis_conflicts(upserts, op_dev)
-                pulled_stats["conflicts"] += c_cnt
-                res = apply_serialized_payload(
-                    self.db,
-                    self.store,
-                    upserts,
-                    blob_resolver=lambda sha, bm=blob_map: bm.get(sha),
-                    mark_dirty=False,
-                )
-                self._apply_remote_tombstones(op_data.get("tombstones") or [])
-                pulled_stats["ops"] += 1
-                pulled_stats["datasets"] += res["datasets"]
-                pulled_stats["ec_cells"] += res["ec_cells"]
-                pulled_stats["chi_datasets"] += res["chi_datasets"]
-                last_seq = seq
-                self.db.set_meta("last_remote_seq", str(last_seq))
-                task.done = idx + 1
+
+        if saved_filter_ver < _SYNC_FILTER_VERSION:
+            self.db.set_meta("sync_filter_version", str(_SYNC_FILTER_VERSION))
+        if self.db.get_meta("need_replay") == "1":
+            self.db.set_meta("need_replay", "0")
 
         if (
             pulled_stats["ops"]
             or pulled_stats["datasets"]
             or pulled_stats["ec_cells"]
             or pulled_stats["chi_datasets"]
+            or pulled_stats["updated"]
+            or pulled_stats["deleted"]
         ) and self._on_mutated:
             self._on_mutated()
         return pulled_stats
@@ -698,6 +880,11 @@ class SyncManager:
     ) -> tuple[dict[str, Any], list[dict[str, str]], list[tuple[str, list[int]]], list[int]]:
         """收集本地所有 dirty=1 的待推送记录（含其完整分析快照）和未同步墓碑。"""
         marked_ids: list[tuple[str, list[int]]] = []
+        conflicted: dict[str, set[str]] = {}
+        for row in self.db.query_all(
+            "SELECT entity_type, entity_uuid FROM sync_conflicts WHERE resolved_at IS NULL"
+        ):
+            conflicted.setdefault(row["entity_type"], set()).add(row["entity_uuid"])
 
         # 按项目范围筛选（如果用户勾选了部分项目同步）
         def _proj_filter(project_id: int) -> bool:
@@ -771,7 +958,11 @@ class SyncManager:
                    WHERE a.id = ?""",
                 (aid,),
             )
-            if arow and _proj_filter(arow["project_id"]):
+            if (
+                arow
+                and _proj_filter(arow["project_id"])
+                and arow["uuid"] not in conflicted.get("analyses", set())
+            ):
                 analyses_out.append(serialize_analysis_snapshot(self.db, arow))
                 analysis_ids_to_clear.append(aid)
                 peak_ids_to_clear.extend(
@@ -797,7 +988,7 @@ class SyncManager:
                    JOIN samples s ON s.id = c.sample_id
                    WHERE ea.dirty = 1"""
             )
-            if _proj_filter(r["project_id"])
+            if _proj_filter(r["project_id"]) and r["uuid"] not in conflicted.get("ec_analyses", set())
         ]
         chi_datasets = [
             r for r in self.db.query_all(
@@ -805,7 +996,7 @@ class SyncManager:
                    FROM chi_datasets h JOIN samples s ON s.id = h.sample_id
                    WHERE h.sample_id IS NOT NULL AND h.dirty = 1"""
             )
-            if _proj_filter(r["project_id"])
+            if _proj_filter(r["project_id"]) and r["uuid"] not in conflicted.get("chi_datasets", set())
         ]
 
         tombstones = self.db.query_all(
@@ -956,16 +1147,26 @@ class SyncManager:
         ]
         return {"upserts": payload, "tombstones": tomb_out}, list(blobs_by_hash.values()), marked_ids, tomb_ids
 
-    def _run_sync(self, task: SyncTask, cfg: RemoteConfig, direction: str) -> None:
+    def _run_sync(
+        self, task: SyncTask, cfg: RemoteConfig, direction: str, full_resync: bool = False
+    ) -> None:
         try:
             remote = create_remote(cfg)
             selected_projects = set(self._raw_config().get("selectedProjectUuids") or [])
             task.phase = "检查远端仓库"
             self._ensure_repo(remote)
 
-            pulled = {"ops": 0, "datasets": 0, "ec_cells": 0, "chi_datasets": 0, "conflicts": 0}
+            pulled = {
+                "ops": 0,
+                "datasets": 0,
+                "ec_cells": 0,
+                "chi_datasets": 0,
+                "updated": 0,
+                "deleted": 0,
+                "conflicts": 0,
+            }
             if direction in ("both", "pull"):
-                pulled = self._pull_pending(remote, task, selected_projects)
+                pulled = self._pull_pending(remote, task, selected_projects, full_resync=full_resync)
 
             pushed = {"blobs": 0, "opSeq": None}
             if direction in ("both", "push"):
@@ -1000,53 +1201,62 @@ class SyncManager:
                                 pulled[k] += extra[k]
                             # 冲突项不强制覆盖远端
                             op_body, _, marked_ids, tomb_ids = self._collect_dirty_payload(selected_projects)
+                            if not any(op_body["upserts"].values()) and not op_body["tombstones"]:
+                                continue_push = False
+                            else:
+                                continue_push = True
+                        else:
+                            continue_push = True
 
-                        max_seq = max((op[0] for op in self._list_remote_ops(remote)), default=0)
-                        next_seq = max_seq + 1
-                        op_payload = {
-                            "seq": next_seq,
-                            "device_id": device_id,
-                            "created_at": utc_now_iso(),
-                            **op_body,
-                        }
-                        compressed = gzip.compress(
-                            json.dumps(op_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                        )
-                        remote.put_bytes(
-                            f"ops/{next_seq:08d}_{device_id}.json.gz",
-                            compressed,
-                            content_type="application/gzip",
-                        )
-                        task.bytes_transferred += len(compressed)
-                        pushed["opSeq"] = next_seq
-
-                        with self.db.transaction() as conn:
-                            for table, id_list in marked_ids:
-                                if not id_list:
-                                    continue
-                                ph = ",".join("?" for _ in id_list)
-                                conn.execute(
-                                    f"UPDATE {table} SET dirty = 0 WHERE id IN ({ph})",
-                                    tuple(id_list),
-                                )
-                            if tomb_ids:
-                                tph = ",".join("?" for _ in tomb_ids)
-                                conn.execute(
-                                    f"UPDATE sync_tombstones SET synced = 1 WHERE id IN ({tph})",
-                                    tuple(tomb_ids),
-                                )
-                        self.db.set_meta("last_remote_seq", str(next_seq))
-
-                        if next_seq % _COMPACT_EVERY_OPS == 0 and not selected_projects:
-                            snap, _ = snapshot_library(self.db, scope="library", include_trash=True)
-                            snap_gz = gzip.compress(
-                                json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                        if not continue_push:
+                            pass
+                        else:
+                            max_seq = max((op[0] for op in self._list_remote_ops(remote)), default=0)
+                            next_seq = max_seq + 1
+                            op_payload = {
+                                "seq": next_seq,
+                                "device_id": device_id,
+                                "created_at": utc_now_iso(),
+                                **op_body,
+                            }
+                            compressed = gzip.compress(
+                                json.dumps(op_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                             )
                             remote.put_bytes(
-                                f"manifests/base_{next_seq:08d}.json.gz",
-                                snap_gz,
+                                f"ops/{next_seq:08d}_{device_id}.json.gz",
+                                compressed,
                                 content_type="application/gzip",
                             )
+                            task.bytes_transferred += len(compressed)
+                            pushed["opSeq"] = next_seq
+
+                            with self.db.transaction() as conn:
+                                for table, id_list in marked_ids:
+                                    if not id_list:
+                                        continue
+                                    ph = ",".join("?" for _ in id_list)
+                                    conn.execute(
+                                        f"UPDATE {table} SET dirty = 0 WHERE id IN ({ph})",
+                                        tuple(id_list),
+                                    )
+                                if tomb_ids:
+                                    tph = ",".join("?" for _ in tomb_ids)
+                                    conn.execute(
+                                        f"UPDATE sync_tombstones SET synced = 1 WHERE id IN ({tph})",
+                                        tuple(tomb_ids),
+                                    )
+                            self.db.set_meta("last_remote_seq", str(next_seq))
+
+                            if next_seq % _COMPACT_EVERY_OPS == 0 and not selected_projects:
+                                snap, _ = snapshot_library(self.db, scope="library", include_trash=True)
+                                snap_gz = gzip.compress(
+                                    json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                                )
+                                remote.put_bytes(
+                                    f"manifests/base_{next_seq:08d}.json.gz",
+                                    snap_gz,
+                                    content_type="application/gzip",
+                                )
                     finally:
                         self._release_lock(remote, device_id)
 
@@ -1125,6 +1335,7 @@ class SyncManager:
                     payload,
                     blob_resolver=lambda sha: self._find_local_blob(sha),
                     mark_dirty=False,
+                    duplicate_policy="overwrite_analysis",
                 )
             if self._on_mutated:
                 self._on_mutated()

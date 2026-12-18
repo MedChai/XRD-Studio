@@ -116,6 +116,35 @@ export interface CexComparison extends CexCycle {
   startTime: string;
 }
 
+export type CexCompareMode = "cycling" | "voltageCapacity";
+export type CexCyclingMetric =
+  | "specificDischarge"
+  | "specificCharge"
+  | "retention"
+  | "efficiency"
+  | "discharge"
+  | "charge";
+
+export interface CexCyclingSummaryRow {
+  id: string;
+  filename: string;
+  name: string;
+  channel: string;
+  totalCycles: number;
+  massMg: number | null;
+  baseCycle: number | null;
+  autoBaseCycle: number | null;
+  baseReason: string;
+  ice: number | null;
+  baseSqDischarge: number | null;
+  baseQDischarge: number | null;
+  endCycle: number | null;
+  endSqDischarge: number | null;
+  endQDischarge: number | null;
+  retention: number | null;
+  meanEfficiency: number | null;
+}
+
 export interface CexLocation {
   cycle: number | null;
   step: CexStep | null;

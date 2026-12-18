@@ -60,11 +60,13 @@ test("CEX peak metrics use absolute discharge capacity and keep clipped windows 
 
 test("dataset menu locates the project copy and the original independently", () => {
   const calls = [];
-  const store = (pick) => pick({ compareCurves: [] });
+  const store = (pick) => pick({ compareCurves: [], items: [] });
   const { RowMenuItems } = loadSource("features/library/TrashDialog.tsx", {
     "../../components/controls": {}, "../../components/cn": { cn: () => "" },
     "../../i18n": { t: { trash: {}, library: { revealStored: "定位项目副本", revealSource: "定位原始文件" } } },
     "../../stores": { useUiStore: store, usePlotStore: store, useProjectStore: store },
+    "../echem/open": { showXrdCompareWorkspace: () => {} },
+    "../compare/xrdCompareStore": { useXrdCompareStore: store },
     "../../services/engine": { revealInExplorer: async (...args) => {
       calls.push(args);
       return { ok: true, mode: "reveal" };

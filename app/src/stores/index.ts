@@ -238,6 +238,8 @@ interface SelectionState {
   chiId: number | null;
   /** 电化学工作区是否显示。蓝电与辰华共用一个工作区,名字沿用 cexActive。 */
   cexActive: boolean;
+  /** XRD 叠加/堆叠对比工作区是否显示。与 cexActive 互斥。 */
+  xrdCompareActive: boolean;
   /** 工作区当前显示的文档类型。离开工作区时保留,返回时据此恢复。 */
   ecDocKind: "cex" | "chi";
   /** "ds:<id>" 形式的曲线显隐集合;null 表示全选 */
@@ -246,6 +248,7 @@ interface SelectionState {
   selectedPeakIndex: number | null;
   /** 传 null 表示清空选择(数据集被删除时) */
   selectDataset: (sampleId: number | null, datasetId: number | null) => void;
+  selectXrdCompare: () => void;
   selectCex: (sampleId?: number | null, cellId?: number | null) => void;
   selectChi: (sampleId?: number | null, chiId?: number | null) => void;
   toggleCurve: (key: string) => void;
@@ -258,6 +261,7 @@ export const useSelectionStore = create<SelectionState>((set) => ({
   cellId: null,
   chiId: null,
   cexActive: false,
+  xrdCompareActive: false,
   ecDocKind: "cex",
   hiddenCurves: null,
   selectedPeakIndex: null,
@@ -274,17 +278,31 @@ export const useSelectionStore = create<SelectionState>((set) => ({
             .samples.find((s) => s.datasets.some((d) => d.id === datasetId))
             ?.id ?? null;
       }
-      return { sampleId: sid, datasetId, selectedPeakIndex: null, cellId: null, chiId: null, cexActive: false };
+      return {
+        sampleId: sid,
+        datasetId,
+        selectedPeakIndex: null,
+        cellId: null,
+        chiId: null,
+        cexActive: false,
+        xrdCompareActive: false,
+      };
+    }),
+  selectXrdCompare: () =>
+    set({
+      cexActive: false,
+      xrdCompareActive: true,
+      selectedPeakIndex: null,
     }),
   selectCex: (sampleId = null, cellId = null) =>
     set({
       sampleId, cellId, chiId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
-      cexActive: true, ecDocKind: "cex",
+      cexActive: true, xrdCompareActive: false, ecDocKind: "cex",
     }),
   selectChi: (sampleId = null, chiId = null) =>
     set({
       sampleId, chiId, cellId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
-      cexActive: true, ecDocKind: "chi",
+      cexActive: true, xrdCompareActive: false, ecDocKind: "chi",
     }),
   toggleCurve: (key) =>
     set((s) => {
@@ -1057,15 +1075,22 @@ interface SyncStoreState {
   syncing: boolean;
   refreshState: () => Promise<void>;
   refreshConflicts: () => Promise<void>;
-  startSync: (silent?: boolean) => Promise<void>;
+  startSync: (silent?: boolean, options?: { fullResync?: boolean }) => Promise<void>;
   cancelSync: () => Promise<void>;
   resolveConflict: (id: number, choice: "local" | "remote") => Promise<void>;
 }
 
 let syncPollTimer: number | null = null;
 
-async function afterRemoteLibraryMutated(pulledDatasets: number, pulledEc: number, pulledChi: number) {
-  if (pulledDatasets > 0 || pulledEc > 0 || pulledChi > 0) {
+async function afterRemoteLibraryMutated(pulled?: SyncTaskStatus["result"]["pulled"]) {
+  const changed =
+    (pulled?.ops ?? 0) > 0 ||
+    (pulled?.datasets ?? 0) > 0 ||
+    (pulled?.ec_cells ?? 0) > 0 ||
+    (pulled?.chi_datasets ?? 0) > 0 ||
+    (pulled?.updated ?? 0) > 0 ||
+    (pulled?.deleted ?? 0) > 0;
+  if (changed) {
     await useProjectStore.getState().load();
     await useProjectStore.getState().loadTrash();
     useEcLibraryStore.getState().invalidate();
@@ -1096,10 +1121,13 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
     const r = await engineCommand<{ conflicts: SyncConflictItem[] }>("sync.conflicts_list");
     if (r.ok) set({ conflicts: r.data.conflicts });
   },
-  startSync: async (silent = false) => {
+  startSync: async (silent = false, options) => {
     if (get().syncing) return;
     set({ syncing: true });
-    const startRes = await engineCommand<{ taskId: string }>("sync.start");
+    const startRes = await engineCommand<{ taskId: string }>(
+      "sync.start",
+      options?.fullResync ? { fullResync: true } : {},
+    );
     if (!startRes.ok) {
       set({ syncing: false });
       if (!silent) useUiStore.getState().showToast("error", startRes.error);
@@ -1124,13 +1152,14 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
       if (st.data.status === "done") {
         const p = st.data.result.pulled;
         const pushedOps = st.data.result.pushed?.opSeq != null ? 1 : 0;
-        const pulledCount = (p?.datasets ?? 0) + (p?.ec_cells ?? 0) + (p?.chi_datasets ?? 0);
-        await afterRemoteLibraryMutated(p?.datasets ?? 0, p?.ec_cells ?? 0, p?.chi_datasets ?? 0);
+        const pulledFiles = (p?.datasets ?? 0) + (p?.ec_cells ?? 0) + (p?.chi_datasets ?? 0);
+        const pulledChanges = (p?.updated ?? 0) + (p?.deleted ?? 0) || (p?.ops ?? 0);
+        await afterRemoteLibraryMutated(p);
         if ((p?.conflicts ?? 0) > 0) {
           useUiStore.getState().showToast("error", t.sync.conflictCount(p?.conflicts ?? 0));
           useUiStore.getState().setSyncModalOpen(true);
         } else if (!silent) {
-          useUiStore.getState().showToast("success", t.sync.syncDone(pulledCount, pushedOps));
+          useUiStore.getState().showToast("success", t.sync.syncDone(pulledFiles, pulledChanges, pushedOps));
         }
       } else if (st.data.status === "error" && !silent) {
         useUiStore.getState().showToast("error", st.data.error || "同步失败");

@@ -22,6 +22,7 @@ import { PeakDrawer } from "./features/peaks/PeakDrawer";
 import { Inspector } from "./features/processing/Inspector";
 import { ImportSheet } from "./features/import/ImportSheet";
 import { CexWorkspace } from "./features/echem/cex/CexWorkspace";
+import { XrdCompareWorkspace } from "./features/compare/XrdCompareWorkspace";
 import { EcArchiveDialog } from "./features/echem/EcArchiveDialog";
 import { chooseEcFiles, routeDroppedPaths } from "./features/echem/open";
 import { CommandPalette } from "./features/settings/CommandPalette";
@@ -50,6 +51,7 @@ export default function App() {
   const curve = useAnalysisStore((s) => s.curve);
   const loadedDatasetId = useAnalysisStore((s) => s.loadedDatasetId);
   const cexActive = useSelectionStore((s) => s.cexActive);
+  const xrdCompareActive = useSelectionStore((s) => s.xrdCompareActive);
   const trendOpen = useUiStore((s) => s.trendOpen);
   const setTrendOpen = useUiStore((s) => s.setTrendOpen);
   const [dragging, setDragging] = useState(false);
@@ -168,7 +170,11 @@ export default function App() {
         <Separator className="pane-divider" aria-label="调整左侧列表宽度" title="拖动调整左侧列表宽度" />
         <Panel id="work-area" className="flex min-h-0">
           <main className="relative flex min-w-0 flex-1 flex-col">
-            {cexActive ? <CexWorkspace /> : (
+            {cexActive ? (
+              <CexWorkspace />
+            ) : xrdCompareActive ? (
+              <XrdCompareWorkspace />
+            ) : (
               <>
                 <PlotHeader />
                 <div className="relative min-h-0 flex-1">
@@ -180,7 +186,7 @@ export default function App() {
             )}
             {dragging && <DropOverlay />}
           </main>
-          {!cexActive && <Inspector />}
+          {!cexActive && !xrdCompareActive && <Inspector />}
         </Panel>
       </Group>
       <StatusBar />

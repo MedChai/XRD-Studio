@@ -22,6 +22,8 @@ export interface EcExportDialogProps {
   xName: string;
   y1Name: string;
   y2Name?: string;
+  y1Scale?: "value" | "log";
+  formatY1?: (value: number) => string;
   y2Percent?: boolean;
   formatX?: (value: number) => string;
   xMinInterval?: number;
@@ -41,6 +43,8 @@ export function EcExportDialog(props: EcExportDialogProps) {
     xName: props.xName,
     y1Name: props.y1Name,
     y2Name: props.y2Name,
+    y1Scale: props.y1Scale,
+    formatY1: props.formatY1,
     y2Percent: props.y2Percent,
     formatX: props.formatX,
     xMinInterval: props.xMinInterval,
@@ -71,7 +75,11 @@ export function EcExportDialog(props: EcExportDialogProps) {
             kind: item.kind,
           })),
           x: { name: snapshot.xName, formatter: snapshot.formatX, minInterval: snapshot.xMinInterval },
-          y: { name: snapshot.y1Name },
+          y: {
+            name: snapshot.y1Name,
+            type: snapshot.y1Scale,
+            formatter: snapshot.y1Scale === "log" ? undefined : snapshot.formatY1,
+          },
           y2: snapshot.y2Name
             ? {
                 name: snapshot.y2Name,

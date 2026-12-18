@@ -35,7 +35,7 @@ const PRINT_SERIES_COLORS = [
 ];
 
 const INK = "#111111";
-const LANE = 55;
+const LANE = 115;
 
 /** pt → 96 dpi 下的 px。ECharts 的所有字号都按 px 接收。 */
 const pt = (value: number) => (value * 96) / 72;
@@ -163,6 +163,7 @@ function ecLegendBand(names: string[], family: string, showSingle: boolean, widt
 export interface FigureCompare {
   name: string;
   curve: CurvePayload;
+  color?: string;
 }
 
 export interface XrdFigureInput {
@@ -177,6 +178,35 @@ export interface XrdFigureInput {
   /** 采集轴(2θ)窗口;null = 全部数据。 */
   range: [number, number] | null;
   title: string;
+  stackSpacing?: number;
+}
+
+export interface XrdCompareCurveInput {
+  id: string;
+  name: string;
+  color: string;
+  curve: CurvePayload;
+  peaks?: PeakResult[];
+  scale?: number;
+}
+
+export interface XrdCompareFigureInput {
+  /** 从上到下排列的曲线列表（堆叠模式下索引 0 位于最上方）。 */
+  curves: XrdCompareCurveInput[];
+  mode: "stacked" | "overlay";
+  normalizeMode: "zero100" | "max100" | "raw";
+  stackSpacing: number;
+  lineWidthPt?: number;
+  view: XDisplay;
+  font: FigureFont;
+  size: FigureSize;
+  /** 显示坐标窗口（与当前 view 一致）; null = 全部数据。 */
+  range: [number, number] | null;
+  title: string;
+  peakSourceId?: string | null;
+  peaksHklOnly?: boolean;
+  showGuideLines?: boolean;
+  legendPlacement?: "inside" | "top";
 }
 
 /** 布局使用出版画布的逻辑像素，与预览缩放、设备 DPI 和 PNG 输出倍率无关。 */
@@ -184,6 +214,8 @@ export interface FigureLayout {
   legend?: { x: number; y: number; scale: number; width?: number };
   legendHidden?: boolean;
   legendExcluded?: string[];
+  /** 按图例项 id 覆盖显示名称（所有出版图通用）。 */
+  legendLabels?: Record<string, string>;
   peaks?: Record<string, { x: number; y: number }>;
 }
 
@@ -239,7 +271,7 @@ function niceStep(span: number): number {
 }
 
 export function buildXrdFigure(input: XrdFigureInput): BuiltFigure {
-  const { curve, peaks, compare, mode, view, font, size, showPeaks, range, title } = input;
+  const { curve, peaks, compare, mode, view, font, size, showPeaks, range, title, stackSpacing } = input;
   const { width, height, widthMm, heightMm } = FIGURE_SIZES[size];
   const family = FIGURE_FONT_STACKS[font];
   const page = figurePage(title, family, width);
@@ -247,7 +279,8 @@ export function buildXrdFigure(input: XrdFigureInput): BuiltFigure {
   const mainName = xrdPublicationName(title, "Main Pattern");
   // 用独立的系列键区分同名谱，图例仍显示用户原来的名称。
   const compareNames = compare.map((_, index) => `compare-${index}`);
-  const legend = figureLegend(["spectrum", ...compareNames], family);
+  const legendOrder = mode === "stacked" ? ["spectrum", ...[...compareNames].reverse()] : ["spectrum", ...compareNames];
+  const legend = figureLegend(legendOrder, family);
   if (legend) {
     const displayNames = new Map(compareNames.map((name, index) => [
       name, xrdPublicationName(compare[index].name, `Reference ${index + 1}`),
@@ -255,7 +288,7 @@ export function buildXrdFigure(input: XrdFigureInput): BuiltFigure {
     displayNames.set("spectrum", mainName);
     legend.formatter = (name) => displayNames.get(name) ?? name;
   }
-  const lane = mode === "stacked" ? LANE : 0;
+  const lane = mode === "stacked" ? (stackSpacing ?? LANE) : 0;
   const mainShift = compare.length * lane;
 
   // 横轴范围:默认取所有曲线的并集,保证对比曲线不会被裁掉。
@@ -311,7 +344,7 @@ export function buildXrdFigure(input: XrdFigureInput): BuiltFigure {
       data[i] = [displayXOf(item.curve.x[i], item.curve, view), y];
       if (y > yTop) yTop = y;
     }
-    const color = PRINT_SERIES_COLORS[index % PRINT_SERIES_COLORS.length];
+    const color = isLiteralColor(item.color) ? item.color : PRINT_SERIES_COLORS[index % PRINT_SERIES_COLORS.length];
     return {
       type: "line" as const,
       name: compareNames[index],
@@ -453,6 +486,313 @@ export function buildXrdFigure(input: XrdFigureInput): BuiltFigure {
   return { option, width, height, widthMm, heightMm };
 }
 
+/** 专业 XRD 叠加/堆叠对比出版图：保留各曲线自定义顺序、颜色、归一化与堆叠间距，
+ *  并支持指定参考曲线峰标、垂直移位参考虚线与顶部/图内图例排版。 */
+export function buildXrdCompareFigure(input: XrdCompareFigureInput): BuiltFigure {
+  const {
+    curves,
+    mode,
+    normalizeMode,
+    stackSpacing,
+    lineWidthPt = 1,
+    view,
+    font,
+    size,
+    range,
+    title,
+    peakSourceId = null,
+    peaksHklOnly = false,
+    showGuideLines = false,
+    legendPlacement = "top",
+  } = input;
+  const paper = FIGURE_SIZES[size];
+  const { width, widthMm } = paper;
+  const family = FIGURE_FONT_STACKS[font];
+  const page = figurePage(title, family, width);
+  const typography = figureTypography(family);
+
+  const seriesKeys = curves.map((_, index) => `xrd-cmp-${index}`);
+  const displayNames = new Map(
+    seriesKeys.map((key, index) => {
+      const trimmed = curves[index].name.trim();
+      return [key, trimmed || `Pattern ${index + 1}`];
+    }),
+  );
+
+  const useTopLegend = legendPlacement === "top" && curves.length > 1;
+  const topBand = useTopLegend
+    ? ecLegendBand(
+        seriesKeys.map((k) => displayNames.get(k) ?? k),
+        family,
+        false,
+        width,
+        page.top,
+      )
+    : { legend: undefined, height: 0 };
+
+  let legend: echarts.LegendComponentOption | undefined;
+  if (useTopLegend && topBand.legend) {
+    const keyByLabel = new Map<string, string>();
+    // Map back to unique series keys so duplicate display names remain independent.
+    legend = {
+      ...topBand.legend,
+      data: seriesKeys.map((key, index) => {
+        const rawItem = topBand.legend?.data?.[index];
+        if (rawItem && typeof rawItem === "object") {
+          return { ...rawItem, name: key };
+        }
+        return key;
+      }),
+      formatter: (name: string) => displayNames.get(name) ?? keyByLabel.get(name) ?? name,
+    };
+  } else {
+    legend = figureLegend(seriesKeys, family);
+    if (legend) {
+      legend.formatter = (name: string) => displayNames.get(name) ?? name;
+    }
+  }
+
+  const stackExtra =
+    mode === "stacked" && curves.length > 2
+      ? (curves.length - 2) * (size === "single" ? 34 : 46)
+      : 0;
+  const legendExtra = Math.max(0, Math.ceil(topBand.height - paper.height / 4));
+  const height = paper.height + stackExtra + legendExtra;
+  const heightMm = (height * 25.4) / 96;
+  const plotTop = page.top + topBand.height;
+
+  // 横轴范围：默认取全部曲线显示坐标的并集。
+  let xMin = Infinity;
+  let xMax = -Infinity;
+  for (const item of curves) {
+    if (!item.curve.x.length) continue;
+    const span = orderedRange(
+      displayXOf(item.curve.x[0], item.curve, view),
+      displayXOf(item.curve.x[item.curve.x.length - 1], item.curve, view),
+    );
+    if (!span) continue;
+    xMin = Math.min(xMin, span[0]);
+    xMax = Math.max(xMax, span[1]);
+  }
+  if (range) {
+    const span = orderedRange(range[0], range[1]);
+    if (span) {
+      xMin = span[0];
+      xMax = span[1];
+    }
+  }
+  if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMin === xMax) {
+    xMin = 0;
+    xMax = 1;
+  }
+  const tickStep = niceStep(xMax - xMin);
+  const showMinLabel =
+    tickStep <= 0 || Math.abs(xMin / tickStep - Math.round(xMin / tickStep)) < 1e-9;
+
+  // 原始比例模式下先求全局最大值，保证曲线相对强度真实且堆叠间距仍按 0–100 尺度生效。
+  let globalMax = 0;
+  if (normalizeMode === "raw") {
+    for (const item of curves) {
+      for (let i = 0; i < item.curve.y.length; i += 1) {
+        if (item.curve.y[i] > globalMax) globalMax = item.curve.y[i];
+      }
+    }
+  }
+  if (!(globalMax > 0)) globalMax = 1;
+
+  const lane = mode === "stacked" ? Math.max(20, stackSpacing) : 0;
+  let yMin = 0;
+  let yTop = 0;
+
+  // 计算每条曲线的归一化参数与堆叠偏移（curves[0] 在最上方，curves[N-1] 在最下方）。
+  const curveNorms = curves.map((item, index) => {
+    const { y } = item.curve;
+    let ownMin = Infinity;
+    let ownMax = -Infinity;
+    for (let i = 0; i < y.length; i += 1) {
+      if (y[i] < ownMin) ownMin = y[i];
+      if (y[i] > ownMax) ownMax = y[i];
+    }
+    if (!Number.isFinite(ownMin)) ownMin = 0;
+    if (!Number.isFinite(ownMax)) ownMax = 1;
+    const shift = (curves.length - 1 - index) * lane;
+    const scale = item.scale != null && Number.isFinite(item.scale) && item.scale > 0 ? item.scale : 1;
+    const mapY = (rawY: number) => {
+      if (normalizeMode === "zero100") {
+        const span = ownMax - ownMin || 1;
+        return ((rawY - ownMin) / span) * 100 * scale + shift;
+      }
+      if (normalizeMode === "raw") {
+        return (rawY / globalMax) * 100 * scale + shift;
+      }
+      const denom = ownMax > 0 ? ownMax : 1;
+      return (rawY / denom) * 100 * scale + shift;
+    };
+    return { shift, mapY };
+  });
+
+  const PEAK_LABEL_PX = pt(7.5);
+  const plotWidth = width - pt(54);
+  const peakCurveIdx = peakSourceId ? curves.findIndex((c) => c.id === peakSourceId) : -1;
+  let guideXList: number[] = [];
+
+  const peakLabels =
+    peakCurveIdx >= 0 && (curves[peakCurveIdx].peaks?.length ?? 0) > 0
+      ? (() => {
+          const source = curves[peakCurveIdx];
+          const norm = curveNorms[peakCurveIdx];
+          const rawPeaks = (source.peaks ?? []).filter((peak) => !peaksHklOnly || Boolean(peak.hkl));
+          const items = rawPeaks
+            .map((peak) => {
+              const displayX = displayXOf(peak.position, source.curve, view);
+              if (displayX < xMin || displayX > xMax) return null;
+              const text = peak.hkl || (view === "two_theta" ? `${peak.position.toFixed(2)}°` : `${Math.abs(displayX).toFixed(2)}`);
+              const px = xMax > xMin ? ((displayX - xMin) / (xMax - xMin)) * plotWidth : plotWidth / 2;
+              const half = (text.length * PEAK_LABEL_PX * 0.55) / 2;
+              return { peak, text, displayX, px, half };
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null);
+          guideXList = items.map((item) => item.displayX);
+          const lastRight = [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY];
+          const lift = new Map<number, number>();
+          for (const item of [...items].sort((a, b) => a.px - b.px)) {
+            const left = item.px - item.half;
+            const right = item.px + item.half;
+            let level = left < lastRight[0] + 1 ? 1 : 0;
+            if (level === 1 && left < lastRight[1] + 1) level = 0;
+            lastRight[level] = right;
+            lift.set(item.peak.index, -level * PEAK_LABEL_PX * 1.35);
+          }
+          return items.map(({ peak, text, displayX }) => ({
+            name: String(peak.index),
+            coord: [displayX, norm.mapY(peak.intensity)],
+            value: text,
+            label: {
+              fontStyle: peak.hkl_confidence === "ambiguous" ? ("italic" as const) : ("normal" as const),
+              offset: [0, lift.get(peak.index) ?? 0],
+            },
+          }));
+        })()
+      : [];
+
+  const printSeries: echarts.LineSeriesOption[] = curves.map((item, index) => {
+    const norm = curveNorms[index];
+    const data: [number, number][] = new Array(item.curve.x.length);
+    for (let i = 0; i < item.curve.x.length; i += 1) {
+      const dx = displayXOf(item.curve.x[i], item.curve, view);
+      const dy = norm.mapY(item.curve.y[i]);
+      data[i] = [dx, dy];
+      if (dx >= xMin && dx <= xMax) {
+        if (dy < yMin) yMin = dy;
+        if (dy > yTop) yTop = dy;
+      }
+    }
+    const color = isLiteralColor(item.color)
+      ? item.color
+      : index === 0
+        ? INK
+        : PRINT_SERIES_COLORS[(index - 1) % PRINT_SERIES_COLORS.length];
+    const isPeakHost = index === peakCurveIdx;
+    return {
+      type: "line",
+      name: seriesKeys[index],
+      data,
+      clip: true,
+      symbol: "none",
+      showSymbol: false,
+      silent: true,
+      itemStyle: { color },
+      lineStyle: { color, width: pt(lineWidthPt) },
+      ...(isPeakHost && peakLabels.length
+        ? {
+            markPoint: {
+              symbol: "circle",
+              symbolSize: 1,
+              itemStyle: { color: "transparent" },
+              label: {
+                show: true,
+                position: "top",
+                distance: pt(3),
+                color: INK,
+                fontFamily: family,
+                fontSize: PEAK_LABEL_PX,
+                fontWeight: "bold",
+                formatter: (params: { value?: unknown }) => String(params.value ?? ""),
+              },
+              data: peakLabels,
+            },
+          }
+        : {}),
+      ...(isPeakHost && showGuideLines && guideXList.length
+        ? {
+            markLine: {
+              silent: true,
+              symbol: ["none", "none"],
+              label: { show: false },
+              lineStyle: { color: "#888888", width: pt(0.55), type: "dashed" as const },
+              data: guideXList.map((x) => ({ xAxis: x })),
+            },
+          }
+        : {}),
+    };
+  });
+
+  if (yTop <= yMin) {
+    yMin = 0;
+    yTop = Math.max(100, (curves.length - 1) * lane + 100);
+  }
+  const topHeadroom = peakLabels.length ? Math.max((yTop - yMin) * 0.14, 24) : Math.max((yTop - yMin) * 0.08, 12);
+  const bottomPad = yMin < 0 ? yMin - (yTop - yMin) * 0.04 : 0;
+
+  const axisTick = {
+    show: true,
+    inside: true,
+    length: pt(3.5),
+    lineStyle: { color: INK, width: pt(1.1) },
+  };
+
+  const option: echarts.EChartsOption = {
+    animation: false,
+    backgroundColor: "#ffffff",
+    textStyle: { fontFamily: family },
+    grid: { ...page.grid, top: plotTop },
+    title: page.title,
+    legend,
+    xAxis: {
+      ...typography,
+      type: "value",
+      min: xMin,
+      max: xMax,
+      name: axisLabel(view),
+      nameLocation: "middle",
+      axisLine: { show: false, onZero: false },
+      axisTick,
+      axisLabel: {
+        ...typography.axisLabel,
+        showMinLabel,
+        formatter: view === "d" ? (value: number) => Math.abs(value).toFixed(2) : undefined,
+      },
+      splitLine: { show: false },
+    },
+    yAxis: {
+      ...typography,
+      id: XRD_INTENSITY_AXIS,
+      type: "value",
+      min: bottomPad,
+      max: yTop + topHeadroom,
+      name: "Intensity (a.u.)",
+      nameLocation: "middle",
+      axisLine: { show: false, onZero: false },
+      axisTick: { show: false },
+      axisLabel: { show: false },
+      splitLine: { show: false },
+    },
+    series: printSeries,
+  };
+
+  return { option, width, height, widthMm, heightMm };
+}
+
 /** 电化学出版图:与 XRD 版共用同一套白底/黑框/字号/加粗刻度,但纵轴
  *  是真实量纲,必须带数字;支持右轴(库伦效率/相位)与对数轴(EIS)。
  *
@@ -480,7 +820,25 @@ export interface EcPubAxis {
   min?: number;
   max?: number;
   minInterval?: number;
+  inverse?: boolean;
   formatter?: (value: number) => string;
+}
+
+export interface EcSplitPanelInput {
+  label: string;
+  series: EcPubSeries[];
+  x: EcPubAxis;
+  y: EcPubAxis;
+  view?: { x: [number, number]; y: [number, number] };
+}
+
+export interface EcSplitFigureInput {
+  title: string;
+  left: EcSplitPanelInput;
+  right: EcSplitPanelInput;
+  selected?: Record<string, boolean>;
+  size: FigureSize;
+  font: FigureFont;
 }
 
 export interface EcFigureInput {
@@ -516,6 +874,16 @@ function equalAspectViewBounds(
   return { xMin, xMax: xMin + spanX, yMin, yMax: yMin + spanY };
 }
 
+function formatLogRichTick(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "";
+  const exp = Math.log10(value);
+  const rounded = Math.round(exp);
+  if (Math.abs(exp - rounded) < 1e-4) {
+    return `10{sup|${rounded}}`;
+  }
+  return value.toExponential(0);
+}
+
 function ecAxisOptions(axis: EcPubAxis, min = axis.min, max = axis.max, pad = false, family = "sans-serif") {
   const typography = figureTypography(family);
   const tick = {
@@ -535,11 +903,13 @@ function ecAxisOptions(axis: EcPubAxis, min = axis.min, max = axis.max, pad = fa
     if (axis.type === "log" || axis.formatter) return false;
     return (axis.minInterval === 1 && !Number.isInteger(value)) || String(value).length > 9;
   };
+  const useRichLog = axis.type === "log" && !axis.formatter;
   return {
     ...typography,
     ...EC_AXIS_TITLE_LAYOUT,
     nameTextStyle: { ...typography.nameTextStyle, textMargin: EC_AXIS_TITLE_MARGIN },
     type: axis.type ?? "value",
+    inverse: axis.inverse,
     name: ecPublicationAxis(axis.name),
     nameLocation: "middle" as const,
     min: safeMin ?? bounds?.min,
@@ -549,7 +919,19 @@ function ecAxisOptions(axis: EcPubAxis, min = axis.min, max = axis.max, pad = fa
     axisTick: tick,
     axisLabel: {
       ...typography.axisLabel,
-      formatter: axis.formatter,
+      formatter: useRichLog ? formatLogRichTick : axis.formatter,
+      ...(useRichLog ? {
+        rich: {
+          sup: {
+            fontFamily: family,
+            fontSize: pt(5.5),
+            fontWeight: "bold" as const,
+            color: INK,
+            verticalAlign: "top" as const,
+            lineHeight: pt(7.5),
+          },
+        },
+      } : {}),
       showMinLabel: hideLimit(safeMin) ? false : undefined,
       showMaxLabel: hideLimit(safeMax) ? false : undefined,
     },
@@ -696,6 +1078,7 @@ export function buildEcFigure(input: EcFigureInput): BuiltFigure {
   return { option, width, height, widthMm, heightMm };
 }
 
+
 const BODE_GAP = pt(8);
 const BODE_X_RESERVE = pt(24);
 
@@ -768,6 +1151,135 @@ export function buildBodeFigure(input: EcFigureInput): BuiltFigure {
 
   return { option, width, height, widthMm, heightMm };
 }
+
+
+/** 左右双面板出版图（如 GITT 左充电 / 右放电），共享顶部图例并各自保留独立黑框与坐标轴。 */
+export function buildSplitEcFigure(input: EcSplitFigureInput): BuiltFigure {
+  const { title, left, right, selected, size, font } = input;
+  const paper = FIGURE_SIZES[size];
+  // 双联图在单栏下也保证足够宽，避免两幅图被压扁。
+  const width = size === "single" ? Math.max(paper.width, FIGURE_SIZES.double.width) : paper.width;
+  const widthMm = size === "single" ? Math.max(paper.widthMm, FIGURE_SIZES.double.widthMm) : paper.widthMm;
+  const family = FIGURE_FONT_STACKS[font];
+  const page = figurePage(title, family, width);
+
+  const allSeries = [...left.series, ...right.series];
+  const uniqueRawNames = [...new Set(allSeries.map((item) => item.name))];
+  const uniquePubNames = ecPublicationNames(uniqueRawNames);
+  const nameMap = new Map(uniqueRawNames.map((raw, idx) => [raw, uniquePubNames[idx]]));
+
+  const leftVisible = left.series
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => selected?.[item.name] !== false);
+  const rightVisible = right.series
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => selected?.[item.name] !== false);
+
+  const visibleLegendNames = [
+    ...new Set([
+      ...leftVisible.map(({ item }) => nameMap.get(item.name) ?? item.name),
+      ...rightVisible.map(({ item }) => nameMap.get(item.name) ?? item.name),
+    ]),
+  ];
+  const band = ecLegendBand(visibleLegendNames, family, uniquePubNames.length > 1, width, page.top);
+  const plotTop = page.top + band.height;
+  const extra = Math.max(0, Math.ceil(band.height - paper.height / 3));
+  const baseHeight = size === "single" ? Math.max(paper.height, 260) : Math.max(paper.height, 290);
+  const height = baseHeight + extra;
+  const heightMm = height * 25.4 / 96;
+
+  const leftInset = pt(38);
+  const rightInset = pt(10);
+  const midGap = pt(42);
+  const bottomInset = pt(30);
+  const panelW = Math.max(80, (width - leftInset - rightInset - midGap) / 2);
+  const rightLeft = leftInset + panelW + midGap;
+
+  const baseFrame = {
+    show: true,
+    borderColor: INK,
+    borderWidth: page.grid.borderWidth,
+    z: FRAME_LAYER,
+    top: plotTop,
+    bottom: bottomInset,
+    outerBoundsMode: "none" as const,
+  };
+  const grids: echarts.GridComponentOption[] = [
+    { ...baseFrame, left: leftInset, width: panelW },
+    { ...baseFrame, left: rightLeft, width: panelW },
+  ];
+
+  const leftNames = left.series.map((item) => nameMap.get(item.name) ?? item.name);
+  const rightNames = right.series.map((item) => nameMap.get(item.name) ?? item.name);
+  const leftPrint = buildEcPrintSeries(leftVisible, leftNames, visibleLegendNames.length, !!left.view).map((s) => ({
+    ...s,
+    xAxisIndex: 0,
+    yAxisIndex: 0,
+  }));
+  const rightPrint = buildEcPrintSeries(rightVisible, rightNames, visibleLegendNames.length, !!right.view).map((s) => ({
+    ...s,
+    xAxisIndex: 1,
+    yAxisIndex: 1,
+  }));
+
+  const leftX = {
+    ...ecAxisOptions(left.x, left.view?.x[0] ?? left.x.min, left.view?.x[1] ?? left.x.max, !left.view, family),
+    gridIndex: 0,
+  };
+  const rightX = {
+    ...ecAxisOptions(right.x, right.view?.x[0] ?? right.x.min, right.view?.x[1] ?? right.x.max, !right.view, family),
+    gridIndex: 1,
+  };
+  const leftY = {
+    ...ecAxisOptions(left.y, left.view?.y[0] ?? left.y.min, left.view?.y[1] ?? left.y.max, false, family),
+    gridIndex: 0,
+  };
+  const rightY = {
+    ...ecAxisOptions(right.y, right.view?.y[0] ?? right.y.min, right.view?.y[1] ?? right.y.max, false, family),
+    gridIndex: 1,
+  };
+
+  const panelTagStyle = {
+    fill: INK,
+    fontFamily: family,
+    fontSize: pt(9),
+    fontWeight: "bold" as const,
+    textAlign: "right" as const,
+    textVerticalAlign: "top" as const,
+  };
+  const option: echarts.EChartsOption = {
+    animation: false,
+    backgroundColor: "#ffffff",
+    textStyle: { fontFamily: family },
+    grid: grids,
+    title: page.title,
+    legend: band.legend,
+    xAxis: [leftX, rightX],
+    yAxis: [leftY, rightY],
+    series: [...leftPrint, ...rightPrint],
+    graphic: [
+      {
+        type: "text",
+        silent: true,
+        z: 100,
+        x: leftInset + panelW - pt(6),
+        y: plotTop + pt(6),
+        style: { text: left.label, ...panelTagStyle },
+      },
+      {
+        type: "text",
+        silent: true,
+        z: 100,
+        x: rightLeft + panelW - pt(6),
+        y: plotTop + pt(6),
+        style: { text: right.label, ...panelTagStyle },
+      },
+    ],
+  };
+
+  return { option, width, height, widthMm, heightMm };
+}
+
 
 /** Bode 和热图按工作区布局导出，在副本上统一轴标题的文案、字号和间距。 */
 export function ecSnapshotOption(snapshot: ReturnType<echarts.ECharts["getOption"]>): echarts.EChartsOption {
@@ -873,7 +1385,10 @@ function applyHorizontalTop(
   const firstGrid = grids[0];
   if (typeof firstGrid.top === "number" && Math.abs(top - firstGrid.top) <= 0.1) return;
   if (grids.length === 2) {
-    chart.setOption({ grid: bodeGridRects(top, chart.getHeight()) });
+    const isSideBySide = grids[0].top === grids[1].top;
+    chart.setOption({
+      grid: isSideBySide ? [{ top }, { top }] : bodeGridRects(top, chart.getHeight()),
+    });
     return;
   }
   const patch: echarts.EChartsOption = { grid: { top } };
@@ -900,10 +1415,48 @@ function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption, 
   const rawLegend = Array.isArray(option.legend) ? option.legend[0] : option.legend;
   const allLegendItems = collectLegendItems(rawLegend);
   const excluded = new Set(layout.legendExcluded ?? []);
-  const filteredData = rawLegend?.data?.filter((item) => !excluded.has(legendEntryName(item)));
+  const customLabels = layout.legendLabels;
+  const hasCustomLabels =
+    !!customLabels && Object.values(customLabels).some((value) => typeof value === "string" && value.trim() !== "");
+  const formatLegendName = (name: string) => {
+    const edited = customLabels?.[name];
+    if (edited !== undefined && edited.trim() !== "") return edited;
+    return rawLegend ? legendEntryLabel(rawLegend, name) : name;
+  };
+  let filteredData = rawLegend?.data?.filter((item) => !excluded.has(legendEntryName(item)));
+  if (rawLegend?.orient === "horizontal" && hasCustomLabels && filteredData) {
+    const available = typeof rawLegend.width === "number" ? rawLegend.width : chart.getWidth() - 2 * PAGE_MARGIN;
+    const symbolWidth = Number(rawLegend.itemWidth ?? pt(10)) + 5;
+    const labelLimit = Math.max(1, available - symbolWidth);
+    const style = rawLegend.textStyle;
+    const measure = new echarts.graphic.Text({
+      style: {
+        text: "",
+        font: `${style?.fontWeight ?? "bold"} ${style?.fontSize ?? pt(7)}px ${style?.fontFamily ?? "sans-serif"}`,
+      },
+    });
+    filteredData = filteredData.map((item) => {
+      const name = legendEntryName(item);
+      measure.setStyle({ text: formatLegendName(name) });
+      const exceeds = measure.getBoundingRect().width > labelLimit;
+      if (typeof item === "string") {
+        return exceeds ? { name, textStyle: { width: labelLimit, overflow: "truncate" as const } } : name;
+      }
+      const { width: _w, overflow: _o, ...restTextStyle } = item.textStyle ?? {};
+      return {
+        ...item,
+        textStyle: exceeds ? { ...restTextStyle, width: labelLimit, overflow: "truncate" as const } : restTextStyle,
+      };
+    });
+  }
   const legendVisible = !!rawLegend && rawLegend.show !== false && !layout.legendHidden && (filteredData?.length ?? 0) > 0;
   let legend: echarts.LegendComponentOption | undefined = rawLegend
-    ? { ...rawLegend, ...(filteredData ? { data: filteredData } : {}), show: legendVisible }
+    ? {
+        ...rawLegend,
+        ...(filteredData ? { data: filteredData } : {}),
+        ...(hasCustomLabels ? { formatter: formatLegendName } : {}),
+        show: legendVisible,
+      }
     : undefined;
   const edit = layout.legend;
   if (legend && legendVisible && edit && edit.width != null) {
@@ -924,7 +1477,7 @@ function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption, 
   if (rawLegend?.orient === "horizontal" && typeof rawLegend.top === "number" && typeof grid.top === "number") {
     if (!legendVisible) {
       applyHorizontalTop(chart, option, grids, rawLegend.top);
-    } else if (edit || excluded.size > 0) {
+    } else if (edit || excluded.size > 0 || hasCustomLabels) {
       const box = legendGeometry(chart, edit, true);
       if (box) {
         // Once the top-left crosses the *original* frame, return the legend band to
@@ -945,6 +1498,10 @@ function setFigureOption(chart: echarts.ECharts, option: echarts.EChartsOption, 
     return { legendVisible, allLegendItems };
   }
   if (grids.length > 1 && frames.length >= grids.length) {
+    const sideBySide = frames.length >= 2 && Math.abs(frames[0].shape.y - frames[1].shape.y) < 1;
+    if (sideBySide) {
+      return { legendVisible, allLegendItems };
+    }
     const maxLeft = Math.max(...frames.map((item) => item.shape.x));
     const maxRight = Math.max(...frames.map((item) => chart.getWidth() - item.shape.x - item.shape.width));
     const sideInset = Math.min(Math.max(maxLeft, maxRight), chart.getWidth() / 3);

@@ -15,7 +15,15 @@ import { exportEcFigure, exportFigureSvg } from "../../services/exports";
 import { useUiStore } from "../../stores";
 import { t } from "../../i18n";
 import { ecSnapshotOption, renderFigurePng, renderFigureSvg } from "../plot/publication";
-import { dualBandBounds, paddedValueBounds, sharedXBounds } from "../plot/axisBounds";
+import {
+  dualBandBounds,
+  filterSeriesByXRange,
+  paddedValueBounds,
+  resolveXBounds,
+  sharedXBounds,
+  visibleYBounds,
+  type AxisRange,
+} from "../plot/axisBounds";
 import { captureEcView, legendSelection, type EcExportView } from "./ecExportView";
 import { EcExportDialog } from "./EcExportDialog";
 
@@ -63,6 +71,8 @@ export function EcLineChart({
   xName,
   y1Name,
   y2Name,
+  y1Scale = "value",
+  formatY1,
   height = 240,
   y2Percent,
   exportName,
@@ -73,12 +83,15 @@ export function EcLineChart({
   selectedRange,
   figureMetadata,
   xMinInterval,
+  xRange,
 }: {
   series: EcSeries[];
   mode?: EcChartMode;
   xName: string;
   y1Name: string;
   y2Name?: string;
+  y1Scale?: "value" | "log";
+  formatY1?: (value: number) => string;
   height?: number | string;
   /** 第二轴是 0–1 比例(CE)时按百分比格式化。 */
   y2Percent?: boolean;
@@ -91,6 +104,7 @@ export function EcLineChart({
   selectedRange?: [number, number];
   figureMetadata?: Record<string, unknown>;
   xMinInterval?: number;
+  xRange?: AxisRange;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   /** 当前 echarts 实例 —— 导出按钮要拿它 getDataURL(effect 局部变量拿不到)。 */
@@ -153,29 +167,48 @@ export function EcLineChart({
     };
   }, []);
 
+  const xRangeMin = xRange?.min;
+  const xRangeMax = xRange?.max;
+
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
+    const activeRange = xRangeMin != null || xRangeMax != null ? { min: xRangeMin, max: xRangeMax } : undefined;
+    const defaultXBounds = y2Name ? sharedXBounds(series, xMinInterval) : paddedValueBounds(xMinInterval);
+    const xBounds = resolveXBounds(defaultXBounds, activeRange);
     const xAxis: echarts.XAXisComponentOption = {
       type: "value", scale: true,
-      ...(y2Name ? sharedXBounds(series, xMinInterval) : paddedValueBounds(xMinInterval)),
+      ...xBounds,
       minInterval: xMinInterval, name: xName, nameLocation: "middle", nameGap: 26,
       nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
       axisLine: { onZero: false, lineStyle: { color: cssVar("--plot-axis") } },
       axisTick: { show: false },
       axisLabel: {
-        color: cssVar("--text-secondary"), fontSize: 10, showMinLabel: false, showMaxLabel: false,
+        color: cssVar("--text-secondary"),
+        fontSize: 10,
+        showMinLabel: xRangeMin != null ? undefined : false,
+        showMaxLabel: xRangeMax != null ? undefined : false,
         ...(formatX ? { formatter: formatX } : {}),
       },
       splitLine: { show: false },
     };
     const top = series.length > 1 ? 48 : 28;
-    const bands = y2Name ? dualBandBounds(series) : undefined;
+    const isLogY1 = y1Scale === "log";
+    const bandSeries = activeRange ? filterSeriesByXRange(series, activeRange) : series;
+    const hasBandData =
+      !activeRange
+      || (
+        bandSeries.some((s) => (s.yAxisIndex ?? 0) === 0 && s.data.some(([, y]) => y != null && Number.isFinite(y)))
+        && bandSeries.some((s) => s.yAxisIndex === 1 && s.data.some(([, y]) => y != null && Number.isFinite(y)))
+      );
+    const bands = y2Name && !isLogY1 ? dualBandBounds(hasBandData ? bandSeries : series) : undefined;
+    const y1Bounds = !bands ? visibleYBounds(series, activeRange, { axisIndex: 0, log: isLogY1 }) : null;
+    const y2Bounds = y2Name && !bands ? visibleYBounds(series, activeRange, { axisIndex: 1, log: false }) : null;
     chart.setOption(
       {
         animation: false,
         backgroundColor: "transparent",
-        grid: { top, bottom: 40, left: 64, right: 64, show: !!bands,
+        grid: { top, bottom: 40, left: isLogY1 ? 74 : 64, right: y2Name ? 68 : 64, show: !!bands,
           borderColor: cssVar("--plot-axis"), borderWidth: 1 },
         legend: {
           show: series.length > 1,
@@ -195,8 +228,11 @@ export function EcLineChart({
           ...(formatX ? { axisPointer: {
             label: { formatter: ({ value }: { value: unknown }) => formatX(Number(value)) },
           } } : {}),
-          valueFormatter: (v: unknown) =>
-            typeof v === "number" ? (Math.abs(v) >= 100 ? v.toFixed(1) : v.toPrecision(4)) : "—",
+          valueFormatter: (v: unknown) => {
+            if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+            if (v !== 0 && (Math.abs(v) < 1e-3 || Math.abs(v) >= 1e5)) return v.toExponential(2);
+            return Math.abs(v) >= 100 ? v.toFixed(1) : v.toPrecision(4);
+          },
         },
         // 两个 inside dataZoom(x/y 各一)共享一个 RoamController:滚轮在
         // 光标处缩放两轴(区域缩放)、拖拽按各自轴向平移,双击复位
@@ -205,15 +241,20 @@ export function EcLineChart({
         dataZoom: [
           { type: "inside", xAxisIndex: 0, filterMode: "none" },
           // 同一绘图区内左右轴按相同比例缩放，保留原有曲线之间的距离关系。
-          { type: "inside", yAxisIndex: bands ? [0, 1] : 0, filterMode: "none" },
+          { type: "inside", yAxisIndex: y2Name ? [0, 1] : 0, filterMode: "none" },
         ],
         xAxis,
         yAxis: [
           {
-            type: "value",
+            type: y1Scale,
             scale: true,
             name: y1Name,
-            ...(bands ? { ...bands[0], position: "left", nameLocation: "middle", nameGap: 42 } : {}),
+            ...(bands
+              ? { ...bands[0], position: "left", nameLocation: "middle", nameGap: 42 }
+              : {
+                  ...(y1Bounds ?? {}),
+                  ...(isLogY1 ? { position: "left", nameLocation: "middle", nameGap: 52 } : {}),
+                }),
             nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
             axisLine: { show: false },
             axisTick: { show: false },
@@ -221,6 +262,7 @@ export function EcLineChart({
             axisLabel: {
               color: cssVar("--text-secondary"),
               fontSize: 10,
+              ...(formatY1 ? { formatter: formatY1 } : {}),
               ...(bands ? { showMinLabel: false, showMaxLabel: false } : {}),
             },
           },
@@ -229,7 +271,7 @@ export function EcLineChart({
                 {
                   type: "value" as const,
                   scale: true,
-                  ...bands?.[1], position: "right", name: y2Name, nameLocation: "middle", nameGap: 42, nameRotate: -90,
+                  ...(bands?.[1] ?? y2Bounds ?? {}), position: "right", name: y2Name, nameLocation: "middle", nameGap: 42, nameRotate: -90,
                   nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
                   axisLine: { show: false },
                   axisTick: { show: false },
@@ -249,7 +291,7 @@ export function EcLineChart({
       },
       { notMerge: true },
     );
-  }, [series, xName, y1Name, y2Name, y2Percent, formatX, selectedRange, xMinInterval]);
+  }, [series, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax]);
 
   // 单独更新系列样式，切换模式时保留当前缩放和图例选择。
   useEffect(() => {
@@ -295,7 +337,7 @@ export function EcLineChart({
         };
       }),
     }, { replaceMerge: ["series"] });
-  }, [series, mode, xName, y1Name, y2Name, y2Percent, formatX, selectedRange, xMinInterval]);
+  }, [series, mode, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax]);
 
   useEffect(() => {
     if (focusedPoint === undefined) return;
@@ -313,7 +355,7 @@ export function EcLineChart({
         };
       }),
     });
-  }, [series, mode, focusedPoint, xName, y1Name, y2Name, y2Percent, formatX, selectedRange, xMinInterval]);
+  }, [series, mode, focusedPoint, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax]);
 
   return (
     // 外层只做定位(按钮要压在图上);echarts.init 独占内层 ref div,
@@ -344,6 +386,8 @@ export function EcLineChart({
           xName={xName}
           y1Name={y1Name}
           y2Name={y2Name}
+          y1Scale={y1Scale}
+          formatY1={formatY1}
           y2Percent={y2Percent}
           formatX={formatX}
           xMinInterval={xMinInterval}

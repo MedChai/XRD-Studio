@@ -35,7 +35,7 @@ export function XrdExportDialog({ open, initialFormat, onClose }: {
     if (!curve) return null;
     try {
       return buildXrdFigure({
-        curve, peaks, compare: compareCurves.map((item) => ({ name: item.name, curve: item.curve })),
+        curve, peaks, compare: compareCurves.map((item) => ({ name: item.name, curve: item.curve, color: item.color })),
         mode, view, font, size, showPeaks: labels, range: useZoom && zoom ? [zoom.from, zoom.to] : null,
         title: figureTitle,
       });

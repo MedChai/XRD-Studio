@@ -59,7 +59,7 @@ from ..services.data_store import DataStore, sha256_of_file
 from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.5.0"
+ENGINE_VERSION = "0.5.2"
 
 
 class EngineError(Exception):
@@ -2300,6 +2300,12 @@ class Engine:
     def _cmd_cex_scan_folder(self, p: dict) -> dict:
         return self.cex.scan_folder(p)
 
+    def _cmd_cex_dll_info(self, p: dict) -> dict:
+        return self.cex.get_dll_info()
+
+    def _cmd_cex_dll_set(self, p: dict) -> dict:
+        return self.cex.set_dll_path(p.get("path"))
+
     def _cmd_cex_open(self, p: dict) -> dict:
         return self.cex.open(p)
 
@@ -2341,6 +2347,19 @@ class Engine:
     def _cmd_cex_dqdv_export_curves(self, p: dict) -> dict:
         target = self._export_target(p.get("path"), "cex_dqdv_curves.csv", bool(p.get("overwrite")))
         return self.cex.export_dqdv_curves(p, target)
+
+    def _cmd_cex_gitt_detect(self, p: dict) -> dict:
+        return self.cex.gitt_detect(p)
+
+    def _cmd_cex_gitt_fit(self, p: dict) -> dict:
+        return self.cex.gitt_fit(p)
+
+    def _cmd_cex_gitt_pulse(self, p: dict) -> dict:
+        return self.cex.gitt_pulse(p)
+
+    def _cmd_cex_gitt_export(self, p: dict) -> dict:
+        target = self._export_target(p.get("path"), "cex_gitt.csv", bool(p.get("overwrite")))
+        return self.cex.export_gitt(p, target)
 
     def _cmd_cex_cells(self, p: dict) -> dict:
         return self.cex.cells(p)

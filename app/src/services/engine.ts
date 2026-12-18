@@ -789,6 +789,344 @@ async function mockCommand(
         logFile: "D:\\XRD Studio\\XRDStudio\\logs\\engine.log",
         logExists: true,
       });
+    case "cex.dll_info":
+      return ok({
+        configuredPath: "",
+        resolvedPath: "D:\\LAND\\LANDCex_x64.dll",
+        source: "auto",
+        available: true,
+        verified: true,
+      });
+    case "cex.dll_set":
+      return ok({
+        configuredPath: String(payload.path ?? ""),
+        resolvedPath: String(payload.path || "D:\\LAND\\LANDCex_x64.dll"),
+        source: payload.path ? "config" : "auto",
+        available: true,
+        verified: true,
+      });
+    case "cex.gitt_detect": {
+      const defaults = {
+        geometryMode: "area",
+        materialPreset: "ncm90",
+        molarMass: 97.6,
+        molarVolume: 20.5,
+        diameterMm: 13,
+        areaCm2: Math.PI * 0.65 * 0.65,
+        particleRadiusUm: 5,
+        diffusionLengthUm: 10,
+        method: "sqrt_fit",
+        fitSkipSec: 10,
+        fitEndPct: 100,
+        twoPointSkipFirst: false,
+        minR2: 0.9,
+        minPulseRatio: 0.8,
+        minRestRatio: 0.5,
+        minPulseSec: 5,
+        maxPulseSec: 3600,
+        minPulsesPerSegment: 3,
+      };
+      return ok({
+        algorithm: "cex-gitt-1",
+        sha256: "mock-gitt-sha256",
+        massMg: 1.2,
+        canSave: false,
+        saved: null,
+        presets: {
+          ncm90: { label: "高镍 NCM90+ / N91", molarMass: 97.6, molarVolume: 20.5, density: 4.76 },
+          ncm811: { label: "NCM811", molarMass: 97.28, molarVolume: 20.4, density: 4.77 },
+          ncm622: { label: "NCM622", molarMass: 96.93, molarVolume: 20.4, density: 4.75 },
+          lco: { label: "LiCoO2 (LCO)", molarMass: 97.87, molarVolume: 19.38, density: 5.05 },
+          lfp: { label: "LiFePO4 (LFP)", molarMass: 157.76, molarVolume: 43.82, density: 3.6 },
+        },
+        defaults,
+        detected: true,
+        protocolStyle: "rest_first",
+        protocolLabel: "先静置后脉冲（边界完整静置）",
+        preConditioningCycles: 3,
+        preConditioningCcSteps: 6,
+        segmentCount: 2,
+        chargeSegments: 1,
+        dischargeSegments: 1,
+        segments: [
+          {
+            id: "seg-1",
+            index: 1,
+            direction: "charge",
+            label: "GITT 充电 #1",
+            cycleSpan: [4, 4],
+            stepSpan: [13, 62],
+            pulseSteps: Array.from({ length: 24 }, (_, i) => 14 + i * 2),
+            pulseCount: 24,
+            pairedCount: 24,
+            nominalPulseSec: 600,
+            nominalRestSec: 3600,
+            meanCurrentMa: 0.024,
+            totalCapacityMah: 0.21,
+            totalSpecificCapacity: 175,
+            voltageRange: [3.55, 4.3],
+            complete: true,
+            warnings: [],
+          },
+          {
+            id: "seg-2",
+            index: 2,
+            direction: "discharge",
+            label: "GITT 放电 #2",
+            cycleSpan: [4, 4],
+            stepSpan: [63, 112],
+            pulseSteps: Array.from({ length: 24 }, (_, i) => 64 + i * 2),
+            pulseCount: 24,
+            pairedCount: 24,
+            nominalPulseSec: 600,
+            nominalRestSec: 3600,
+            meanCurrentMa: 0.024,
+            totalCapacityMah: 0.2,
+            totalSpecificCapacity: 168,
+            voltageRange: [2.8, 4.22],
+            complete: true,
+            warnings: [],
+          },
+        ],
+      });
+    }
+    case "cex.gitt_fit": {
+      const settings = (payload.settings as Record<string, unknown> | undefined) ?? {};
+      const selected = (payload.segments as string[] | undefined) ?? ["seg-1", "seg-2"];
+      const makePulses = (direction: "charge" | "discharge", baseStep: number) =>
+        Array.from({ length: 24 }, (_, i) => {
+          const frac = (i + 1) / 24;
+          const v = direction === "charge" ? 3.55 + 0.68 * frac : 4.2 - 0.68 * frac;
+          const dip = Math.exp(-(((v - 3.74) / 0.08) ** 2)) * 0.8 + Math.exp(-(((v - 4.16) / 0.06) ** 2)) * 0.6;
+          const logD = (direction === "charge" ? -10.8 : -11.0) - dip;
+          const dLi = 10 ** logD;
+          return {
+            step: baseStep + i * 2,
+            cycle: 4,
+            direction,
+            pulseIndex: i + 1,
+            tauSec: 600,
+            preRestSec: 3600,
+            postRestSec: 3600,
+            sampleDtSec: 2,
+            currentMa: direction === "charge" ? 0.024 : -0.024,
+            capacityMah: 0.0085,
+            cumCapacityMah: 0.0085 * (i + 1),
+            cumSpecificCapacity: 7.1 * (i + 1),
+            socPct: direction === "charge" ? frac * 100 : (1 - frac) * 100,
+            e0V: v - (direction === "charge" ? 0.025 : -0.025),
+            eStartV: v + (direction === "charge" ? 0.05 : -0.05),
+            eEndV: v + (direction === "charge" ? 0.1 : -0.1),
+            ePostStartV: v + (direction === "charge" ? 0.04 : -0.04),
+            eOcvV: v,
+            dEsMv: direction === "charge" ? 25 : -25,
+            dEtMv: direction === "charge" ? 55 : -55,
+            dEtFitMv: direction === "charge" ? 55 : -55,
+            dEtTwoPointMv: direction === "charge" ? 58 : -58,
+            slopeVPerSqrtS: (direction === "charge" ? 1 : -1) * 0.0022,
+            interceptV: v + (direction === "charge" ? 0.05 : -0.05),
+            fitWindowSec: [10, 600] as [number, number],
+            r2: 0.996,
+            irOnMv: direction === "charge" ? 65 : -65,
+            irOffMv: direction === "charge" ? 60 : -60,
+            rIrOhm: 2500,
+            rIrOnOhm: 2700,
+            rIrOffOhm: 2500,
+            overpotentialMv: 95,
+            tailDriftMvH: direction === "charge" ? -4.5 : 4.2,
+            dLi,
+            log10D: logD,
+            dLiTwoPoint: dLi * 0.9,
+            valid: true,
+            issues: [],
+            issueTexts: [],
+            firstRecord: 1000 + i * 2000,
+            lastRecord: 1300 + i * 2000,
+          };
+        });
+      const allSegs = [
+        { id: "seg-1", index: 1, direction: "charge" as const, label: "GITT 充电 #1", baseStep: 14 },
+        { id: "seg-2", index: 2, direction: "discharge" as const, label: "GITT 放电 #2", baseStep: 64 },
+      ].filter((s) => selected.includes(s.id));
+      return ok({
+        algorithm: "cex-gitt-1",
+        sha256: "mock-gitt-sha256",
+        protocolStyle: "rest_first",
+        protocolLabel: "先静置后脉冲（边界完整静置）",
+        massMg: 1.2,
+        massSource: "cex",
+        lCharCm: 1.9e-4,
+        lCharUm: 1.9,
+        lCharFormula: "mB*VM/(MB*S)",
+        saved: false,
+        canSave: false,
+        settings,
+        segments: allSegs.map((s) => {
+          const pulses = makePulses(s.direction, s.baseStep);
+          return {
+            id: s.id,
+            index: s.index,
+            direction: s.direction,
+            label: s.label,
+            cycleSpan: [4, 4],
+            stepSpan: [s.baseStep - 1, s.baseStep + 48],
+            nominalPulseSec: 600,
+            nominalRestSec: 3600,
+            meanCurrentMa: 0.024,
+            warnings: [],
+            summary: {
+              totalPulses: pulses.length,
+              validPulses: pulses.length,
+              excludedPulses: 0,
+              medianD: s.direction === "charge" ? 1.1e-11 : 7.5e-12,
+              geoMeanD: s.direction === "charge" ? 1.0e-11 : 7.1e-12,
+              minD: 1.5e-12,
+              maxD: 1.6e-11,
+              medianR2: 0.996,
+              medianRIrOhm: 2500,
+              medianOverpotentialMv: 95,
+              totalCapacityMah: 0.204,
+              totalSpecificCapacity: 170,
+            },
+            pulses,
+          };
+        }),
+      });
+    }
+    case "cex.gitt_pulse": {
+      const step = Number(payload.step ?? 14);
+      const pulse = Array.from({ length: 61 }, (_, i) => {
+        const t = i * 10;
+        return [t, 3.72 + 0.0022 * Math.sqrt(t)];
+      });
+      const sqrtMeasured = pulse.map(([t, v]) => [Math.sqrt(t), v]);
+      return ok({
+        metrics: {
+          step,
+          cycle: 4,
+          direction: "charge",
+          tauSec: 600,
+          preRestSec: 3600,
+          postRestSec: 3600,
+          sampleDtSec: 10,
+          currentMa: 0.024,
+          capacityMah: 0.0085,
+          e0V: 3.66,
+          eStartV: 3.72,
+          eEndV: 3.774,
+          ePostStartV: 3.715,
+          eOcvV: 3.685,
+          dEsMv: 25,
+          dEtMv: 53.9,
+          dEtFitMv: 53.9,
+          dEtTwoPointMv: 54,
+          slopeVPerSqrtS: 0.0022,
+          interceptV: 3.72,
+          fitWindowSec: [10, 600],
+          r2: 0.9985,
+          irOnMv: 60,
+          irOffMv: 59,
+          rIrOhm: 2458,
+          rIrOnOhm: 2500,
+          rIrOffOhm: 2458,
+          overpotentialMv: 89,
+          tailDriftMvH: -3.2,
+          dLi: 1.1e-11,
+          log10D: -10.96,
+          dLiTwoPoint: 1.09e-11,
+          valid: true,
+          issues: [],
+          issueTexts: [],
+          firstRecord: 1000,
+          lastRecord: 1060,
+        },
+        waveform: {
+          preRest: [[-300, 3.662], [-150, 3.6605], [0, 3.66]],
+          pulse,
+          postRest: [[600, 3.715], [900, 3.698], [1800, 3.689], [4200, 3.685]],
+        },
+        sqrtPlot: {
+          measured: sqrtMeasured,
+          fitLine: [[Math.sqrt(10), 3.72 + 0.0022 * Math.sqrt(10)], [Math.sqrt(600), 3.72 + 0.0022 * Math.sqrt(600)]],
+          fitRangeSqrtS: [Math.sqrt(10), Math.sqrt(600)],
+        },
+      });
+    }
+    case "cex.gitt_export":
+      return ok({ path: String(payload.path || "cex_gitt.csv"), rows: 48 });
+    case "cex.compare": {
+      const sources = (payload.sources as { id: string }[] | undefined) ?? [];
+      if (payload.mode === "cycling") {
+        const metric = String(payload.metric ?? "specificDischarge");
+        const alignFromBase = Boolean(payload.alignFromBase);
+        const showEfficiency = Boolean(payload.showEfficiency);
+        const unit = metric === "retention" || metric === "efficiency"
+          ? "%"
+          : metric === "discharge" || metric === "charge"
+            ? "mAh"
+            : "mAh/g";
+        const label = metric === "retention"
+          ? "容量保持率"
+          : metric === "efficiency"
+            ? "库仑效率"
+            : metric === "specificCharge"
+              ? "充电比容量"
+              : "放电比容量";
+        const series = sources.flatMap((src, idx) => {
+          const baseVal = 185 - idx * 8;
+          const pts = Array.from({ length: 50 }, (_, i) => {
+            const cyc = i + 1;
+            const y = metric === "retention"
+              ? 100 - i * (0.15 + idx * 0.05)
+              : metric === "efficiency"
+                ? 99.6
+                : baseVal * (1 - i * (0.0015 + idx * 0.0005));
+            return [cyc, y, null];
+          });
+          const main = { id: `${src.id}:${metric}`, name: `Mock-${idx + 1}`, points: pts, axis: 0, dashed: false, group: src.id };
+          if (!showEfficiency) return [main];
+          const ce = {
+            id: `${src.id}:ce`,
+            name: `Mock-${idx + 1} · 库仑效率`,
+            points: pts.map(([c]) => [c, 99.6, null]),
+            axis: 1,
+            dashed: true,
+            group: src.id,
+          };
+          return [main, ce];
+        });
+        const summaryRows = sources.map((src, idx) => ({
+          id: src.id,
+          filename: `Mock-${idx + 1}.cex`,
+          name: `Mock-${idx + 1}`,
+          channel: `001_${idx + 1}`,
+          totalCycles: 50,
+          massMg: 1.5,
+          baseCycle: 4,
+          autoBaseCycle: 4,
+          baseReason: "已跳过前 3 圈活化，基准第 4 圈",
+          ice: 86.5 - idx,
+          baseSqDischarge: 185 - idx * 8,
+          baseQDischarge: (185 - idx * 8) * 0.0015,
+          endCycle: 50,
+          endSqDischarge: (185 - idx * 8) * (1 - 0.075 - idx * 0.02),
+          endQDischarge: (185 - idx * 8) * (1 - 0.075 - idx * 0.02) * 0.0015,
+          retention: 92.5 - idx * 2,
+          meanEfficiency: 99.6,
+        }));
+        return ok({
+          mode: "cycling",
+          metric,
+          metricLabel: label,
+          metricUnit: unit,
+          showEfficiency,
+          alignFromBase,
+          series,
+          summaryRows,
+        });
+      }
+      return ok({ mode: "voltageCapacity", series: [], rows: [] });
+    }
     case "meta.soft_delete": {
       const table = String(payload.table) as TrashItem["kind"];
       const id = Number(payload.id);
@@ -933,7 +1271,7 @@ async function mockCommand(
         path: String(payload.path ?? "mock_backup.xrdpkg"),
         manifest: {
           formatVersion: 1,
-          appVersion: "0.5.0",
+          appVersion: "0.5.2",
           scope: "library",
           exportedAt: new Date().toISOString(),
           includeTrash: false,
@@ -988,7 +1326,7 @@ async function mockCommand(
         error: "",
         detail: "",
         result: {
-          pulled: { ops: 0, datasets: 0, ec_cells: 0, chi_datasets: 0, conflicts: 0 },
+          pulled: { ops: 0, datasets: 0, ec_cells: 0, chi_datasets: 0, updated: 0, deleted: 0, conflicts: 0 },
           pushed: { blobs: 0, opSeq: null },
           lastSyncAt: new Date().toISOString(),
           dirtyCount: 0,

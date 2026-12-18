@@ -10,6 +10,11 @@ const AXES: Readonly<Record<string, string>> = {
   "效率 / 保持率": "Efficiency / Retention",
   容量保持率: "Capacity Retention",
   循环序号: "Cycle Number",
+  正式循环序号: "Formal Cycle Number",
+  放电比容量: "Discharge Specific Capacity",
+  充电比容量: "Charge Specific Capacity",
+  放电容量: "Discharge Capacity",
+  充电容量: "Charge Capacity",
   工步序号: "Step Number",
   能量: "Energy",
   窗口积分: "Window Integral",
@@ -18,6 +23,15 @@ const AXES: Readonly<Record<string, string>> = {
   残差: "Residual",
   相位: "Phase",
   "圈 · 工步": "Cycle · Step",
+  平衡电位: "Equilibrium Potential",
+  扩散系数: "D_Li+",
+  对数扩散系数: "log10(D_Li+)",
+  瞬时内阻: "IR Resistance",
+  总过电位: "Overpotential",
+  弛豫漂移: "Relaxation Drift",
+  相对时间: "Relative Time",
+  时间平方根: "t^0.5",
+  荷电状态: "SOC",
 };
 const SERIES: Readonly<Record<string, string>> = {
   电压: "Voltage",
@@ -35,6 +49,15 @@ const SERIES: Readonly<Record<string, string>> = {
   拟合曲线: "Fit",
   "实部残差 ΔZ′": "Real Residual ΔZ′",
   "虚部残差 ΔZ″": "Imaginary Residual ΔZ″",
+  前静置: "Pre-rest",
+  脉冲: "Pulse",
+  后静置: "Post-rest",
+  线性拟合: "Linear Fit",
+  实测点: "Measured",
+  已过滤点: "Filtered",
+  "平衡电位 QOCV": "QOCV",
+  瞬时内阻: "IR Resistance",
+  总过电位: "Overpotential",
 };
 const HAS_HAN = /\p{Script=Han}/u;
 
@@ -64,7 +87,9 @@ export function ecPublicationNames(names: string[]): string[] {
       let translated = lookup(SERIES, text)
         ?? text.replace(/^(?:第 )?(\d+) 圈$/, "Cycle $1")
           .replace(/^工步 (\d+(?:\/\d+)?)$/, "Step $1")
-          .replace(/^第 (\d+) 段$/, "Segment $1");
+          .replace(/^第 (\d+) 段$/, "Segment $1")
+          .replace(/^GITT 充电 #(\d+)$/, "GITT Charge #$1")
+          .replace(/^GITT 放电 #(\d+)$/, "GITT Discharge #$1");
       if (!translated.trim() || HAS_HAN.test(translated)) {
         translated = aliases.get(text) ?? `Sample ${aliases.size + 1}`;
         aliases.set(text, translated);
