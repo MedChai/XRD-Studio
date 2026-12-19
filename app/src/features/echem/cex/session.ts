@@ -1,6 +1,8 @@
 /** 蓝电 CEX 文档会话。与辰华 session 并列,共用一个电化学工作区:
  *  选中哪类文档由 selection.ecDocKind 决定。归档统一走 EcArchiveDialog。 */
 import { create } from "zustand";
+import { rememberDocument } from "../tabs";
+import { invalidateCexCache } from "./cache";
 import { useProjectStore, useSelectionStore, useUiStore } from "../../../stores";
 import { useChiSession } from "../chi/session";
 import { cexCommand, errorText, type CexDocument } from "./model";
@@ -22,6 +24,7 @@ export const useCexSession = create<CexSession>((set, get) => ({
   comparing: false,
   pending: 0,
   select: (id) => {
+    latestOpen++;
     const doc = get().documents.find((item) => item.id === id);
     if (doc) {
       set({ active: id, comparing: false });
@@ -32,6 +35,7 @@ export const useCexSession = create<CexSession>((set, get) => ({
     documents: state.documents.map((item) => item.id === doc.id ? doc : item),
   })),
   compare: () => {
+    latestOpen++;
     set({ comparing: true });
     useSelectionStore.getState().selectCex();
   },
@@ -54,7 +58,7 @@ export const useCexSession = create<CexSession>((set, get) => ({
         else selection.selectCex();
       }
     }
-    void cexCommand("close", { id }).catch(() => {});
+    release(id);
   },
 }));
 
@@ -63,9 +67,15 @@ function toast(message: string) {
 }
 
 function remember(doc: CexDocument) {
-  useCexSession.setState((state) => ({
-    documents: [...state.documents.filter((old) => old.id !== doc.id), doc],
-  }));
+  const state = useCexSession.getState();
+  const { documents, active, replacedId } = rememberDocument(state.documents, state.active, doc);
+  useCexSession.setState({ documents, active });
+  if (replacedId) release(replacedId);
+}
+
+function release(id: string) {
+  invalidateCexCache(id);
+  void cexCommand("close", { id }).catch(() => {});
 }
 
 let latestOpen = 0;

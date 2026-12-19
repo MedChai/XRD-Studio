@@ -16,6 +16,8 @@ from xrd_engine.api.commands import Engine
 from xrd_engine.electrochem.cex_native import CEX_MAGIC, CexError, patch_cex_mass_header
 from xrd_engine.electrochem.cex_viewer import (
     DRAG_POINTS,
+    PLOT_CACHE_LIMIT,
+    Document,
     cycle_indices,
     detect_post_activation_cycle,
 )
@@ -166,6 +168,47 @@ def test_cex_dqdv_csv_keeps_numeric_discharge_values(tmp_path):
             assert list(csv.reader(stream)) == [["source", "dQ/dV"], ["'=1+1.cex", "-2.5"]]
     finally:
         engine.close()
+
+
+def test_plot_cache_lru_skips_native_reads_and_isolates_previews(tmp_path, monkeypatch):
+    engine = Engine(tmp_path / "library")
+    viewer = engine.cex
+    calls = []
+
+    def render(doc, query, *, preview):
+        calls.append((query, preview))
+        return {"series": [{"points": [[1, len(calls)]]}]}
+
+    monkeypatch.setattr(viewer, "_render_plot", render)
+    try:
+        for key in ("a", "b"):
+            viewer.documents[key] = Document(
+                key, tmp_path / key, tmp_path / key, (1, 1), "same-content", {"counts": {"cycles": 4}},
+            )
+        params = {"id": "a", "kind": "time"}
+        viewer.plot(params)["series"][0]["points"].clear()
+        cached = viewer.plot({**params, "id": "b", "first": "1", "last": 4})
+        assert cached["series"][0]["points"] == [[1, 1]]
+        cached["series"].clear()
+        for _ in range(2):
+            viewer.plot({**params, "preview": True})
+        assert len(calls) == 3 and len(viewer.plot_cache) == 1
+        assert viewer.plot(params)["series"][0]["points"] == [[1, 1]]
+        for i in range(1, PLOT_CACHE_LIMIT):
+            viewer.plot({**params, "recordStart": i})
+        viewer.plot(params)  # touch the oldest
+        viewer.plot({**params, "recordStart": PLOT_CACHE_LIMIT})
+        assert len(viewer.plot_cache) == PLOT_CACHE_LIMIT
+        assert viewer.plot(params)["series"][0]["points"] == [[1, 1]]
+        before = len(calls)
+        viewer.plot({**params, "recordStart": 1})
+        assert len(calls) == before + 1
+        viewer.plot({"id": "a", "kind": "voltageCapacity", "cycle": 1})
+        viewer.plot({"id": "a", "kind": "voltageCapacity", "cycle": 2})
+        assert len(calls) == before + 3
+    finally:
+        engine.close()
+    assert not viewer.plot_cache
 
 
 def test_cex_native_hierarchy_and_cross_file_comparison(tmp_path, official_samples):
@@ -506,12 +549,17 @@ def test_cex_set_mass_saves_to_local_file_and_archived_cell(tmp_path, official_s
         # 修改已有质量并清零，再改回 3600 mg；且文件夹监控不误报为外部更新
         doc = command(engine, "cex.open", path=str(local_cex))
         assert doc["massMg"] == pytest.approx(1800.0, rel=1e-4)
+        params = {"id": doc["id"], "kind": "specificCycles", "first": 1, "last": 1}
+        original = command(engine, "cex.plot", **params)["series"][0]["points"][0][1]
+        assert original > 0
         cleared = command(engine, "cex.set_mass", id=doc["id"], massMg=None)
         assert cleared["massMg"] is None
         assert command(engine, "cex.page", id=doc["id"], level="cycles", start=0, count=1)["rows"][0]["sqCharge"] is None
 
         updated = command(engine, "cex.set_mass", id=doc["id"], massMg=3600.0)
         assert updated["massMg"] == pytest.approx(3600.0, rel=1e-4)
+        assert updated["sha256"] == sha256_of_file(local_cex) != cleared["sha256"]
+        assert command(engine, "cex.plot", **params)["series"][0]["points"][0][1] == pytest.approx(original / 2)
         row = command(engine, "cex.page", id=doc["id"], level="cycles", start=0, count=1)["rows"][0]
         assert row["sqCharge"] == pytest.approx(row["qCharge"] * 1000.0 / 3600.0, rel=1e-4)
 

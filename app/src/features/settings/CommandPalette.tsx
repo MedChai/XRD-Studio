@@ -26,6 +26,7 @@ import {
   useUiStore,
 } from "../../stores";
 import { useSelectionStore } from "../../stores";
+import { useUpdateStore } from "../update/updateStore";
 import { t } from "../../i18n";
 import {
   exportData,
@@ -86,6 +87,11 @@ export function CommandPalette() {
       useUiStore.getState().setXrdExportFormat(format);
     };
     const cmds: Entry[] = [
+      {
+        id: "checkUpdates", label: t.update.command, icon: <Download size={14} />,
+        group: t.command.groupCommands,
+        run: () => void useUpdateStore.getState().checkForUpdates(),
+      },
       { id: "import", label: t.command.importData, icon: <Upload size={14} />, group: t.command.groupCommands, run: () => useUiStore.getState().setImportOpen(true) },
       { id: "newProject", label: t.command.newProject, icon: <FolderPlus size={14} />, group: t.command.groupCommands, run: () => useUiStore.getState().setNewProjectOpen(true) },
       { id: "detect", label: t.command.detectPeaks, icon: <Wand2 size={14} />, group: t.command.groupCommands, run: () => { void useAnalysisStore.getState().detectPeaks(); } },

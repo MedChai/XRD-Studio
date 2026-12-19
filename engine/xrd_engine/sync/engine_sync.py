@@ -1261,14 +1261,15 @@ class SyncManager:
                         self._release_lock(remote, device_id)
 
             self.db.set_meta("last_sync_at", utc_now_iso())
-            task.phase = "完成"
-            task.status = "done"
             task.result = {
                 "pulled": pulled,
                 "pushed": pushed,
                 "lastSyncAt": self.db.get_meta("last_sync_at"),
                 "dirtyCount": self._dirty_count(),
             }
+            # 前端看到 done 后可立即关闭引擎安装更新，此时必须已完成读库并交付结果。
+            task.phase = "完成"
+            task.status = "done"
         except Exception as exc:
             if str(getattr(exc, "reason", "")) == "同步已取消":
                 task.status = "cancelled"

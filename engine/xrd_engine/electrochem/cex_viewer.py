@@ -10,6 +10,7 @@ import re
 import shutil
 import struct
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain, pairwise
 from pathlib import Path
@@ -115,6 +116,24 @@ class Document:
     info: dict
 
 
+@dataclass(frozen=True)
+class _PlotQuery:
+    digest: str
+    kind: str
+    first: int
+    last: int
+    cycles: str
+    cycle: int | None  # 兼容旧版单圈请求
+    direction: str
+    ignore_rest: bool
+    base_cycle: int | None
+    record_start: int | None
+    record_end: int | None
+
+
+PLOT_CACHE_LIMIT = 48
+
+
 def _stamp(path: Path) -> tuple[int, int]:
     stat = path.stat()
     return stat.st_size, stat.st_mtime_ns
@@ -131,6 +150,7 @@ class CexViewer:
         self.dqdv_cache: OrderedDict[tuple[str, str, int, DqdvSettings], dict] = OrderedDict()
         self.gitt_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
         self.gitt_last: dict[str, tuple[dict, str, dict]] = {}
+        self.plot_cache: OrderedDict[_PlotQuery, dict] = OrderedDict()
         self.activation_cache: OrderedDict[str, tuple[int | None, str]] = OrderedDict()
 
     def _document(self, key: str) -> Document:
@@ -264,7 +284,7 @@ class CexViewer:
                 if doc.digest != sha256_of_file(source) or stamp != _stamp(source):
                     raise CexError("CEX 正在写入，暂未能获得一致的快照，请稍后重新打开")
                 file = self._file(doc)
-                doc.info.update(counts=file.counts, **file.session_info())
+                doc.info.update(counts=file.counts, sha256=doc.digest, **file.session_info())
                 self.documents[key] = doc
                 return doc.info
             except Exception:
@@ -355,7 +375,7 @@ class CexViewer:
         old_digest = doc.digest
         doc.stamp = _stamp(doc.source)
         doc.digest = sha256_of_file(doc.path)
-        doc.info["massMg"] = verified.mass_mg
+        doc.info.update(massMg=verified.mass_mg, sha256=doc.digest)
         self.gitt_last.pop(doc.id, None)
         for cache_key in [k for k in self.gitt_cache if k[0] == old_digest]:
             self.gitt_cache.pop(cache_key, None)
@@ -406,6 +426,7 @@ class CexViewer:
         self.gitt_cache.clear()
         self.gitt_last.clear()
         self.activation_cache.clear()
+        self.plot_cache.clear()
         if self.directory.is_dir():
             shutil.rmtree(self.directory, ignore_errors=True)
 
@@ -811,24 +832,50 @@ class CexViewer:
 
     def plot(self, p: dict) -> dict:
         doc = self._document(p.get("id"))
-        file = self._file(doc)
         kind = p.get("kind", "time")
         if kind not in {"time", "voltageCapacity", "cycles", "specificCycles", "steps"}:
             raise CexError("未知的 CEX 曲线类型")
-        size = file.counts["cycles"]
+        # 文档元数据来自同一份只读快照。命中缓存时无需切换唯一的 DLL 句柄。
+        size = doc.info["counts"]["cycles"]
         first = int(p.get("first", 1))
         last = int(p.get("last", size or 1))
         if not 1 <= first <= last <= max(size, 1):
             raise CexError("曲线的循环范围无效")
+        overlay = kind == "voltageCapacity"
+        direction = p.get("direction", "both") if overlay else "both"
+        if direction not in {"both", "charge", "discharge"}:
+            raise CexError("请选择充电、放电或充放电")
+        cycles = str(p.get("cycles") or "").strip() if overlay else ""
+        base = p.get("baseCycle") if kind in {"cycles", "specificCycles"} else None
+        if base is not None and (type(base) is not int or not 1 <= base <= size):
+            raise CexError("保持率基准圈序号无效")
+        query = _PlotQuery(
+            doc.digest, kind, first, last, cycles,
+            int(p["cycle"]) if overlay and not cycles and p.get("cycle") is not None else None,
+            direction, overlay and bool(p.get("ignoreRest")), base,
+            int(p["recordStart"]) if kind == "time" and p.get("recordStart") is not None else None,
+            int(p["recordEnd"]) if kind == "time" and p.get("recordEnd") is not None else None,
+        )
+        if p.get("preview") is True:
+            return self._render_plot(doc, query, preview=True)
+        if query in self.plot_cache:
+            self.plot_cache.move_to_end(query)
+            return deepcopy(self.plot_cache[query])
+        result = self._render_plot(doc, query, preview=False)
+        self.plot_cache[query] = deepcopy(result)
+        if len(self.plot_cache) > PLOT_CACHE_LIMIT:
+            self.plot_cache.popitem(last=False)
+        return result
+
+    def _render_plot(self, doc: Document, query: _PlotQuery, *, preview: bool) -> dict:
+        file = self._file(doc)
+        size = file.counts["cycles"]
+        kind, first, last = query.kind, query.first, query.last
         indices = range(first - 1, last) if size else range(0)
-        preview = p.get("preview") is True
         if kind == "voltageCapacity":
-            direction_filter = p.get("direction", "both")
-            if direction_filter not in {"both", "charge", "discharge"}:
-                raise CexError("请选择充电、放电或充放电")
-            directions = ("charge", "discharge") if direction_filter == "both" else (direction_filter,)
-            ignore_rest = bool(p.get("ignoreRest"))
-            cycles_expr = str(p.get("cycles") or "").strip()
+            directions = ("charge", "discharge") if query.direction == "both" else (query.direction,)
+            ignore_rest = query.ignore_rest
+            cycles_expr = query.cycles
             if size == 0:
                 return {
                     "series": [],
@@ -842,8 +889,8 @@ class CexViewer:
                         "请使用步长如 1-100s5 或缩小范围"
                     )
                 sampled, custom, total_in_range = False, True, len(selected_indices)
-            elif p.get("cycle") is not None:
-                selected = int(p["cycle"]) - 1
+            elif query.cycle is not None:
+                selected = query.cycle - 1
                 if not 0 <= selected < size:
                     return {
                         "series": [],
@@ -892,9 +939,10 @@ class CexViewer:
             }
         if kind == "time":
             a, b = _section(file, indices, "records")
-            if p.get("recordStart") is not None or p.get("recordEnd") is not None:
-                a = max(0, int(p.get("recordStart", a)))
-                b = min(file.counts["records"], int(p.get("recordEnd", b)))
+            if query.record_start is not None:
+                a = max(0, query.record_start)
+            if query.record_end is not None:
+                b = min(file.counts["records"], query.record_end)
             return {"series": _time_series(file, a, b, preview=preview)}
         if kind == "steps":
             a, b = _section(file, indices, "steps")
@@ -905,12 +953,7 @@ class CexViewer:
         charge, discharge = ("sqCharge", "sqDischarge") if kind == "specificCycles" else (
             "qCharge", "qDischarge",
         )
-        base_param = p.get("baseCycle")
-        if base_param is not None:
-            if isinstance(base_param, bool) or not isinstance(base_param, int) or not 1 <= base_param <= max(size, 1):
-                raise CexError("保持率基准圈序号无效")
-            if size == 0:
-                raise CexError("保持率基准圈序号无效")
+        base_param = query.base_cycle
         auto_base_cycle, auto_reason = self._activation_base(doc, file)
         base_cycle = base_param if base_param is not None else auto_base_cycle
         is_auto = base_param is None or base_param == auto_base_cycle

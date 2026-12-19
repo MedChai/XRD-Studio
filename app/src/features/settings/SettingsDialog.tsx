@@ -9,6 +9,7 @@ import { engineCommand, revealPath } from "../../services/engine";
 import type { ThemeMode } from "../../types/engine";
 import { cn } from "../../components/cn";
 import { t } from "../../i18n";
+import { UpdateSettings } from "../update/UpdateSettings";
 import { SyncSettingsTab } from "../sync/SyncSettingsTab";
 
 /** tab 的标识用英文常量(与主题值等内部值一致),显示名走 t.settings.tab*。
@@ -173,11 +174,9 @@ export function SettingsDialog() {
               </div>
             )}
             {tab === "About" && (
-              <div className="flex flex-col gap-2">
+              <div className="flex h-full flex-col gap-2 overflow-y-auto pr-1">
                 <h3 className="text-[17px] font-semibold">{t.app.name}</h3>
-                <div className="text-[13px] text-[var(--text-secondary)]">
-                  {t.settings.version}
-                </div>
+                <UpdateSettings />
                 <div className="mt-4 text-[11px] leading-5 text-[var(--text-tertiary)]">
                   {t.settings.techStack}
                   <br />

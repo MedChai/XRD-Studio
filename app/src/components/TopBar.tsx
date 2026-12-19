@@ -4,6 +4,7 @@ import { Plus, RefreshCw, Search, Settings, TrendingUp } from "lucide-react";
 import { Button, IconButton, Segmented } from "../components/controls";
 import { ProjectSwitcher } from "./ProjectSwitcher";
 import { useSelectionStore, useSyncStore, useUiStore } from "../stores";
+import { useUpdateStore } from "../features/update/updateStore";
 import { t } from "../i18n";
 import { chooseEcFiles, showEcWorkspace, showXrdCompareWorkspace, showXrdWorkspace } from "../features/echem/open";
 
@@ -12,6 +13,7 @@ export function TopBar() {
     useUiStore();
   const ecActive = useSelectionStore((s) => s.cexActive);
   const xrdCompareActive = useSelectionStore((s) => s.xrdCompareActive);
+  const showUpdate = useUpdateStore((s) => !!s.available && s.available.version !== s.prefs.skippedVersion);
   const syncing = useSyncStore((s) => s.syncing);
   const syncConfigured = useSyncStore((s) => s.syncState?.configured ?? false);
   const dirtyCount = useSyncStore((s) => s.syncState?.dirtyCount ?? 0);
@@ -66,6 +68,14 @@ export function TopBar() {
           ) : null}
         </span>
       </IconButton>
+      {showUpdate && (
+        <button
+          className="rounded-full bg-[var(--selected)] px-2 py-1 text-[12px] font-medium text-[var(--accent)] hover:underline"
+          onClick={() => useUpdateStore.getState().setDialogOpen(true)}
+        >
+          {t.update.badge}
+        </button>
+      )}
       <IconButton title={t.topbar.settings} onClick={() => setSettingsOpen(true)}>
         <Settings size={16} />
       </IconButton>

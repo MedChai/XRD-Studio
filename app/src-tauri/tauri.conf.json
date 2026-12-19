@@ -25,7 +25,17 @@
       "csp": null
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE2RDZFMkIwMkEzNTkzQQpSV1E2V2FNQ0syNXRBWlh3YXhuOTRpU2kyekNuK2p1NWlpdkNnSkU2RG1kVUk2SFVPblBHWUZPSwo=",
+      "endpoints": ["https://github.com/MedChai/XRD-Studio/releases/latest/download/latest.json"],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  },
   "bundle": {
+    "createUpdaterArtifacts": true,
     "active": true,
     "targets": ["nsis"],
     "icon": [

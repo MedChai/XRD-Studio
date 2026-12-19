@@ -11,7 +11,9 @@ export function Button({
   className,
   disabled,
   title,
+  "aria-pressed": pressed,
 }: {
+  "aria-pressed"?: boolean;
   children: ReactNode;
   onClick?: () => void;
   kind?: "primary" | "secondary" | "ghost" | "danger";
@@ -29,7 +31,7 @@ export function Button({
     danger: "bg-[var(--danger)] text-white hover:opacity-90",
   };
   return (
-    <button className={cn(base, kinds[kind], className)} onClick={onClick} disabled={disabled} title={title}>
+    <button aria-pressed={pressed} className={cn(base, kinds[kind], className)} onClick={onClick} disabled={disabled} title={title}>
       {children}
     </button>
   );

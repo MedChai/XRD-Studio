@@ -21,11 +21,15 @@ import { RangeOverview } from "./features/plot/RangeOverview";
 import { PeakDrawer } from "./features/peaks/PeakDrawer";
 import { Inspector } from "./features/processing/Inspector";
 import { ImportSheet } from "./features/import/ImportSheet";
+import { useCexSession } from "./features/echem/cex/session";
+import { useChiSession } from "./features/echem/chi/session";
 import { CexWorkspace } from "./features/echem/cex/CexWorkspace";
 import { XrdCompareWorkspace } from "./features/compare/XrdCompareWorkspace";
 import { EcArchiveDialog } from "./features/echem/EcArchiveDialog";
 import { chooseEcFiles, routeDroppedPaths } from "./features/echem/open";
 import { CommandPalette } from "./features/settings/CommandPalette";
+import { UpdateDialog } from "./features/update/UpdateDialog";
+import { useUpdateStore } from "./features/update/updateStore";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { TrendPanel } from "./features/trend/TrendPanel";
 import { TransferDialog } from "./features/transfer/TransferDialog";
@@ -51,11 +55,17 @@ export default function App() {
   const curve = useAnalysisStore((s) => s.curve);
   const loadedDatasetId = useAnalysisStore((s) => s.loadedDatasetId);
   const cexActive = useSelectionStore((s) => s.cexActive);
+  const hasCex = useCexSession((s) => s.documents.length > 0);
+  const hasChi = useChiSession((s) => s.documents.length > 0);
+  const [ecMounted, setEcMounted] = useState(false);
+  if (!ecMounted && (cexActive || hasCex || hasChi)) setEcMounted(true);
   const xrdCompareActive = useSelectionStore((s) => s.xrdCompareActive);
   const trendOpen = useUiStore((s) => s.trendOpen);
   const setTrendOpen = useUiStore((s) => s.setTrendOpen);
   const [dragging, setDragging] = useState(false);
   const libraryLayout = useDefaultLayout({ id: "xrd-library", onlySaveAfterUserInteractions: true });
+
+  useEffect(() => useUpdateStore.getState().startScheduler(), []);
 
   // 主题初始化
   useEffect(() => {
@@ -170,9 +180,12 @@ export default function App() {
         <Separator className="pane-divider" aria-label="调整左侧列表宽度" title="拖动调整左侧列表宽度" />
         <Panel id="work-area" className="flex min-h-0">
           <main className="relative flex min-w-0 flex-1 flex-col">
-            {cexActive ? (
-              <CexWorkspace />
-            ) : xrdCompareActive ? (
+            {ecMounted && (
+              <div hidden={!cexActive} className="min-h-0 flex-1">
+                <CexWorkspace />
+              </div>
+            )}
+            {cexActive ? null : xrdCompareActive ? (
               <XrdCompareWorkspace />
             ) : (
               <>
@@ -199,6 +212,7 @@ export default function App() {
       <EcArchiveDialog />
       <CommandPalette />
       <SettingsDialog />
+      <UpdateDialog />
       <TransferDialog />
       <SyncStatusDialog />
       {trendOpen && <TrendPanel onClose={() => setTrendOpen(false)} />}

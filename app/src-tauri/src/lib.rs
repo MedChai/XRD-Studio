@@ -12,9 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tauri::Manager;
+use tauri_plugin_updater::UpdaterExt;
 
 /// 一个请求的响应通道:{"id": n, ...engine 响应}
 /// 一个响应 = JSON 头 + 可选二进制体(曲线信封,§9.1)。
@@ -43,11 +45,82 @@ fn engine() -> &'static Engine {
     })
 }
 
-/// sidecar 启动互斥锁:确保任意时刻只有一个线程在 spawn。
-static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// 持锁串行化启动和退出。安装期间禁止后台请求重新拉起引擎。
+static START_LOCK: Mutex<bool> = Mutex::new(false);
 
-fn start_lock() -> &'static Mutex<()> {
-    START_LOCK.get_or_init(|| Mutex::new(()))
+fn shutdown_engine_inner() -> Result<(), String> {
+    let mut stopping = START_LOCK.lock().unwrap();
+    *stopping = true;
+    let eng = engine();
+    *eng.stdin.lock().unwrap() = None;
+    let mut slot = eng.child.lock().unwrap();
+    let result = slot.as_mut().map(stop_child).transpose();
+    eng.pending.lock().unwrap().clear();
+    match result {
+        Ok(_) => {
+            *slot = None;
+            Ok(())
+        }
+        Err(e) => Err(format!("无法关闭分析引擎：{e}")),
+    }
+}
+
+fn stop_child(child: &mut Child) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    child.kill()?;
+    child.wait().map(|_| ())
+}
+
+#[tauri::command]
+async fn shutdown_engine() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(shutdown_engine_inner)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn resume_engine() {
+    // 安装失败后恢复按需启动。
+    *START_LOCK.lock().unwrap() = false;
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_flushes_and_exits_on_stdin_eof() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/D", "/C", "set /p input= & exit /b 42"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdin.take());
+        stop_child(&mut child).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(42));
+    }
+
+    #[test]
+    fn unresponsive_child_is_terminated_and_reaped() {
+        let mut child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        stop_child(&mut child).unwrap();
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
 }
 
 // ------------------------------------------------------------------
@@ -190,18 +263,30 @@ fn ensure_running(data_root: &std::path::Path, log_dir: &std::path::Path) -> Res
     let eng = engine();
     // 启动全程持锁:并发请求(如首屏 Promise.all)不能都穿过
     // "检查未运行 → spawn" 的间隙,否则 sidecar 被重复拉起。
-    let _start_guard = start_lock().lock().unwrap();
+    let stopping = START_LOCK.lock().unwrap();
+    if *stopping {
+        return Err("分析引擎正在关闭".into());
+    }
     if eng.stdin.lock().unwrap().is_some() {
         return Ok(()); // 已在运行(判定:stdin 句柄存在)
+    }
+
+    if eng.child.lock().unwrap().is_some() {
+        return Err("分析引擎正在关闭".into());
     }
 
     std::fs::create_dir_all(log_dir)
         .map_err(|e| format!("无法写入软件目录 {}：{e}", log_dir.display()))?;
     let mut command = sidecar_command(data_root);
     command.env("XRD_LOG_DIR", log_dir);
-    if std::env::var_os("XRD_DATA_ROOT").is_none() && std::env::var_os("XRD_LEGACY_DATA_ROOT").is_none() {
+    if std::env::var_os("XRD_DATA_ROOT").is_none()
+        && std::env::var_os("XRD_LEGACY_DATA_ROOT").is_none()
+    {
         if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-            command.env("XRD_LEGACY_DATA_ROOT", std::path::PathBuf::from(base).join("XRDStudio"));
+            command.env(
+                "XRD_LEGACY_DATA_ROOT",
+                std::path::PathBuf::from(base).join("XRDStudio"),
+            );
         }
     }
     let mut child = command
@@ -246,10 +331,9 @@ fn ensure_running(data_root: &std::path::Path, log_dir: &std::path::Path) -> Res
     }
 
     // reader 线程:响应按 id 派发;EOF 时清 pending 并标记进程退出
-    let (tx, rx) = mpsc::channel::<()>(); // ready 信标(引擎已 ready 前请求会排队在 OS pipe,这里不阻塞)
+    let pid = child.id();
     thread::spawn(move || {
         let mut stdout = stdout;
-        let _ = rx.recv();
         loop {
             match read_frame(&mut stdout) {
                 Ok((resp, body)) => {
@@ -263,6 +347,11 @@ fn ensure_running(data_root: &std::path::Path, log_dir: &std::path::Path) -> Res
                     }
                 }
                 Err(_) => {
+                    // 主动关闭由 shutdown_engine_inner 回收，旧 reader 不得清掉重启后的新进程。
+                    let _guard = START_LOCK.lock().unwrap();
+                    if engine().child.lock().unwrap().as_ref().map(Child::id) != Some(pid) {
+                        break;
+                    }
                     // 引擎退出:失败所有 pending,释放 stdin 使下次 ensure_running 重启
                     let leftover: Vec<Sender<Frame>> = {
                         let mut p = eng_pending();
@@ -283,13 +372,13 @@ fn ensure_running(data_root: &std::path::Path, log_dir: &std::path::Path) -> Res
                     let mut ch = engine().child.lock().unwrap();
                     if let Some(mut c) = ch.take() {
                         let _ = c.kill();
+                        let _ = c.wait();
                     }
                     break;
                 }
             }
         }
     });
-    let _ = tx.send(());
 
     let mut si = eng.stdin.lock().unwrap();
     *si = Some(Box::new(stdin) as Stdin);
@@ -308,7 +397,7 @@ fn eng_pending() -> std::sync::MutexGuard<'static, ResponseMap> {
 
 /// 响应打包约定(前端 engine.ts 按同一约定拆):
 ///
-///     [u32 BE jsonLen][json header][binary body]
+/// `[u32 BE jsonLen][json header][binary body]`
 ///
 /// 与引擎→Rust 的帧格式一致,前端只需实现一次拆包。用 ipc::Response
 /// 而不是 Value 是为了让二进制体走 Tauri 的原始字节通道 —— 若返回
@@ -323,20 +412,74 @@ fn pack_response(value: &Value, body: &[u8]) -> tauri::ipc::Response {
     tauri::ipc::Response::new(out)
 }
 
+// JS check() 的 proxy 只支持正向代理。镜像需要改写 URL 前缀，签名仍由插件验证。
+// 返回与插件 check 相同的 Webview 资源，下载、校验和安装全程复用官方 Update。
+#[tauri::command]
+async fn check_update_mirror(
+    webview: tauri::Webview,
+    endpoint: String,
+) -> Result<Option<Value>, String> {
+    const MANIFEST: &str =
+        "https://github.com/MedChai/XRD-Studio/releases/latest/download/latest.json";
+    const ASSETS: &str = "https://github.com/MedChai/XRD-Studio/releases/download/";
+    let prefix = endpoint.strip_suffix(MANIFEST).ok_or("无效的更新地址")?;
+    let url = tauri::Url::parse(prefix).map_err(|e| e.to_string())?;
+    if url.scheme() != "https"
+        || !prefix.ends_with('/')
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("请使用 HTTPS 更新镜像".into());
+    }
+    let updater = webview
+        .updater_builder()
+        .endpoints(vec![
+            tauri::Url::parse(&endpoint).map_err(|e| e.to_string())?
+        ])
+        .and_then(|builder| builder.timeout(Duration::from_secs(12)).build())
+        .map_err(|e| e.to_string())?;
+    let Some(mut update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if !update.download_url.as_str().starts_with(ASSETS) {
+        return Err("无效的安装包地址".into());
+    }
+    update.download_url = tauri::Url::parse(&format!("{prefix}{}", update.download_url))
+        .map_err(|e| e.to_string())?;
+    let mut metadata = serde_json::json!({
+        "currentVersion": update.current_version,
+        "version": update.version,
+        "body": update.body,
+        "date": update.raw_json.get("pub_date"),
+        "rawJson": update.raw_json,
+    });
+    metadata["rid"] = webview.resources_table().add(update).into();
+    Ok(Some(metadata))
+}
+
 #[tauri::command]
 async fn engine_command(cmd: String, payload: String) -> Result<tauri::ipc::Response, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位软件目录：{e}"))?;
     let dir = exe.parent().ok_or("无法定位软件目录")?;
     // A binary launched directly from this checkout must use the same library as start.bat.
-    let software = dir.ancestors().nth(4).filter(|root| {
-        (dir == root.join("app/src-tauri/target/release") || dir == root.join("app/src-tauri/target/debug"))
-            && root.join("start.bat").is_file()
-    }).unwrap_or(dir);
+    let software = dir
+        .ancestors()
+        .nth(4)
+        .filter(|root| {
+            (dir == root.join("app/src-tauri/target/release")
+                || dir == root.join("app/src-tauri/target/debug"))
+                && root.join("start.bat").is_file()
+        })
+        .unwrap_or(dir);
     let base = software.join("XRDStudio");
     let data_root = std::env::var_os("XRD_DATA_ROOT")
-        .map(std::path::PathBuf::from).unwrap_or_else(|| base.join("library"));
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| base.join("library"));
     let log_dir = std::env::var_os("XRD_LOG_DIR")
-        .map(std::path::PathBuf::from).unwrap_or_else(|| base.join("logs"));
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| base.join("logs"));
     ensure_running(&data_root, &log_dir)?;
 
     let id = engine().next_id.fetch_add(1, Ordering::SeqCst);
@@ -345,23 +488,22 @@ async fn engine_command(cmd: String, payload: String) -> Result<tauri::ipc::Resp
     let request = serde_json::json!({ "id": id, "cmd": cmd, "payload": payload });
 
     let (tx, rx) = mpsc::channel();
-    eng_pending().insert(id, tx);
-
     {
         let mut si = engine().stdin.lock().unwrap();
-        let writer = si
-            .as_mut()
-            .ok_or_else(|| "分析引擎未运行".to_string())?;
-        write_frame(writer, &request).map_err(|e| format!("发送请求失败:{e}"))?;
+        let writer = si.as_mut().ok_or_else(|| "分析引擎未运行".to_string())?;
+        eng_pending().insert(id, tx);
+        if let Err(e) = write_frame(writer, &request) {
+            eng_pending().remove(&id);
+            return Err(format!("发送请求失败:{e}"));
+        }
     }
 
-    let timeout = std::time::Duration::from_secs(120);
-    let (resp, body) = rx
-        .recv_timeout(timeout)
-        .map_err(|_| "分析引擎无响应(超时)".to_string())?;
-
-    // 摘除本次注册(reader 线程已取出,这里只防御竞态残留)
+    let response = rx.recv_timeout(Duration::from_secs(120));
     eng_pending().remove(&id);
+    let (resp, body) = response.map_err(|e| match e {
+        mpsc::RecvTimeoutError::Timeout => "分析引擎无响应(超时)",
+        mpsc::RecvTimeoutError::Disconnected => "分析引擎已关闭",
+    })?;
     Ok(pack_response(&resp, &body))
 }
 
@@ -373,14 +515,29 @@ pub fn run() {
         .setup(|app| {
             if cfg!(dev) {
                 if let Some(window) = app.get_webview_window("main") {
-                    window.set_title(&format!("XRD Studio {}（开发版）", app.package_info().version))?;
+                    window.set_title(&format!(
+                        "XRD Studio {}（开发版）",
+                        app.package_info().version
+                    ))?;
                 }
             }
             Ok(())
         })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![engine_command])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .invoke_handler(tauri::generate_handler![
+            engine_command,
+            shutdown_engine,
+            resume_engine,
+            check_update_mirror
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                let _ = shutdown_engine_inner();
+            }
+        });
 }

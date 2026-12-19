@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
+import { chartInitOptions, chartResizeObserver, useChartTheme } from "../../plot/chartLifecycle";
 import { ImageDown, Maximize2 } from "lucide-react";
 import { IconButton } from "../../../components/controls";
 import { exportEcFigure, exportFigureSvg } from "../../../services/exports";
-import { useAppStore } from "../../../stores";
 import { t } from "../../../i18n";
 import type { FigureFont } from "../../../services/figure";
 import {
@@ -307,8 +307,7 @@ export function ChiChart({
   const element = useRef<HTMLDivElement>(null);
   const chart = useRef<echarts.ECharts>(null);
   const [size, setSize] = useState<[number, number]>([1, 1]);
-  const themeMode = useAppStore((s) => s.theme);
-  const [themeRevision, setThemeRevision] = useState(0);
+  const theme = useChartTheme();
   const [exportSnapshot, setExportSnapshot] = useState<{
     view: View;
     traces: Trace[];
@@ -319,20 +318,16 @@ export function ChiChart({
 
   useEffect(() => {
     if (!element.current) return;
-    const instance = echarts.init(element.current, undefined, { renderer: "canvas" });
+    const instance = echarts.init(element.current, undefined, chartInitOptions(element.current));
     chart.current = instance;
-    const observer = new ResizeObserver(([entry]) => {
-      const { width, height } = entry.contentRect;
-      instance.resize();
+    const observer = chartResizeObserver((width, height) => {
+      instance.resize({ width, height });
       setSize([width, height]);
     });
     observer.observe(element.current);
     instance.getZr().on("dblclick", () => instance.dispatchAction({ type: "dataZoom", start: 0, end: 100 }));
-    const themeObserver = new MutationObserver(() => setThemeRevision((value) => value + 1));
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     return () => {
       observer.disconnect();
-      themeObserver.disconnect();
       instance.dispose();
       chart.current = null;
     };
@@ -341,10 +336,17 @@ export function ChiChart({
   const xRangeMin = xRange?.min;
   const xRangeMax = xRange?.max;
 
+  const config = useMemo(() => ({
+    view, traces, equalAspect,
+    range: xRangeMin != null || xRangeMax != null ? { min: xRangeMin, max: xRangeMax } : undefined,
+  }), [view, traces, equalAspect, xRangeMin, xRangeMax]);
+  const previousConfig = useRef<typeof config | null>(null);
   useEffect(() => {
-    const range = xRangeMin != null || xRangeMax != null ? { min: xRangeMin, max: xRangeMax } : undefined;
-    chart.current?.setOption(makeOption(view, traces, ...size, range, equalAspect), { notMerge: true });
-  }, [view, traces, size, themeMode, themeRevision, xRangeMin, xRangeMax, equalAspect]);
+    // 尺寸和主题变化只重算布局，数据、坐标范围或分析视图变化才复位缩放。
+    const option = makeOption(config.view, config.traces, ...size, config.range, config.equalAspect);
+    chart.current?.setOption(option, { notMerge: previousConfig.current !== config });
+    previousConfig.current = config;
+  }, [config, size, theme]);
 
   return (
     <div className="chi-chart">

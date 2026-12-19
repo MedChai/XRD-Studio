@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import * as echarts from "echarts";
+import { chartInitOptions, chartResizeObserver, useChartTheme } from "./chartLifecycle";
 
 export type SliderRange = { from: number; to: number };
 export type SliderPoint = [number, number | null];
@@ -28,6 +29,7 @@ export function RangeSlider({
 }) {
   const element = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const chartTheme = useChartTheme();
   const applied = useRef<SliderRange | null>(null);
   const settings = useRef({ range, onChange, onCommit, wholeNumbers });
 
@@ -38,9 +40,9 @@ export function RangeSlider({
   useEffect(() => {
     const node = element.current;
     if (!node) return;
-    const chart = echarts.init(node, undefined, { renderer: "canvas" });
+    const chart = echarts.init(node, undefined, chartInitOptions(node));
     chartRef.current = chart;
-    const observer = new ResizeObserver(() => chart.resize());
+    const observer = chartResizeObserver((width, height) => chart.resize({ width, height }));
     observer.observe(node);
 
     let frame = 0;
@@ -151,7 +153,7 @@ export function RangeSlider({
       }],
     }, { notMerge: true });
     applied.current = target;
-  }, [min, max, points, wholeNumbers, compact, insets]);
+  }, [min, max, points, wholeNumbers, compact, insets, chartTheme]);
 
   useEffect(() => {
     const chart = chartRef.current;

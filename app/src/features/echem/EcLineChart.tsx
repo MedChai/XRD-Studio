@@ -10,6 +10,7 @@
 
 import { useEffect, useRef, useState, type RefObject } from "react";
 import * as echarts from "echarts";
+import { chartInitOptions, chartResizeObserver, useChartTheme } from "../plot/chartLifecycle";
 import { Download } from "lucide-react";
 import { exportEcFigure, exportFigureSvg } from "../../services/exports";
 import { useUiStore } from "../../stores";
@@ -119,7 +120,7 @@ export function EcLineChart({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const chart = echarts.init(el, undefined, { renderer: "canvas" });
+    const chart = echarts.init(el, undefined, chartInitOptions(el));
     chartRef.current = chart;
 
     chart.getZr().on("dblclick", () => {
@@ -158,7 +159,7 @@ export function EcLineChart({
       }
       if (nearest) onRecord(nearest.record, nearest.name);
     });
-    const ro = new ResizeObserver(() => chart.resize());
+    const ro = chartResizeObserver((width, height) => chart.resize({ width, height }));
     ro.observe(el);
     return () => {
       ro.disconnect();
@@ -167,6 +168,8 @@ export function EcLineChart({
     };
   }, []);
 
+  const theme = useChartTheme();
+  const previousTheme = useRef(theme);
   const xRangeMin = xRange?.min;
   const xRangeMax = xRange?.max;
 
@@ -289,9 +292,11 @@ export function EcLineChart({
             : []),
         ],
       },
-      { notMerge: true },
+      // 换色时合并配置，保留当前缩放和图例选择。
+      { notMerge: previousTheme.current === theme },
     );
-  }, [series, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax]);
+    previousTheme.current = theme;
+  }, [series, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax, theme]);
 
   // 单独更新系列样式，切换模式时保留当前缩放和图例选择。
   useEffect(() => {
@@ -337,7 +342,7 @@ export function EcLineChart({
         };
       }),
     }, { replaceMerge: ["series"] });
-  }, [series, mode, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax]);
+  }, [series, mode, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax, theme]);
 
   useEffect(() => {
     if (focusedPoint === undefined) return;
@@ -355,7 +360,7 @@ export function EcLineChart({
         };
       }),
     });
-  }, [series, mode, focusedPoint, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax]);
+  }, [series, mode, focusedPoint, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax, theme]);
 
   return (
     // 外层只做定位(按钮要压在图上);echarts.init 独占内层 ref div,

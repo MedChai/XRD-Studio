@@ -13,6 +13,7 @@
 
 import { memo, useEffect, useMemo, useRef } from "react";
 import * as echarts from "echarts";
+import { chartResizeObserver } from "./chartLifecycle";
 import type { PeakResult } from "../../types/engine";
 import {
   useAnalysisStore,
@@ -287,7 +288,7 @@ function XRDChartInner({ onPeakClick }: Props) {
     };
     chart.on("dataZoom", onZoom);
 
-    const ro = new ResizeObserver(() => chart.resize());
+    const ro = chartResizeObserver(() => chart.resize());
     ro.observe(ref.current);
     return () => {
       if (raf) cancelAnimationFrame(raf);

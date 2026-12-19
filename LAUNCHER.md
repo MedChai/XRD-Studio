@@ -72,7 +72,7 @@ grep -n '[^ -~]' _launcher.ps1    # 应当没有任何输出
 
 ## 打包安装包（给别的电脑用）
 
-双击 `build-installer.bat`（或在 `app` 下跑 `npx tauri build --bundles nsis`）。
+双击 `build-installer.bat`。脚本优先使用环境变量指定的签名密钥，再查找 `%USERPROFILE%\.tauri\xrd-studio.key`。未配置密钥时仅构建本地安装包，不生成自动更新签名。
 产物：
 
 ```text
@@ -83,7 +83,26 @@ app\src-tauri\target\release\bundle\nsis\XRD Studio_<版本号>_x64-setup.exe
 `xrd-engine.exe` + `_internal\`），装完即可用，**不需要**本仓库、Node、
 Rust 或 `engine\.venv`。WebView2 用 embedBootstrapper（缺运行时会静默装）。
 
-构建完成后，Tauri 会打印本次安装包的完整路径。设置了 `CARGO_TARGET_DIR` 时，安装包在该目录下的 `release/bundle/nsis` 中。
+构建完成后，脚本还会将经过核对的安装包复制到项目根目录。请使用默认的 `app/src-tauri/target` 构建目录。
+
+## 发布带自动更新的 Windows 版本
+
+首次发布前请备份 `%USERPROFILE%\.tauri\xrd-studio.key` 和对应的 `.pub` 文件。私钥没有密码，务必加密保管，禁止放入仓库、安装包或 GitHub Release。以后发布必须使用同一把密钥，已安装的客户端会用内置公钥验证安装包。
+
+在仓库根目录运行以下命令。需要 GitHub CLI 已登录、`origin` 指向 `MedChai/XRD-Studio`，以及 `engine\build\windows-toolchain\use.ps1` 所提供的 Windows 工具链。
+
+```bat
+release.bat patch -DryRun
+release.bat patch -DryRun -Build -Notes "新增应用内自动更新"
+release.bat patch -Notes "新增应用内自动更新"
+```
+
+- 第一条运行检查和测试，预览版本号、更新日志与使用占位签名的 `latest.json`。工作区有改动时会提示。
+- 第二条额外在本机构建和签名。结束后恢复版本文件和更新日志，保留本地安装包、`target/release` 构建和 `engine/build/release-stage/v<版本号>/` 下的发布文件。`start.bat` 可能会选用该测试构建。
+- 第三条用于正式发布。先整理并提交待发布的改动，保持工作区干净。脚本构建完成后显示版本、说明、文件大小和清单。仅在输入 `Y` 后才提交版本文件和更新日志、创建标签、推送当前分支和全部本地标签，并在 GitHub 正式发布安装包、`.sig` 与 `latest.json`。输入 `N` 取消并恢复版本文件。
+- `patch` 可换成 `minor`、`major` 或高于当前版本的 `X.Y.Z`。省略版本时会询问。发布说明可用 `-NotesFile` 指向 UTF-8 文件，也可交互输入多行，留空时取最近标签以来的提交标题。`-KeyPath` 可指定仓库外的私钥。`-SkipTests` 跳过前后端测试。
+
+`0.5.2` 及更早的安装版需先从 [GitHub Releases](https://github.com/MedChai/XRD-Studio/releases/latest) 手动安装首个带更新器的版本。此后可在「设置 → 关于」选择检查频率，或从命令面板手动检查。配置可信 HTTPS 镜像后，清单和安装包都会尝试使用镜像，失败时改用 GitHub。更新期间会先下载并校验签名，再保存修改、停止分析引擎并安装重启。
 
 ## 前置依赖
 

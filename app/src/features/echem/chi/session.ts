@@ -1,6 +1,7 @@
 /** 辰华 CV/EIS 文档会话。与蓝电 session 并列,共用一个电化学工作区:
  *  选中哪类文档由 selection.ecDocKind 决定。 */
 import { create } from "zustand";
+import { rememberDocument } from "../tabs";
 import { useEcLibraryStore, useProjectStore, useSelectionStore, useUiStore } from "../../../stores";
 import { useCexSession } from "../cex/session";
 import { chiCommand, errorText, type ChiFile, type ChiFit } from "./model";
@@ -23,6 +24,7 @@ export const useChiSession = create<ChiSession>((set, get) => ({
   active: null,
   pending: 0,
   select: (id) => {
+    latestOpen++;
     const doc = get().documents.find((item) => item.id === id);
     if (!doc) return;
     set({ active: id });
@@ -36,7 +38,7 @@ export const useChiSession = create<ChiSession>((set, get) => ({
       const next = documents[documents.length - 1];
       const selection = useSelectionStore.getState();
       if (next) {
-        if (selection.ecDocKind === "chi") get().select(next.id);
+        if (selection.cexActive && selection.ecDocKind === "chi") get().select(next.id);
         else set({ active: next.id });
       } else {
         set({ active: null });
@@ -47,7 +49,7 @@ export const useChiSession = create<ChiSession>((set, get) => ({
         }
       }
     }
-    void chiCommand("close", { id }).catch(() => {});
+    release(id);
   },
   closeArchived: (chiId) => {
     for (const doc of get().documents.filter((item) => item.chiId === chiId)) get().close(doc.id);
@@ -64,9 +66,14 @@ export const useChiSession = create<ChiSession>((set, get) => ({
 }));
 
 function remember(doc: ChiFile) {
-  useChiSession.setState((state) => ({
-    documents: [...state.documents.filter((old) => old.id !== doc.id), doc],
-  }));
+  const state = useChiSession.getState();
+  const { documents, active, replacedId } = rememberDocument(state.documents, state.active, doc);
+  useChiSession.setState({ documents, active });
+  if (replacedId) release(replacedId);
+}
+
+function release(id: string) {
+  void chiCommand("close", { id }).catch(() => {});
 }
 
 let latestOpen = 0;

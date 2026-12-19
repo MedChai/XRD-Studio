@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  cexCommand, errorText,
-  type CexDirectionFilter, type CexOverlayInfo, type CexPlotKind, type CexRetentionInfo, type CexSeries,
-} from "./model";
+import { cexCommand, errorText, type CexDirectionFilter, type CexPlotKind } from "./model";
+import { plotCache, type PlotResult } from "./cache";
 
 interface PlotRequest {
   key: string;
@@ -19,15 +17,6 @@ interface PlotRequest {
   preview: boolean;
 }
 
-interface PlotResult {
-  key: string;
-  kind: CexPlotKind;
-  series: CexSeries[];
-  retention?: CexRetentionInfo;
-  overlay?: CexOverlayInfo;
-  error?: string;
-}
-
 export function useCexPlot(request: PlotRequest) {
   const [plot, setPlot] = useState<PlotResult>();
   const wanted = useRef<PlotRequest | null>(null);
@@ -36,6 +25,12 @@ export function useCexPlot(request: PlotRequest) {
   useEffect(() => () => { wanted.current = null; }, []);
 
   useEffect(() => {
+    const cached = !request.preview && plotCache.get(request.key);
+    if (cached) {
+      wanted.current = null;
+      setPlot(cached);
+      return;
+    }
     wanted.current = request;
     if (running.current) return;
     running.current = true;
@@ -47,14 +42,14 @@ export function useCexPlot(request: PlotRequest) {
           const { key, ...payload } = current;
           const { kind, preview } = payload;
           try {
-            const { series, retention, overlay } = await cexCommand<{
-              series: CexSeries[];
-              retention?: CexRetentionInfo;
-              overlay?: CexOverlayInfo;
-            }>("plot", payload);
+            const fetch = async () => ({
+              ...await cexCommand<Pick<PlotResult, "series" | "retention" | "overlay">>("plot", payload),
+              key, kind,
+            });
+            const result = await (preview ? fetch() : plotCache.load(payload.id, key, fetch));
             const next = wanted.current;
             if (next?.key === key || (preview && next?.preview && next.kind === kind)) {
-              setPlot({ key, kind, series, retention, overlay });
+              setPlot(result);
             }
           } catch (error) {
             if (!preview && wanted.current?.key === key) setPlot({ key, kind, series: [], error: errorText(error) });

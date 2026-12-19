@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button } from "../../../components/controls";
 import { RangeSlider, type SliderPoint } from "../../plot/RangeSlider";
+import { overviewCache } from "./cache";
 import { cexCommand, type CexSeries } from "./model";
 
 export function CexCycleOverview({ id, total, first, last, preview, apply }: {
@@ -15,14 +16,15 @@ export function CexCycleOverview({ id, total, first, last, preview, apply }: {
 
   useEffect(() => {
     if (total <= 1) return;
+    const key = id + ":" + total;
     let current = true;
-    void cexCommand<{ series: CexSeries[] }>("plot", { id, kind: "cycles", first: 1, last: total }).then(({ series }) => {
-      if (!current) return;
+    void overviewCache.load(id, key, async () => {
+      const { series } = await cexCommand<{ series: CexSeries[] }>("plot", { id, kind: "cycles", first: 1, last: total });
       const discharge = series.find((curve) => curve.name === "放电" && curve.points.some((point) => point[1] != null));
       const source = (discharge ?? series.find((curve) => curve.name === "充电"))?.points ?? [];
       const max = source.reduce((peak, [, value]) => Math.max(peak, value ?? 0), 0) || 1;
-      setPoints(source.map(([cycle, value]) => [cycle, value == null ? null : (value / max) * 100]));
-    }, () => { /* The range remains usable without a capacity preview. */ });
+      return source.map<SliderPoint>(([cycle, value]) => [cycle, value == null ? null : (value / max) * 100]);
+    }).then((result) => { if (current) setPoints(result); }, () => { /* The range remains usable without a capacity preview. */ });
     return () => { current = false; };
   }, [id, total]);
 

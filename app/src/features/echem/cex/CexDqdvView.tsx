@@ -5,6 +5,7 @@ import { COMPARE_COLORS } from "../../../services/engine";
 import { exportCexDqdvCurves, exportDqdvTable } from "../../../services/exports";
 import { useUiStore } from "../../../stores";
 import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
+import { keepOpen, refreshSources } from "../tabs";
 import { DqdvHeatmap } from "./DqdvHeatmap";
 import { displayNumber, DqdvPeaks, peakRows } from "./DqdvPeaks";
 import {
@@ -54,6 +55,7 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
   const [run, setRun] = useState<DqdvRun>();
   const [progress, setProgress] = useState("");
   const task = useRef<AbortController | null>(null);
+  const runningIds = useRef<string[]>([]);
   const [sourceId, setSourceId] = useState(primary.id);
   const [heatDirection, setHeatDirection] = useState<Direction>("charge");
   const [page, setPage] = useState(0);
@@ -67,6 +69,32 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
   const sourceRequest = useRef(0);
   const [exporting, setExporting] = useState(false);
   const notify = useUiStore((s) => s.showToast);
+
+  const byId = useMemo(() => new Map(docs.map((doc) => [doc.id, doc])), [docs]);
+  useEffect(() => {
+    const open = new Set(byId.keys());
+    if (runningIds.current.some((id) => !open.has(id))) {
+      task.current?.abort();
+      task.current = null;
+      runningIds.current = [];
+      setProgress("");
+    }
+    sourceRequest.current++;
+    setChecked((prev) => prev.every((id) => open.has(id)) ? prev : prev.filter((id) => open.has(id)));
+    setExpressions((prev) => keepOpen(prev, open));
+    setMasses((prev) => keepOpen(prev, open));
+    setFocus((prev) => prev && open.has(prev.id) ? prev : null);
+    setSourceId((prev) => open.has(prev) ? prev : primary.id);
+    setSource((prev) => prev && open.has(prev.ref.source.doc.id) ? prev : undefined);
+  }, [byId, primary.id]);
+
+  if (run) {
+    const sources = refreshSources(run.sources, byId);
+    if (sources !== run.sources) {
+      // 写回质量只改变文件头，原始 dQ/dV 仍有效，导出需引用最新摘要。
+      setRun({ ...run, sources: sources.map((item) => ({ ...item, sha256: item.doc.sha256 ?? item.sha256 })) });
+    }
+  }
 
   const selected = docs.filter((doc) => checked.includes(doc.id) && doc.counts.cycles > 0);
   const proposed = { gridMv: Number(grid), smoothingMv: Number(smooth) };
@@ -155,6 +183,7 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     task.current?.abort();
     const controller = new AbortController();
     task.current = controller;
+    runningIds.current = selections.map(({ doc }) => doc.id);
     setFocus(null);
     setPage(0);
     setSource(undefined);
@@ -165,6 +194,7 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     });
     if (task.current === controller) {
       task.current = null;
+      runningIds.current = [];
       setRun(result);
       setProgress("");
     }

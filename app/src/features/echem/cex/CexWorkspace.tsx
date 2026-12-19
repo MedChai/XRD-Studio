@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { Activity, BatteryCharging, Download, FolderOpen, Info, Layers, Pencil, X } from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
@@ -17,6 +17,7 @@ import {
   type CexDirectionFilter, type CexDocument, type CexLocation,
   type CexOverlayInfo, type CexPlotKind, type CexRetentionInfo, type CexSeries, type Unit,
 } from "./model";
+import { keepOpen, syncTabs, type CexTool, type TabMemory } from "../tabs";
 import { useCexSession } from "./session";
 import { ChiDocumentView } from "../chi/ChiWorkspace";
 import { useChiSession } from "../chi/session";
@@ -325,7 +326,7 @@ function OverlayBar({
   );
 }
 
-function CexDocumentView({ doc }: { doc: CexDocument }) {
+function CexDocumentView({ doc, active }: { doc: CexDocument; active: boolean }) {
   const size = doc.counts.cycles;
   const [range, setRange] = useState({ first: 1, last: size || 1 });
   const [dragRange, setDragRange] = useState<typeof range | null>(null);
@@ -346,6 +347,15 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
   const [sideBySide, setSideBySide] = useState(() => window.matchMedia(sideBySideQuery).matches);
   const orientation = sideBySide ? "horizontal" : "vertical";
   const layout = useDefaultLayout({ id: `xrd-cex-${orientation}`, onlySaveAfterUserInteractions: true });
+  // 同时挂载的面板需要唯一 DOM id；保存时仍沿用共享布局原有的两个键。
+  const chartId = "cex-chart-" + doc.id;
+  const tableId = "cex-table-" + doc.id;
+  const initialLayout = useMemo(() => {
+    const saved = layout.defaultLayout;
+    if (saved?.["cex-chart"] && saved["cex-table"]) {
+      return { [chartId]: saved["cex-chart"], [tableId]: saved["cex-table"] };
+    }
+  }, [layout.defaultLayout, chartId, tableId]);
   const lastSeek = useRef(0);
   const current = useSelectionStore((s) => s.sampleId);
   const activeRange = dragRange ?? range;
@@ -459,9 +469,12 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
           </Button>
         )}
       </div>
-      <Group key={orientation} orientation={orientation} className="min-h-0 flex-1" defaultLayout={layout.defaultLayout}
-        onLayoutChanged={layout.onLayoutChanged}>
-        <Panel id="cex-chart" defaultSize={sideBySide ? "51%" : "45%"} minSize={sideBySide ? 290 : 190}>
+      <Group key={orientation} orientation={orientation} className="min-h-0 flex-1" defaultLayout={initialLayout}
+        onLayoutChanged={(sizes, meta) => {
+          if (!active || !(sizes[chartId] > 0 && sizes[tableId] > 0)) return;
+          layout.onLayoutChanged({ "cex-chart": sizes[chartId], "cex-table": sizes[tableId] }, meta);
+        }}>
+        <Panel id={chartId} defaultSize={sideBySide ? "51%" : "45%"} minSize={sideBySide ? 290 : 190}>
           <section aria-label="蓝电曲线" className="flex h-full min-h-0 min-w-0 flex-col">
             <div className="flex flex-wrap items-center gap-2 border-b border-[var(--divider)] px-3 py-2">
               <select aria-label="曲线类型" className="cex-input" value={kind}
@@ -539,7 +552,7 @@ function CexDocumentView({ doc }: { doc: CexDocument }) {
           </section>
         </Panel>
         <Separator className="pane-divider" aria-label="调整蓝电曲线和数据表大小" title="拖动调整蓝电曲线和数据表大小" />
-        <Panel id="cex-table" minSize={sideBySide ? 250 : 125} className="flex flex-col">
+        <Panel id={tableId} minSize={sideBySide ? 250 : 125} className="flex flex-col">
           <CexDataPane doc={doc} {...range} base={base} focus={focus} locate={locate} selectCycle={() => {}} />
         </Panel>
       </Group>
@@ -626,6 +639,16 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<CompareResult>();
+  const drawSequence = useRef(0);
+  useEffect(() => {
+    const open = new Set(docs.map((item) => item.id));
+    setUnselected((prev) => {
+      const remaining = [...prev].filter((id) => open.has(id));
+      return remaining.length === prev.size ? prev : new Set(remaining);
+    });
+    setPerFile((prev) => keepOpen(prev, open));
+    setPerBaseCycle((prev) => keepOpen(prev, open));
+  }, [docs]);
   const notify = useUiStore((s) => s.showToast);
 
   const sources = useMemo(
@@ -637,6 +660,7 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
 
   const draw = useCallback(async () => {
     if (!sources.length) return;
+    const sequence = ++drawSequence.current;
     setBusy(true);
     setError("");
     try {
@@ -653,7 +677,7 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
             baseCycle: perBaseCycle[doc.id]?.trim() ? Number(perBaseCycle[doc.id].trim()) : null,
           })),
         });
-        setResult(rendered);
+        if (sequence === drawSequence.current) setResult(rendered);
       } else {
         const rendered = await cexCommand<Extract<CompareResult, { mode: "voltageCapacity" }>>("compare", {
           mode: "voltageCapacity",
@@ -664,13 +688,14 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
             cycles: perFile[doc.id]?.trim() || commonVq.trim() || "r1",
           })),
         });
-        setResult({ ...rendered, mode: "voltageCapacity" });
+        if (sequence === drawSequence.current) setResult({ ...rendered, mode: "voltageCapacity" });
       }
     } catch (failure) {
+      if (sequence !== drawSequence.current) return;
       setResult(undefined);
       setError(errorText(failure));
     } finally {
-      setBusy(false);
+      if (sequence === drawSequence.current) setBusy(false);
     }
   }, [
     sources, compareMode, metric, canOverlayCe, showEfficiency, alignFromBase,
@@ -678,12 +703,18 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
   ]);
 
   // 进入循环对比或切换对比类型时自动绘制一次，省去多余点击。
-  const autoKey = `${compareMode}:${metric}:${showEfficiency}:${alignFromBase}:${vqDirection}:${ignoreRest}:${sources.map((d) => d.id).join(",")}`;
+  const autoKey = `${compareMode}:${metric}:${showEfficiency}:${alignFromBase}:${vqDirection}:${ignoreRest}:${sources.map((d) => `${d.id}:${d.massMg}`).join(",")}`;
   const lastAutoRef = useRef("");
   useEffect(() => {
-    if (!sources.length || lastAutoRef.current === autoKey) return;
+    if (lastAutoRef.current === autoKey) return;
     lastAutoRef.current = autoKey;
-    void draw();
+    setResult(undefined);
+    if (sources.length) void draw();
+    else {
+      drawSequence.current++;
+      setBusy(false);
+      setError("");
+    }
   }, [autoKey, sources.length, draw]);
 
   const cyclingSeries = useMemo<EcSeries[]>(() => {
@@ -983,8 +1014,31 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
   );
 }
 
+/** 首次访问才挂载，之后保留组件的局部状态和图表实例。 */
+function KeepView({ visible, children }: { visible: boolean; children: ReactNode }) {
+  const [visited, setVisited] = useState(visible);
+  if (visible && !visited) setVisited(true);
+  if (!visited) return null;
+  return <div hidden={!visible} className="flex min-h-0 flex-1 flex-col">{children}</div>;
+}
+
+const CexTab = memo(function CexTab({ doc, docs, active, tool }: {
+  doc: CexDocument; docs: CexDocument[]; active: boolean; tool: CexTool;
+}) {
+  return (
+    <>
+      <div hidden={tool !== "browse"} className="flex min-h-0 flex-1 flex-col">
+        <CexDocumentView doc={doc} active={active && tool === "browse"} />
+      </div>
+      <KeepView visible={tool === "dqdv"}><CexDqdvView primary={doc} docs={docs} /></KeepView>
+      <KeepView visible={tool === "gitt"}><CexGittView primary={doc} docs={docs} /></KeepView>
+    </>
+  );
+});
+
 export function CexWorkspace() {
-  const [tool, setTool] = useState<"browse" | "dqdv" | "gitt">("browse");
+  const workspaceActive = useSelectionStore((s) => s.cexActive);
+  const [memory, setMemory] = useState<TabMemory>({ mounted: [], views: {} });
   const docs = useCexSession((s) => s.documents);
   const active = useCexSession((s) => s.active);
   const comparing = useCexSession((s) => s.comparing);
@@ -1000,6 +1054,19 @@ export function CexWorkspace() {
   const showingCex = useSelectionStore((s) => s.ecDocKind) === "cex";
   const doc = docs.find((item) => item.id === active);
   const chiDoc = showingCex ? undefined : chiDocs.find((item) => item.id === chiActive);
+  const currentId = showingCex ? (comparing ? null : doc?.id) : chiDoc?.id;
+  const open = useMemo(() => new Set([...docs, ...chiDocs].map((item) => item.id)), [docs, chiDocs]);
+  const nextMemory = syncTabs(memory, open, currentId ?? null);
+  if (nextMemory !== memory) setMemory(nextMemory);
+  const tool = doc ? memory.views[doc.id] ?? "browse" : "browse";
+  function toggleTool(target: "dqdv" | "gitt") {
+    if (!doc) return;
+    const away = currentId !== doc.id;
+    if (away) select(doc.id);
+    setMemory((prev) => ({
+      ...prev, views: { ...prev.views, [doc.id]: !away && tool === target ? "browse" : target },
+    }));
+  }
   const opening = pending + chiPending > 0;
   const tabClass = (current: boolean) => cn(
     "flex shrink-0 items-center rounded-[var(--radius-control)] border border-transparent",
@@ -1028,7 +1095,7 @@ export function CexWorkspace() {
               <div key={item.id} className={tabClass(current)}>
                 <button className="flex max-w-42 items-center gap-1.5 py-1 pl-2 pr-1 text-[12px]"
                   aria-current={current ? "page" : undefined}
-                  onClick={() => { setTool("browse"); select(item.id); }} title={item.path}>
+                  onClick={() => select(item.id)} title={item.path}>
                   <BatteryCharging size={13} className="shrink-0" />
                   <span className="truncate">{item.filename}</span>
                 </button>
@@ -1043,7 +1110,7 @@ export function CexWorkspace() {
               <div key={item.id} className={tabClass(current)}>
                 <button className="flex max-w-42 items-center gap-1.5 py-1 pl-2 pr-1 text-[12px]"
                   aria-current={current ? "page" : undefined}
-                  onClick={() => { setTool("browse"); selectChi(item.id); }} title={item.path}>
+                  onClick={() => selectChi(item.id)} title={item.path}>
                   <Activity size={13} className="shrink-0" />
                   <span className="shrink-0 text-[10px] font-semibold text-[var(--text-secondary)]">{item.kind}</span>
                   <span className="truncate">{item.filename}</span>
@@ -1056,31 +1123,29 @@ export function CexWorkspace() {
         </nav>
         {opening && <span role="status" className="shrink-0 text-[11px] text-[var(--text-secondary)]">正在打开…</span>}
         <Button kind={tool === "dqdv" && !comparing && showingCex ? "primary" : "secondary"} disabled={!doc?.counts.cycles}
-          aria-pressed={tool === "dqdv" && !comparing && showingCex} onClick={() => {
-            const away = comparing || !showingCex;
-            if (away && doc) select(doc.id);
-            setTool((cur) => (cur === "dqdv" && !away ? "browse" : "dqdv"));
-          }}>dQ/dV</Button>
+          aria-pressed={tool === "dqdv" && !comparing && showingCex} onClick={() => toggleTool("dqdv")}>dQ/dV</Button>
         <Button kind={tool === "gitt" && !comparing && showingCex ? "primary" : "secondary"} disabled={!doc?.counts.steps}
-          aria-pressed={tool === "gitt" && !comparing && showingCex} onClick={() => {
-            const away = comparing || !showingCex;
-            if (away && doc) select(doc.id);
-            setTool((cur) => (cur === "gitt" && !away ? "browse" : "gitt"));
-          }}>GITT</Button>
+          aria-pressed={tool === "gitt" && !comparing && showingCex} onClick={() => toggleTool("gitt")}>GITT</Button>
         <Button kind={comparing && showingCex ? "primary" : "secondary"} disabled={!docs.length}
-          onClick={() => { setTool("browse"); compare(); }}>
+          onClick={compare}>
           <Layers size={14} />循环对比
         </Button>
       </div>
-      {showingCex ? (
-        comparing ? <ComparisonView docs={docs} /> : doc ? (
-          tool === "dqdv" && doc.counts.cycles
-            ? <CexDqdvView key={doc.id} primary={doc} docs={docs} />
-            : tool === "gitt" && doc.counts.steps
-              ? <CexGittView key={doc.id} primary={doc} docs={docs} />
-              : <CexDocumentView key={doc.id} doc={doc} />
-        ) : empty
-      ) : chiDoc ? <ChiDocumentView key={chiDoc.id} file={chiDoc} /> : empty}
+      {docs.length > 0 && (
+        <KeepView visible={showingCex && comparing}><ComparisonView docs={docs} /></KeepView>
+      )}
+      {docs.map((item) => memory.mounted.includes(item.id) && (
+        <div key={item.id} hidden={currentId !== item.id} className="flex min-h-0 flex-1 flex-col">
+          <CexTab doc={item} docs={docs} active={workspaceActive && currentId === item.id}
+            tool={memory.views[item.id] ?? "browse"} />
+        </div>
+      ))}
+      {chiDocs.map((item) => memory.mounted.includes(item.id) && (
+        <div key={item.id} hidden={currentId !== item.id} className="flex min-h-0 flex-1 flex-col">
+          <ChiDocumentView file={item} />
+        </div>
+      ))}
+      {!currentId && !(showingCex && comparing && docs.length) && empty}
     </div>
   );
 }

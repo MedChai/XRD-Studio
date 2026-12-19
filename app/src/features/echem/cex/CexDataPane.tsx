@@ -1,4 +1,6 @@
 import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from "react";
+import { create } from "zustand";
+import { pageCache } from "./cache";
 import * as Popover from "@radix-ui/react-popover";
 import { ChevronRight, Columns3, Copy } from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
@@ -29,6 +31,8 @@ function readHiddenColumns(): HiddenColumns {
   }
 }
 
+const useHiddenColumns = create<HiddenColumns>(() => readHiddenColumns());
+
 function usePage<K extends CexLevel>(
   id: string, level: K, start: number, count: number, revision?: string,
 ) {
@@ -37,13 +41,14 @@ function usePage<K extends CexLevel>(
   useEffect(() => {
     if (!count) return;
     let valid = true;
-    void cexPage(id, level, start, count).then(
-      ({ rows }) => { if (valid) setState({ key, rows }); },
+    // key 包含 level，命中行的类型与调用者请求的层级相同。
+    void pageCache.load(id, key, async () => (await cexPage(id, level, start, count)).rows).then(
+      (rows) => { if (valid) setState({ key, rows: rows as CexRows[K][] }); },
       (error: unknown) => { if (valid) setState({ key, rows: [], error: errorText(error) }); },
     );
     return () => { valid = false; };
   }, [id, level, start, count, key]);
-  return state?.key === key ? state : { rows: [], loading: count > 0 };
+  return state?.key === key ? { rows: state.rows, error: state.error } : { rows: [], loading: count > 0 };
 }
 
 function heading(column: { label: string; unit?: Unit }, base: boolean) {
@@ -361,7 +366,7 @@ export const CexDataPane = memo(function CexDataPane({
   const hierarchy = doc.counts.cycles ? "cycles" : "steps";
   const [view, setView] = useState<CexLevel>(doc.counts.cycles || doc.counts.steps ? hierarchy : "records");
   const [recordNumber, setRecordNumber] = useState("");
-  const [hidden, setHidden] = useState(readHiddenColumns);
+  const hidden = useHiddenColumns();
   const columns: TableColumns = {
     cycles: CEX_COLUMNS.cycles.filter(({ key }) => key === "number" || !hidden.cycles.includes(key)),
     steps: CEX_COLUMNS.steps.filter(({ key }) => key === "number" || !hidden.steps.includes(key)),
@@ -369,7 +374,7 @@ export const CexDataPane = memo(function CexDataPane({
   };
   function updateColumns(level: CexLevel, keys: string[]) {
     const next = { ...hidden, [level]: keys };
-    setHidden(next);
+    useHiddenColumns.setState(next);
     try {
       localStorage.setItem(COLUMN_PREFERENCES, JSON.stringify(next));
     } catch {

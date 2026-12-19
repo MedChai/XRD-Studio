@@ -6,6 +6,7 @@ export type CexFormat = "xlsx" | "csv" | "txt";
 
 export interface CexDocument {
   id: string;
+  sha256?: string;
   filename: string;
   path: string;
   name: string;

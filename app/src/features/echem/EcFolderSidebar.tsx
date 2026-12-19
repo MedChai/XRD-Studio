@@ -11,6 +11,7 @@ import { t } from "../../i18n";
 import { revealPath } from "../../services/engine";
 import { useEcLibraryStore, useSelectionStore, useUiStore } from "../../stores";
 import { CexDialog } from "./cex/CexDialogs";
+import { samePath } from "./tabs";
 import { openCexFiles, useCexSession } from "./cex/session";
 import { errorText } from "./chi/model";
 import { openChiFiles, useChiSession } from "./chi/session";
@@ -119,8 +120,16 @@ async function revealEntry(entry: FolderEntry) {
 }
 
 function openEntry(entry: FolderEntry) {
-  if (entry.kind === "cex") void openCexFiles([entry.path]);
-  else if (entry.kind !== "folder") void openChiFiles([entry.path]);
+  if (entry.kind === "folder") return;
+  const cex = entry.kind === "cex";
+  const session = cex ? useCexSession.getState() : useChiSession.getState();
+  const existing = session.documents.find((doc) => samePath(doc.path, entry.path));
+  if (existing && !entry.changes?.updated) {
+    session.select(existing.id);
+    return;
+  }
+  if (cex) void openCexFiles([entry.path]);
+  else void openChiFiles([entry.path]);
 }
 
 function archiveEntry(entry: FolderEntry) {

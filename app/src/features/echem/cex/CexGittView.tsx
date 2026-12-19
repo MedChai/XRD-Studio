@@ -6,6 +6,7 @@ import { exportCexGittTable } from "../../../services/exports";
 import { useUiStore } from "../../../stores";
 import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
 import { parseAxisRange } from "../../plot/axisBounds";
+import { keepOpen, refreshSources } from "../tabs";
 import { SplitGittChart } from "./SplitGittChart";
 import {
   DEFAULT_GITT_PRESETS,
@@ -131,14 +132,32 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
   const pulseReqRef = useRef(0);
   const restoredPrimaryRef = useRef<string>("");
 
+  const byId = useMemo(() => new Map(docs.map((doc) => [doc.id, doc])), [docs]);
+  const fitting = useRef<string[] | null>(null);
+  useEffect(() => () => { fitting.current = null; }, []);
+  useEffect(() => {
+    const open = new Set(byId.keys());
+    if (fitting.current?.some((id) => !open.has(id))) {
+      fitting.current = null;
+      setBusy(false);
+    }
+    setCheckedIds((prev) => prev.every((id) => open.has(id)) ? prev : prev.filter((id) => open.has(id)));
+    setDetections((prev) => keepOpen(prev, open));
+    setDetectErrors((prev) => keepOpen(prev, open));
+    setSelectedSegments((prev) => keepOpen(prev, open));
+    setMassOverrides((prev) => keepOpen(prev, open));
+    setActivePulse((prev) => prev && open.has(prev.docId) ? prev : null);
+  }, [byId]);
+  const liveRuns = refreshSources(runs, byId);
+  if (liveRuns !== runs) {
+    setRuns(liveRuns);
+    if (liveRuns.length !== runs.length) setAppliedKey(liveRuns.length ? "stale" : "");
+  }
+
   const activeDocs = useMemo(
     () => docs.filter((d) => checkedIds.includes(d.id)),
     [docs, checkedIds],
   );
-
-  useEffect(() => {
-    setCheckedIds((prev) => (prev.includes(primary.id) ? prev : [primary.id, ...prev]));
-  }, [primary.id]);
 
   // Auto-detect GITT structure for checked docs
   useEffect(() => {
@@ -169,7 +188,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
             setRuns([{ doc, result: detected.saved.result }]);
             setAppliedKey(JSON.stringify({
               settings: merged,
-              docs: [doc.id],
+              docs: [[doc.id, doc.massMg]],
               segments: { [doc.id]: initialSegs },
               masses: { [doc.id]: savedParams?.massOverrideMg != null ? String(savedParams.massOverrideMg) : "" },
             }));
@@ -187,7 +206,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
 
   const currentConfigKey = useMemo(() => JSON.stringify({
     settings,
-    docs: activeDocs.map((d) => d.id),
+    docs: activeDocs.map((d) => [d.id, d.massMg]),
     segments: Object.fromEntries(activeDocs.map((d) => [d.id, selectedSegments[d.id] ?? []])),
     masses: Object.fromEntries(activeDocs.map((d) => [d.id, massOverrides[d.id] ?? ""])),
   }), [settings, activeDocs, selectedSegments, massOverrides]);
@@ -202,6 +221,8 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
 
   const runFit = useCallback(async (save = true) => {
     if (!canRun) return;
+    const request = activeDocs.map((doc) => doc.id);
+    fitting.current = request;
     setBusy(true);
     try {
       const nextRuns: GittSourceRun[] = [];
@@ -212,6 +233,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
         if (!det?.detected || !segs.length) continue;
         const massOverride = parsePositive(massOverrides[doc.id]);
         const fitted = await fitCexGitt(doc.id, settings, segs, massOverride, save);
+        if (fitting.current !== request) return;
         if (fitted.saved) savedCount += 1;
         nextRuns.push({ doc, result: fitted });
       }
@@ -234,9 +256,12 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
         notify("success", `GITT 拟合完成，已保存 ${savedCount} 份至样品库`);
       }
     } catch (err) {
-      notify("error", errorText(err));
+      if (fitting.current === request) notify("error", errorText(err));
     } finally {
-      setBusy(false);
+      if (fitting.current === request) {
+        fitting.current = null;
+        setBusy(false);
+      }
     }
   }, [canRun, activeDocs, detections, selectedSegments, massOverrides, settings, currentConfigKey, notify]);
 
@@ -250,15 +275,17 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     void runFit(true);
   }, [detections, selectedSegments, primary.id, runs.length, runFit]);
 
+  const pulseDoc = activePulse && byId.get(activePulse.docId);
+  const pulseMass = pulseDoc && parsePositive(massOverrides[pulseDoc.id]);
   useEffect(() => {
-    if (!activePulse) {
+    const req = ++pulseReqRef.current;
+    if (!activePulse || !pulseDoc) {
       setPulseDetail(null);
+      setPulseLoading(false);
       return;
     }
-    const req = ++pulseReqRef.current;
     setPulseLoading(true);
-    const massOverride = parsePositive(massOverrides[activePulse.docId]);
-    void fetchGittPulseDetail(activePulse.docId, activePulse.step, settings, massOverride)
+    void fetchGittPulseDetail(activePulse.docId, activePulse.step, settings, pulseMass ?? null)
       .then((detail) => {
         if (req === pulseReqRef.current) setPulseDetail(detail);
       })
@@ -271,7 +298,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       .finally(() => {
         if (req === pulseReqRef.current) setPulseLoading(false);
       });
-  }, [activePulse, settings, massOverrides, notify]);
+  }, [activePulse, pulseDoc, settings, pulseMass, notify]);
 
   const presets = detections[primary.id]?.presets ?? DEFAULT_GITT_PRESETS;
   const primaryMass = parsePositive(massOverrides[primary.id]) ?? primary.massMg;

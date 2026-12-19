@@ -102,6 +102,7 @@ export function showEcWorkspace() {
   const cex = useCexSession.getState();
   const chi = useChiSession.getState();
   if (selection.ecDocKind === "chi" && chi.active) chi.select(chi.active);
+  else if (cex.comparing && cex.documents.length) cex.compare();
   else if (cex.active) cex.select(cex.active);
   else if (chi.active) chi.select(chi.active);
   else selection.selectCex();

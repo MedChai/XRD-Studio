@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import * as echarts from "echarts";
+import { chartInitOptions, chartResizeObserver, useChartTheme } from "../../plot/chartLifecycle";
 import { Download } from "lucide-react";
 import { t } from "../../../i18n";
 import { exportEcFigure, exportFigureSvg } from "../../../services/exports";
@@ -89,7 +90,7 @@ export function SplitGittChart({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const chart = echarts.init(el, undefined, { renderer: "canvas" });
+    const chart = echarts.init(el, undefined, chartInitOptions(el));
     chartRef.current = chart;
 
     chart.getZr().on("dblclick", () => {
@@ -134,7 +135,7 @@ export function SplitGittChart({
       if (nearest) cb(nearest.step, nearest.name, side);
     });
 
-    const ro = new ResizeObserver(() => chart.resize());
+    const ro = chartResizeObserver((width, height) => chart.resize({ width, height }));
     ro.observe(el);
     return () => {
       ro.disconnect();
@@ -143,6 +144,8 @@ export function SplitGittChart({
     };
   }, []);
 
+  const theme = useChartTheme();
+  const previousTheme = useRef(theme);
   const xRangeMin = xRange?.min;
   const xRangeMax = xRange?.max;
 
@@ -305,9 +308,11 @@ export function SplitGittChart({
         yAxis: [makeYAxis(0, chargeSeries), makeYAxis(1, dischargeSeries)],
         series: [...buildSeries(chargeSeries, 0), ...buildSeries(dischargeSeries, 1)],
       },
-      { notMerge: true },
+      // 换色时合并配置，保留当前缩放和图例选择。
+      { notMerge: previousTheme.current === theme },
     );
-  }, [chargeSeries, dischargeSeries, mode, xName, yName, yScale, formatY, inverseDischargeX, xRangeMin, xRangeMax]);
+    previousTheme.current = theme;
+  }, [chargeSeries, dischargeSeries, mode, xName, yName, yScale, formatY, inverseDischargeX, xRangeMin, xRangeMax, theme]);
 
   return (
     <div className="relative h-full w-full">

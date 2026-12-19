@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import * as echarts from "echarts";
-import { useAppStore } from "../../../stores";
+import { chartInitOptions, chartResizeObserver, useChartTheme } from "../../plot/chartLifecycle";
 import { EcChartExport } from "../EcLineChart";
 import { directionLabel, type AnalyzedCex, type Direction, type DqdvTrace } from "./dqdv";
 
@@ -25,7 +25,7 @@ export function DqdvHeatmap({ source, direction, gridMv, scale, absolute, unit, 
 }) {
   const element = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
-  const theme = useAppStore((s) => s.theme);
+  const theme = useChartTheme();
   const rows = useMemo(() => heatmapRows(source, direction), [source, direction]);
   const plot = useMemo(() => {
     let low = Infinity;
@@ -62,7 +62,7 @@ export function DqdvHeatmap({ source, direction, gridMv, scale, absolute, unit, 
   useEffect(() => {
     const node = element.current;
     if (!node || !plot) return;
-    const chart = echarts.init(node, undefined, { renderer: "canvas" });
+    const chart = echarts.init(node, undefined, chartInitOptions(node));
     chartRef.current = chart;
     const styles = getComputedStyle(document.documentElement);
     const text = styles.getPropertyValue("--text-secondary").trim();
@@ -101,7 +101,7 @@ export function DqdvHeatmap({ source, direction, gridMv, scale, absolute, unit, 
       const data = params.data as [number, number, number] | undefined;
       if (data) onCycle(rows[data[1]].cycle);
     });
-    const observer = new ResizeObserver(() => chart.resize());
+    const observer = chartResizeObserver((width, height) => chart.resize({ width, height }));
     observer.observe(node);
     return () => { observer.disconnect(); chartRef.current = null; chart.dispose(); };
   }, [plot, rows, onCycle, direction, unit, theme]);

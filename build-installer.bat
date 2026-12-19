@@ -45,9 +45,15 @@ if not exist "%TEMP%\." mkdir "%TEMP%"
 if not exist "%TEMP%\." exit /b 1
 set "XRD_PACK_TOOLCHAIN=%ENGINE_DIR%\build\windows-toolchain\use.ps1"
 
+rem tauri build accepts the key file path in TAURI_SIGNING_PRIVATE_KEY.
+if not defined TAURI_SIGNING_PRIVATE_KEY if not defined TAURI_SIGNING_PRIVATE_KEY_PATH if exist "%USERPROFILE%\.tauri\xrd-studio.key" set "TAURI_SIGNING_PRIVATE_KEY_PATH=%USERPROFILE%\.tauri\xrd-studio.key"
+if not defined TAURI_SIGNING_PRIVATE_KEY if defined TAURI_SIGNING_PRIVATE_KEY_PATH set "TAURI_SIGNING_PRIVATE_KEY=%TAURI_SIGNING_PRIVATE_KEY_PATH%"
+if not defined TAURI_SIGNING_PRIVATE_KEY_PASSWORD set "TAURI_SIGNING_PRIVATE_KEY_PASSWORD="
+if not defined TAURI_SIGNING_PRIVATE_KEY echo [!] No signing key. Building a local installer without updater artifacts.
+
 echo Building frontend, Python sidecar, and NSIS installer ...
 pushd "%APPDIR%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path -LiteralPath $env:XRD_PACK_TOOLCHAIN -PathType Leaf) { . $env:XRD_PACK_TOOLCHAIN }; & $env:NPX_TAURI build --bundles nsis; exit $LASTEXITCODE"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path -LiteralPath $env:XRD_PACK_TOOLCHAIN -PathType Leaf) { . $env:XRD_PACK_TOOLCHAIN }; $extra = @(); if (!$env:TAURI_SIGNING_PRIVATE_KEY) { $extra = @('--config', (Join-Path $env:ROOT 'scripts\unsigned.json')) }; & $env:NPX_TAURI build --ci --bundles nsis @extra; exit $LASTEXITCODE"
 set "CODE=%ERRORLEVEL%"
 popd
 if not "%CODE%"=="0" (
