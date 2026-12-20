@@ -6,13 +6,12 @@ import { ProjectSwitcher } from "./ProjectSwitcher";
 import { useSelectionStore, useSyncStore, useUiStore } from "../stores";
 import { useUpdateStore } from "../features/update/updateStore";
 import { t } from "../i18n";
-import { chooseEcFiles, showEcWorkspace, showXrdCompareWorkspace, showXrdWorkspace } from "../features/echem/open";
+import { chooseEcFiles, showEcWorkspace, showXrdWorkspace } from "../features/echem/open";
 
 export function TopBar() {
   const { setImportOpen, setPaletteOpen, setSettingsOpen, setSyncModalOpen, setTrendOpen } =
     useUiStore();
   const ecActive = useSelectionStore((s) => s.cexActive);
-  const xrdCompareActive = useSelectionStore((s) => s.xrdCompareActive);
   const showUpdate = useUpdateStore((s) => !!s.available && s.available.version !== s.prefs.skippedVersion);
   const syncing = useSyncStore((s) => s.syncing);
   const syncConfigured = useSyncStore((s) => s.syncState?.configured ?? false);
@@ -28,20 +27,13 @@ export function TopBar() {
         {t.app.name}
       </span>
       <ProjectSwitcher />
-      {/* 工作区切换:XRD 单谱、XRD 叠加对比 与 电化学数据 各自独立 */}
+      {/* 工作区切换:XRD 与 电化学数据 各自独立;XRD 内部包含单谱分析与叠加对比 */}
       <div className="flex flex-1 justify-center">
         <Segmented
-          value={ecActive ? "ec" : xrdCompareActive ? "xrd-compare" : "xrd"}
-          onChange={(v) =>
-            v === "ec"
-              ? showEcWorkspace()
-              : v === "xrd-compare"
-                ? showXrdCompareWorkspace()
-                : showXrdWorkspace()
-          }
+          value={ecActive ? "ec" : "xrd"}
+          onChange={(v) => (v === "ec" ? showEcWorkspace() : showXrdWorkspace())}
           options={[
             { value: "xrd", label: t.workspace.xrd },
-            { value: "xrd-compare", label: t.workspace.xrdCompare },
             { value: "ec", label: t.workspace.ec },
           ]}
         />

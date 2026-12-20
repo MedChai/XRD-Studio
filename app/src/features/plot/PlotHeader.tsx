@@ -1,10 +1,8 @@
 /** Plot Header(§21):标题 + 少量工具,不做 20 个图标的 toolbar。 */
 
-import { Crosshair, ImageDown, Layers, Maximize2, X } from "lucide-react";
-import { Button, IconButton, Segmented } from "../../components/controls";
+import { Crosshair, ImageDown, Maximize2, X } from "lucide-react";
+import { IconButton, Segmented } from "../../components/controls";
 import { useAnalysisStore, usePlotStore, useUiStore } from "../../stores";
-import { showXrdCompareWorkspace } from "../echem/open";
-import { useXrdCompareStore } from "../compare/xrdCompareStore";
 import { t } from "../../i18n";
 import { XrdExportDialog } from "./XrdExportDialog";
 
@@ -21,7 +19,6 @@ export function PlotHeader() {
   const zoom = usePlotStore((s) => s.zoom);
   const compareCurves = usePlotStore((s) => s.compareCurves);
   const removeCompareCurve = usePlotStore((s) => s.removeCompareCurve);
-  const compareStudioCount = useXrdCompareStore((s) => s.items.length);
   // 已经全域时禁用,给用户一个"当前就是全览"的反馈
   const isFullView = zoom == null;
 
@@ -52,14 +49,6 @@ export function PlotHeader() {
           ))}
         </div>
       )}
-      <Button
-        kind="secondary"
-        onClick={showXrdCompareWorkspace}
-        title="进入专业 XRD 叠加/堆叠对比配置页（支持统一/独立扣背景、自定义堆叠间距与图例）"
-      >
-        <Layers size={13} />
-        {compareStudioCount > 0 ? `叠加对比 (${compareStudioCount})` : "叠加对比"}
-      </Button>
       {curve && compareCurves.length > 0 && (
         <Segmented
           options={[

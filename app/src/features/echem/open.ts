@@ -4,6 +4,7 @@
  *  其余(XRD 文本谱图等)仍交给 XRD 导入。 */
 import { engineCommand } from "../../services/engine";
 import { useAnalysisStore, useSelectionStore, useUiStore } from "../../stores";
+import { withLoadingToast } from "../../stores/loadingToast";
 import { openCexFiles, useCexSession } from "./cex/session";
 import { errorText } from "./chi/model";
 import { openChiFiles, useChiSession } from "./chi/session";
@@ -82,7 +83,11 @@ export async function routeDroppedPaths(paths: string[]) {
   let other = rest;
   if (rest.some(isText)) {
     try {
-      const { items } = await ecCommand<{ items: { path: string; kind: string }[] }>("classify", { paths: rest });
+      const { items } = await withLoadingToast(
+        "正在识别拖放文件类型…",
+        `${rest.length} 个文件`,
+        () => ecCommand<{ items: { path: string; kind: string }[] }>("classify", { paths: rest }),
+      );
       const kinds = new Map(items.map((item) => [item.path, item.kind]));
       chi = rest.filter((path) => kinds.get(path) === "CV" || kinds.get(path) === "EIS");
       other = rest.filter((path) => !chi.includes(path));
@@ -101,15 +106,30 @@ export function showEcWorkspace() {
   const selection = useSelectionStore.getState();
   const cex = useCexSession.getState();
   const chi = useChiSession.getState();
-  if (selection.ecDocKind === "chi" && chi.active) chi.select(chi.active);
-  else if (cex.comparing && cex.documents.length) cex.compare();
+  if (selection.ecDocKind === "overview") selection.selectOverview();
+  else if (selection.ecDocKind === "chi" && (chi.comparing || chi.active)) {
+    if (chi.comparing && chi.documents.length) chi.compare();
+    else if (chi.active) chi.select(chi.active);
+    else selection.selectChi();
+  } else if (cex.comparing && cex.documents.length) cex.compare();
   else if (cex.active) cex.select(cex.active);
   else if (chi.active) chi.select(chi.active);
   else selection.selectCex();
 }
 
-/** 回到 XRD 谱图工作区:恢复上次打开的数据集(没开过则回到空状态)。 */
+/** 回到 XRD 工作区:保留上次停留的 XRD 子视图(单谱分析或叠加对比)。 */
 export function showXrdWorkspace() {
+  useUiStore.getState().setLibraryView("samples");
+  const selection = useSelectionStore.getState();
+  if (selection.xrdCompareActive) {
+    selection.selectXrdCompare();
+    return;
+  }
+  selection.selectDataset(null, useAnalysisStore.getState().loadedDatasetId);
+}
+
+/** 进入 XRD 单谱分析视图:恢复上次打开的数据集(没开过则回到空状态)。 */
+export function showXrdSingleWorkspace() {
   useUiStore.getState().setLibraryView("samples");
   useSelectionStore
     .getState()

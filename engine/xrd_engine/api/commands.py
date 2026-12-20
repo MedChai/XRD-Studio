@@ -35,6 +35,7 @@ from ..electrochem.chi import ChiError
 from ..electrochem.chi_workspace import ChiWorkspace
 from ..electrochem.classify import classify_path, is_chi_file
 from ..electrochem.folder_watch import FolderWatch, FolderWatchError
+from ..electrochem.overview import ElectrochemOverview, export_overview_table
 from ..high_ni import HighNiProfile, analyze_high_ni, default_profile
 from ..high_ni.analysis import as_two_theta
 from ..importers.loader import (
@@ -59,7 +60,7 @@ from ..services.data_store import DataStore, sha256_of_file
 from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.5.2"
+ENGINE_VERSION = "0.6.0"
 
 
 class EngineError(Exception):
@@ -257,6 +258,7 @@ class Engine:
         self.cex = CexViewer(self.store, self.db)
         self.chi = ChiWorkspace(self.store, self.db)
         self.folder_watch = FolderWatch(self.db)
+        self.ec_overview = ElectrochemOverview(self.db, self.cex, self.chi)
         self.transfer = TransferManager(
             self.store,
             self.db,
@@ -275,6 +277,9 @@ class Engine:
         from ..peaks.annotate import invalidate_fit_cache
 
         self._curve_cache.clear()
+        self.ec_overview.cancel_prewarm()
+        self.ec_overview.clear_cache()
+        self.cex.clear_summary_caches()
         invalidate_fit_cache(None)
         clear_stage_cache()
 
@@ -2063,6 +2068,7 @@ class Engine:
         return self.folder_watch.state()
 
     def _cmd_ec_watch_select(self, p: dict) -> dict:
+        self.ec_overview.cancel_prewarm()
         return self.folder_watch.select(p.get("path"))
 
     def _cmd_ec_watch_start(self, p: dict) -> dict:
@@ -2213,6 +2219,28 @@ class Engine:
                 break
         return {"items": found, "truncated": truncated, "limit": limit}
 
+    def _cmd_ec_overview_list(self, p: dict) -> dict:
+        """按目录快照递归分页列出电化学文件（无 ec.collect 200 项截断），按 fileId 保留副本。"""
+        return self.ec_overview.list_files(p)
+
+    def _cmd_ec_overview_batch(self, p: dict) -> dict:
+        return self.ec_overview.batch_summaries(p)
+
+    def _cmd_ec_overview_prewarm(self, p: dict) -> dict:
+        return self.ec_overview.prewarm(p)
+
+    def _cmd_ec_overview_export(self, p: dict) -> dict:
+        """导出电化学性能总览表（xlsx 流式 / csv UTF-8 BOM），防公式注入。"""
+        fmt = str(p.get("format") or "").strip().lower()
+        if fmt not in ("xlsx", "csv"):
+            raise EngineError("导出格式须为 xlsx 或 csv")
+        target = self._export_target(
+            p.get("path"),
+            f"电化学性能总览.{fmt}",
+            overwrite=bool(p.get("overwrite")),
+        )
+        return export_overview_table(target, fmt, p.get("columns"), p.get("rows"))
+
     def _cmd_ec_items(self, p: dict) -> dict:
         """样品下的电化学数据:蓝电电池 + 已归档的 CHI,实验树用。"""
         sample_id = p.get("sample_id")
@@ -2304,13 +2332,21 @@ class Engine:
         return self.cex.get_dll_info()
 
     def _cmd_cex_dll_set(self, p: dict) -> dict:
+        self.ec_overview.cancel_prewarm()
         return self.cex.set_dll_path(p.get("path"))
 
     def _cmd_cex_open(self, p: dict) -> dict:
-        return self.cex.open(p)
+        with self.ec_overview.pool.foreground():
+            return self.cex.open(p)
+
+    def _cmd_cex_procedure(self, p: dict) -> dict:
+        return self.cex.procedure(p)
 
     def _cmd_cex_set_mass(self, p: dict) -> dict:
-        return self.cex.set_mass(p)
+        self.ec_overview.cancel_prewarm()
+        info = self.cex.set_mass(p)
+        self.ec_overview.clear_cache()
+        return info
 
     def _cmd_cex_close(self, p: dict) -> dict:
         self.cex.close_document(p["id"])
@@ -2415,6 +2451,7 @@ class Engine:
         return self.sync.conflict_resolve(int(p.get("id")), str(p.get("choice") or ""))
 
     def close(self) -> None:
+        self.ec_overview.close()
         self.folder_watch.close()
         try:
             self.cex.close()

@@ -4,6 +4,7 @@ import { Button, Segmented } from "../../../components/controls";
 import { COMPARE_COLORS } from "../../../services/engine";
 import { exportCexDqdvCurves, exportDqdvTable } from "../../../services/exports";
 import { useUiStore } from "../../../stores";
+import { beginLoadingToast, withLoadingToast } from "../../../stores/loadingToast";
 import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
 import { keepOpen, refreshSources } from "../tabs";
 import { DqdvHeatmap } from "./DqdvHeatmap";
@@ -189,14 +190,25 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     setSource(undefined);
     sourceRequest.current++;
     setProgress("正在读取原始工步…");
-    const result = await calculateDqdv(selections, applied, controller.signal, (text) => {
-      if (task.current === controller && !controller.signal.aborted) setProgress(text);
-    });
-    if (task.current === controller) {
-      task.current = null;
-      runningIds.current = [];
-      setRun(result);
-      setProgress("");
+    const loading = beginLoadingToast(
+      "正在计算 dQ/dV 曲线…",
+      selections.length > 1 ? `${selections.length} 个文件` : selections[0]?.doc.filename,
+    );
+    try {
+      const result = await calculateDqdv(selections, applied, controller.signal, (text) => {
+        if (task.current === controller && !controller.signal.aborted) {
+          setProgress(text);
+          loading.update({ subtitle: text });
+        }
+      });
+      if (task.current === controller) {
+        task.current = null;
+        runningIds.current = [];
+        setRun(result);
+        setProgress("");
+      }
+    } finally {
+      loading.finish();
     }
   }, []);
 
@@ -208,7 +220,11 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
   async function locate(ref: TraceRef, record: number) {
     const request = ++sourceRequest.current;
     try {
-      const data = await cexCommand<SourceDetail>("dqdv_source", { id: ref.source.doc.id, record });
+      const data = await withLoadingToast(
+        "正在定位 dQ/dV 原始记录…",
+        ref.source.doc.filename,
+        () => cexCommand<SourceDetail>("dqdv_source", { id: ref.source.doc.id, record }),
+      );
       if (request === sourceRequest.current) setSource({ ref, data });
     } catch (error) {
       if (request === sourceRequest.current) notify("error", errorText(error));

@@ -294,7 +294,12 @@ def _direction_of_mode(mode: int) -> str | None:
     return None
 
 
-def _detect_from_metas(metas: list[_StepMeta], settings: GittSettings) -> dict[str, Any]:
+def _detect_from_metas(
+    metas: list[_StepMeta],
+    settings: GittSettings,
+    *,
+    protocol_hint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     n_steps = len(metas)
     raw_runs: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
@@ -422,13 +427,51 @@ def _detect_from_metas(metas: list[_StepMeta], settings: GittSettings) -> dict[s
             "warnings": warnings,
         })
 
-    # Count pre-conditioning full CC steps before first GITT segment
-    first_gitt_step = segments[0]["pulseSteps"][0] - 1 if segments else n_steps
+    # Determine first pulse boundary without hardcoded >3600s threshold and without counting
+    # a pre-charge step that shares the same native cycle as the first pulse.
+    hint_is_gitt = bool(protocol_hint and protocol_hint.get("programType") == "gitt")
+    hint_step = protocol_hint.get("gittFirstPulseStep") if hint_is_gitt else None
+    hint_cycle = protocol_hint.get("gittFirstPulseCycle") if hint_is_gitt else None
+    hint_act = list(protocol_hint.get("activationCycles") or []) if hint_is_gitt else None
+    hint_quality = protocol_hint.get("gittQuality") if hint_is_gitt else None
+    hint_warnings = [
+        w for w in (protocol_hint.get("warnings") or [])
+        if any(k in w for k in ("脉冲", "静置", "换向", "拟合", "强制跳转", "放电"))
+    ] if hint_is_gitt else []
+
+    if hint_step is not None and 1 <= hint_step <= n_steps:
+        first_pulse_step_num: int | None = int(hint_step)
+        first_gitt_step = first_pulse_step_num - 1
+        first_pulse_cycle: int | None = int(hint_cycle) if hint_cycle is not None else metas[first_gitt_step].cycle
+    elif segments:
+        first_pulse_step_num = int(segments[0]["pulseSteps"][0])
+        first_gitt_step = first_pulse_step_num - 1
+        first_pulse_cycle = metas[first_gitt_step].cycle
+    else:
+        first_pulse_step_num = None
+        first_gitt_step = 0
+        first_pulse_cycle = None
+
     pre_cc_steps = [
         m for m in metas[:first_gitt_step]
-        if _direction_of_mode(m.mode) is not None and m.duration_s > settings.max_pulse_s
+        if _direction_of_mode(m.mode) is not None
+        and (first_pulse_cycle is None or m.cycle is None or m.cycle < first_pulse_cycle)
     ]
-    pre_cycles = sorted({m.cycle for m in pre_cc_steps if m.cycle is not None})
+    if hint_act is not None:
+        pre_cycles = sorted(set(int(c) for c in hint_act))
+    elif first_pulse_step_num is not None:
+        chg_cycles = {m.cycle for m in pre_cc_steps if m.cycle is not None and m.mode in CHARGE_MODES}
+        dis_cycles = {m.cycle for m in pre_cc_steps if m.cycle is not None and m.mode in DISCHARGE_MODES}
+        pre_cycles = sorted(chg_cycles & dis_cycles)
+    else:
+        pre_cycles = []
+
+    pulse_quality: str | None = None
+    pulse_warnings: list[str] = list(hint_warnings)
+    if hint_quality is not None:
+        pulse_quality = str(hint_quality)
+    elif segments:
+        pulse_quality = "normal"
 
     inter_skip = 0
     inter_rest = 0
@@ -441,8 +484,13 @@ def _detect_from_metas(metas: list[_StepMeta], settings: GittSettings) -> dict[s
             inter_rest += 1
 
     if not segments:
-        protocol_style = "none"
-        protocol_label = "未检测到 GITT 脉冲–静置序列"
+        if hint_is_gitt and first_pulse_step_num is not None:
+            protocol_style = "abnormal_pulse"
+            protocol_label = "已进入 GITT 脉冲区（序列异常，不自动拟合）"
+            pulse_quality = "abnormal"
+        else:
+            protocol_style = "none"
+            protocol_label = "未检测到 GITT 脉冲–静置序列"
     elif inter_skip > 0 and inter_rest == 0:
         protocol_style = "pulse_first_skip"
         protocol_label = "先脉冲后静置（截止直跳反向脉冲）"
@@ -463,7 +511,12 @@ def _detect_from_metas(metas: list[_StepMeta], settings: GittSettings) -> dict[s
         "protocolStyle": protocol_style,
         "protocolLabel": protocol_label,
         "preConditioningCycles": len(pre_cycles),
+        "preConditioningCycleNumbers": pre_cycles,
         "preConditioningCcSteps": len(pre_cc_steps),
+        "firstPulseStep": first_pulse_step_num,
+        "firstPulseCycle": first_pulse_cycle,
+        "pulseQuality": pulse_quality,
+        "pulseWarnings": pulse_warnings,
         "segmentCount": len(segments),
         "chargeSegments": sum(1 for s in segments if s["direction"] == "charge"),
         "dischargeSegments": sum(1 for s in segments if s["direction"] == "discharge"),
@@ -471,11 +524,16 @@ def _detect_from_metas(metas: list[_StepMeta], settings: GittSettings) -> dict[s
     }
 
 
-def detect_gitt(file: CexFile, settings: GittSettings | None = None) -> dict[str, Any]:
+def detect_gitt(
+    file: CexFile,
+    settings: GittSettings | None = None,
+    *,
+    protocol_hint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Scan a CEX file's executed steps and identify all GITT half-cycle segments."""
     cfg = settings or GittSettings()
     metas = _read_step_metas(file)
-    result = _detect_from_metas(metas, cfg)
+    result = _detect_from_metas(metas, cfg, protocol_hint=protocol_hint)
     return {
         "algorithm": GITT_ALGORITHM,
         "massMg": file.mass_mg,

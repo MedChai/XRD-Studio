@@ -3,12 +3,12 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   Activity, BatteryCharging, Check, ChevronDown, ChevronRight, Copy, Eraser, Folder, FolderOpen,
-  FolderPlus, FolderSearch, MoreHorizontal, Pencil, Plus, RefreshCw,
+  FolderPlus, FolderSearch, MoreHorizontal, Pencil, Plus, RefreshCw, Table2,
 } from "lucide-react";
 import { cn } from "../../components/cn";
 import { Button } from "../../components/controls";
 import { t } from "../../i18n";
-import { revealPath } from "../../services/engine";
+import { ecOverviewPrewarm, revealPath } from "../../services/engine";
 import { useEcLibraryStore, useSelectionStore, useUiStore } from "../../stores";
 import { CexDialog } from "./cex/CexDialogs";
 import { samePath } from "./tabs";
@@ -48,6 +48,7 @@ interface FolderAccess {
   archiveRevision: number;
   activePath: string | undefined;
   showMenu: (entry: FolderEntry, version: number, x: number, y: number) => void;
+  onExpandFolder?: (folderPath: string) => void;
 }
 
 const copy = t.ecFolder;
@@ -229,6 +230,48 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
   }, [active]);
 
   const rootId = root?.id;
+  const rootPath = root?.path;
+  const rootExpanded = root?.id !== collapsedRoot;
+  const prewarmTimer = useRef<number | null>(null);
+  const prewarmedRef = useRef(false);
+
+  const schedulePrewarm = useCallback((folder?: string) => {
+    if (!rootPath) return;
+    if (prewarmTimer.current != null) window.clearTimeout(prewarmTimer.current);
+    prewarmTimer.current = window.setTimeout(() => {
+      prewarmTimer.current = null;
+      prewarmedRef.current = true;
+      void ecOverviewPrewarm({ rootPath, ...(folder ? { folder } : {}) });
+    }, 450);
+  }, [rootPath]);
+
+  const cancelPrewarm = useCallback(() => {
+    if (prewarmTimer.current != null) {
+      window.clearTimeout(prewarmTimer.current);
+      prewarmTimer.current = null;
+    }
+    if (prewarmedRef.current) {
+      prewarmedRef.current = false;
+      void ecOverviewPrewarm({ cancel: true });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (active && rootPath && rootExpanded && (root?.version ?? 0) > 0) {
+      schedulePrewarm();
+    } else if (!active || !rootExpanded) {
+      cancelPrewarm();
+    }
+    return () => {
+      if (prewarmTimer.current != null) {
+        window.clearTimeout(prewarmTimer.current);
+        prewarmTimer.current = null;
+      }
+    };
+  }, [active, rootPath, rootExpanded, root?.version, schedulePrewarm, cancelPrewarm]);
+
+  useEffect(() => () => { cancelPrewarm(); }, [cancelPrewarm]);
+
   const showMenu = useCallback((entry: FolderEntry, version: number, x: number, y: number) => {
     anchor.current = { getBoundingClientRect: () => new DOMRect(x, y, 0, 0) };
     const scope = rootId !== undefined && version && (entry.changes?.new || entry.changes?.updated) ? {
@@ -335,7 +378,6 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
     path: root.path, name: root.path.split(/[\\/]/).pop() || root.path, kind: "folder", key: "", changes: root.changes,
   };
   const menuEntry = menu?.entry;
-  const rootExpanded = root?.id !== collapsedRoot;
   const RootChevron = rootExpanded ? ChevronDown : ChevronRight;
   return (
     <div className={cn("min-h-0 flex-1 flex-col", active ? "flex" : "hidden")}>
@@ -380,7 +422,7 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
           <div hidden={!rootExpanded} className="min-h-0 flex-1 overflow-y-auto px-2 py-1" onScroll={() => setMenu(null)}>
             {root.version > 0 && (
               <FolderContents key={root.id} root={root} folderKey="" archiveRevision={archiveRevision}
-                active={active} activePath={activePath} showMenu={showMenu} />
+                active={active} activePath={activePath} showMenu={showMenu} onExpandFolder={schedulePrewarm} />
             )}
           </div>
         </>
@@ -393,6 +435,20 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
             className="z-50 w-48 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-dialog)]">
             {menuEntry?.kind === "folder" ? (
               <>
+                {root && (
+                  <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
+                    setMenu(null);
+                    cancelPrewarm();
+                    useSelectionStore.getState().selectOverview({
+                      rootId: root.id,
+                      scopeKey: menuEntry.key,
+                      scopeName: menuEntry.name,
+                      version: root.version,
+                    });
+                  }}>
+                    <Table2 size={14} /> {copy.overview}
+                  </button>
+                )}
                 <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
                   setMenu(null);
                   void archiveFolder(menuEntry.path);
@@ -598,7 +654,11 @@ function FolderRow({ entry, show, ...access }: FolderAccess & { entry: FolderEnt
             "w-full pr-7",
             entry.changes?.updated ? "ec-source-updated" : entry.copiedInCount ? "ec-source-copied" : undefined,
           )}
-          onClick={() => setExpanded(!expanded)}>
+          onClick={() => {
+            const next = !expanded;
+            setExpanded(next);
+            if (next) access.onExpandFolder?.(entry.path);
+          }}>
           <Chevron size={12} className="shrink-0 text-[var(--text-secondary)]" />
           <Icon size={14} className="shrink-0 text-[var(--text-secondary)]" />
           <span className="truncate">{entry.name}</span>

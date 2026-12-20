@@ -384,7 +384,8 @@ class FolderWatch:
         )
         conn.executemany(
             """INSERT INTO ec_watch_files(root_id, key, parent, path, kind, size, mtime_ns,
-               digest, since_version, seen_digest, seen_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               digest, since_version, seen_digest, seen_version, first_seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))""",
             inserts,
         )
         conn.executemany(
@@ -870,8 +871,8 @@ class FolderWatch:
                     conn.execute(
                         """INSERT INTO ec_watch_files(
                                root_id, key, parent, path, kind, size, mtime_ns,
-                               digest, since_version, seen_digest, seen_version
-                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                               digest, since_version, seen_digest, seen_version, first_seen_at
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))""",
                         (wid, fkey, fparent, rel_file, kind, size, mtime_ns, digest, next_ver, digest, next_ver),
                     )
                 else:

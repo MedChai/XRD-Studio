@@ -23,6 +23,154 @@ export interface CexDocument {
   programs: { name: string; startTime: string }[];
 }
 
+export interface CexProcedureCondition {
+  kindCode: number;
+  kindLabel: string;
+  comparisonCode: number;
+  value: number | null;
+  unit: string | null;
+}
+
+export interface CexProcedureEntry {
+  directoryIndex: number;
+  kind: number;
+  kindLabel: string;
+  withinExecutable: boolean;
+  parseStatus: "ok" | "truncated" | "raw_unparsed";
+  mode?: number;
+  modeLabel?: string;
+  parameter?: number | null;
+  parameterUnit?: string | null;
+  conditionCount?: number;
+  conditions?: CexProcedureCondition[];
+  target?: number;
+  condition?: CexProcedureCondition;
+}
+
+export interface CexProcedureBlock {
+  index: number;
+  mode: number;
+  rateC: number | null;
+  chargeRateC: number | null;
+  currentA: number | null;
+  cycles: number;
+  startCycle: number;
+  endCycle: number;
+  targetStep: number;
+  chargeStep: number | null;
+  dischargeStep: number;
+  jumpStep: number;
+  upperVoltageV: number | null;
+  lowerVoltageV: number | null;
+}
+
+export interface CexPlannedProcedure {
+  index: number;
+  name: string;
+  startTime: string;
+  note: string;
+  nominalCapacityAh: number | null;
+  available: boolean;
+  nativeFormat: number | null;
+  size: number | null;
+  executableEnd: number | null;
+  entries: CexProcedureEntry[];
+  family: string;
+  blocks: CexProcedureBlock[];
+  pulseInfo: {
+    firstStep: number;
+    mode: number;
+    rateC: number | null;
+    currentA: number | null;
+    pulseSeconds: number[];
+    restSeconds: number[];
+  } | null;
+  restSeconds: number[];
+  summaryText: string;
+  hasUnverifiedCodes: boolean;
+  decodeError: string | null;
+}
+
+export interface CexExecutionBlock {
+  kind: string;
+  cycleStart: number | null;
+  cycleEnd: number | null;
+  cycleCount: number;
+  stepStart: number;
+  stepEnd: number;
+  stepCount: number;
+  modes: string[];
+  plannedCRates: number[];
+  currentMa: number | null;
+  chargeCurrentMa: number | null;
+  dischargeCurrentMa: number | null;
+  specificCurrentMaG: number | null;
+  totalSeconds: number;
+  medianStepSeconds: number;
+  endVMin: number | null;
+  endVMax: number | null;
+  pulseCount?: number;
+  restCount?: number;
+  typicalPulseSeconds?: number | null;
+  typicalRestSeconds?: number | null;
+}
+
+export interface CexTestEvent {
+  code: number;
+  message: string;
+  recordIndex: number;
+  category: string;
+}
+
+export interface CexEventSummary {
+  terminalStatus: string;
+  total: number;
+  badges: { category: string; label: string; count: number }[];
+}
+
+export type CexProgramType =
+  | "cycling"
+  | "rate_test"
+  | "gitt"
+  | "standalone_activation"
+  | "special_activation"
+  | "unknown";
+
+export interface CexProtocolAnalysis {
+  programType: CexProgramType;
+  programTypeLabel: string;
+  activationCycles: number[];
+  leadingAnomalyCycles: number[];
+  baseCycle: number | null;
+  gittFirstPulseStep: number | null;
+  gittFirstPulseCycle: number | null;
+  gittPulseCount: number;
+  gittLongRestCount: number;
+  gittMaxSameDirRun: number;
+  gittQuality: "normal" | "abnormal" | null;
+  rateHasLeadingBlock: boolean;
+  rateDefaultFirstTwoActivation: boolean;
+  reason: string;
+  evidence: string;
+  warnings: string[];
+  plannedSummary: string;
+  protocolVersionMismatch: boolean;
+  hasUnverifiedCodes: boolean;
+  forcedJumpAfterStart: boolean;
+  source: "native_v55" | "executed_fallback";
+}
+
+export interface CexProcedurePayload {
+  source: "native_v55" | "executed_fallback";
+  massMg: number | null;
+  hasPlanStepMapping: boolean;
+  plannedProcedures: CexPlannedProcedure[];
+  executionSummary: CexExecutionBlock[];
+  testEvents: CexTestEvent[];
+  eventSummary: CexEventSummary;
+  analysisSummary: CexProtocolAnalysis;
+}
+
 export interface CexCycle {
   number: number;
   firstStep: number;

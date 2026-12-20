@@ -8,9 +8,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { TopBar } from "./components/TopBar";
+import { XrdSubNav } from "./components/XrdSubNav";
 import { LibrarySidebar } from "./components/LibrarySidebar";
 import { StatusBar } from "./components/StatusBar";
-import { Toast } from "./components/Toast";
+import { LoadingToast, Toast } from "./components/Toast";
 import { NewProjectDialog } from "./components/ProjectSwitcher";
 import { RenameDialog } from "./features/library/RenameDialog";
 import { TrashDialog } from "./features/library/TrashDialog";
@@ -107,16 +108,17 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      // 谱图专属快捷键在电化学模式下禁用:撤销栈是标注的、fitAll 是
-      // 谱图的 —— 电化学页里触发只会改到看不见的状态。
+      // 谱图专属快捷键在电化学或叠加对比模式下禁用:撤销栈是标注的、fitAll 是
+      // 单谱图的 —— 切到其它页里触发只会改到看不见的状态。
       const selection = useSelectionStore.getState();
       const ecActive = selection.cexActive;
+      const singleXrdActive = !ecActive && !selection.xrdCompareActive;
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         useUiStore.getState().setPaletteOpen(!useUiStore.getState().paletteOpen);
       } else if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        if (ecActive) return;
+        if (!singleXrdActive) return;
         if (e.shiftKey) useAnalysisStore.getState().redo();
         else useAnalysisStore.getState().undo();
       } else if (mod && e.key.toLowerCase() === "o" && isTauri) {
@@ -129,7 +131,7 @@ export default function App() {
       } else if (mod && e.key === "0") {
         // Ctrl+0 = Fit All(与 macOS 惯例一致)
         e.preventDefault();
-        if (ecActive) return;
+        if (!singleXrdActive) return;
         usePlotStore.getState().fitAll();
       } else if (e.key === "Escape") {
         useUiStore.getState().setPaletteOpen(false);
@@ -178,28 +180,35 @@ export default function App() {
           <LibrarySidebar />
         </Panel>
         <Separator className="pane-divider" aria-label="调整左侧列表宽度" title="拖动调整左侧列表宽度" />
-        <Panel id="work-area" className="flex min-h-0">
-          <main className="relative flex min-w-0 flex-1 flex-col">
-            {ecMounted && (
-              <div hidden={!cexActive} className="min-h-0 flex-1">
-                <CexWorkspace />
+        <Panel id="work-area" className="relative flex min-h-0 flex-col">
+          {ecMounted && (
+            <div hidden={!cexActive} className="min-h-0 flex-1">
+              <CexWorkspace />
+            </div>
+          )}
+          {!cexActive && (
+            <div className="flex min-h-0 flex-1 flex-col">
+              <XrdSubNav />
+              <div className="flex min-h-0 flex-1">
+                <main className="relative flex min-w-0 flex-1 flex-col">
+                  {xrdCompareActive ? (
+                    <XrdCompareWorkspace />
+                  ) : (
+                    <>
+                      <PlotHeader />
+                      <div className="relative min-h-0 flex-1">
+                        {empty ? <EmptyState /> : <XRDChart />}
+                      </div>
+                      <RangeOverview />
+                      <PeakDrawer />
+                    </>
+                  )}
+                </main>
+                {!xrdCompareActive && <Inspector />}
               </div>
-            )}
-            {cexActive ? null : xrdCompareActive ? (
-              <XrdCompareWorkspace />
-            ) : (
-              <>
-                <PlotHeader />
-                <div className="relative min-h-0 flex-1">
-                  {empty ? <EmptyState /> : <XRDChart />}
-                </div>
-                <RangeOverview />
-                <PeakDrawer />
-              </>
-            )}
-            {dragging && <DropOverlay />}
-          </main>
-          {!cexActive && !xrdCompareActive && <Inspector />}
+            </div>
+          )}
+          {dragging && <DropOverlay />}
         </Panel>
       </Group>
       <StatusBar />
@@ -216,6 +225,7 @@ export default function App() {
       <TransferDialog />
       <SyncStatusDialog />
       {trendOpen && <TrendPanel onClose={() => setTrendOpen(false)} />}
+      <LoadingToast />
       <Toast />
     </div>
   );

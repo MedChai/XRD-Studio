@@ -30,6 +30,14 @@ import type {
   TrashListResult,
 } from "../types/engine";
 import { mockEcFolder } from "./mockEcFolder";
+import type {
+  CellScalar,
+  OverviewBatchResponse,
+  OverviewExportResult,
+  OverviewListResponse,
+  OverviewOptions,
+  OverviewPrewarmResponse,
+} from "../features/echem/overview/model";
 
 /**
  * 单次显示最多传给前端的点数。引擎仍用全量数据计算峰和指标，
@@ -844,7 +852,12 @@ async function mockCommand(
         protocolStyle: "rest_first",
         protocolLabel: "先静置后脉冲（边界完整静置）",
         preConditioningCycles: 3,
+        preConditioningCycleNumbers: [1, 2, 3],
         preConditioningCcSteps: 6,
+        firstPulseStep: 14,
+        firstPulseCycle: 4,
+        pulseQuality: "normal",
+        pulseWarnings: [],
         segmentCount: 2,
         chargeSegments: 1,
         dischargeSegments: 1,
@@ -1271,7 +1284,7 @@ async function mockCommand(
         path: String(payload.path ?? "mock_backup.xrdpkg"),
         manifest: {
           formatVersion: 1,
-          appVersion: "0.5.2",
+          appVersion: "0.6.0",
           scope: "library",
           exportedAt: new Date().toISOString(),
           includeTrash: false,
@@ -1424,4 +1437,50 @@ export async function revealInExplorer(
   });
   if (!r.ok) return { ok: false, error: r.error };
   return revealPath(r.data.path);
+}
+
+// ---------- 电化学文件夹性能总览 IPC ----------
+
+export async function ecOverviewList(params: {
+  rootId: number;
+  key?: string;
+  version?: number;
+  cursor?: number;
+  limit?: number;
+}): Promise<EngineResponse<OverviewListResponse>> {
+  return engineCommand<OverviewListResponse>("ec.overview_list", params);
+}
+
+export async function ecOverviewBatch(params: {
+  rootId: number;
+  version: number;
+  ids: number[];
+  options?: Partial<OverviewOptions>;
+}): Promise<EngineResponse<OverviewBatchResponse>> {
+  return engineCommand<OverviewBatchResponse>("ec.overview_batch", params);
+}
+
+export async function ecOverviewExport(params: {
+  format: "xlsx" | "csv";
+  path?: string;
+  overwrite?: boolean;
+  columns: string[];
+  rows: CellScalar[][];
+}): Promise<EngineResponse<OverviewExportResult>> {
+  return engineCommand<OverviewExportResult>("ec.overview_export", params);
+}
+
+/** 后台预热目录/文件摘要缓存；mock 或旧引擎不支持时静默忽略，绝不弹窗报错。 */
+export async function ecOverviewPrewarm(params: {
+  rootPath?: string;
+  folder?: string;
+  paths?: string[];
+  cancel?: boolean;
+}): Promise<OverviewPrewarmResponse | null> {
+  try {
+    const res = await engineCommand<OverviewPrewarmResponse>("ec.overview_prewarm", params);
+    return res.ok ? res.data : null;
+  } catch {
+    return null;
+  }
 }

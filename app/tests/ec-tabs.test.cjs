@@ -15,7 +15,7 @@ function load(relative, { ResizeObserver, imports = {} } = {}) {
 }
 
 const { DocumentCache, invalidateCexCache, plotCache, overviewCache, pageCache } = load('echem/cex/cache.ts');
-const { MAX_MOUNTED_EC_TABS, rememberDocument, syncTabs, keepOpen, refreshSources } = load('echem/tabs.ts');
+const { MAX_MOUNTED_EC_TABS, rememberDocument, samePath, syncTabs, keepOpen, refreshSources } = load('echem/tabs.ts');
 
 test('cache promotes reads and overwrites, evicts the oldest and invalidates by exact document id', () => {
   const cache = new DocumentCache(2);
@@ -96,8 +96,9 @@ for (const kind of ['cex', 'chi']) {
       else return { id: ids.shift(), path };
     };
     const session = load('echem/' + kind + '/session.ts', { imports: {
-      '../tabs': { rememberDocument },
+      '../tabs': { rememberDocument, samePath },
       '../../../stores': { useSelectionStore: { getState: () => selection } },
+      '../../../stores/loadingToast': { beginLoadingToast: () => ({ id: 1, update() {}, finish() {} }) },
       './model': { cexCommand: command, chiCommand: command },
       './cache': { invalidateCexCache },
       '../chi/session': {},

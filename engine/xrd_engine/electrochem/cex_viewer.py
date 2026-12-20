@@ -9,7 +9,10 @@ import os
 import re
 import shutil
 import struct
+import time
+import zlib
 from collections import OrderedDict
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain, pairwise
@@ -38,7 +41,21 @@ from .cex_native import (
     find_land_dll,
     patch_cex_mass_header,
 )
+from .cex_pool import copy_snapshot
+from .cex_protocol import analyze_cex_protocol, build_procedure_payload
+from .ec_cache import (
+    EcDiskCache,
+    Tier1CexAdapter,
+    build_procedure_from_tier1,
+    extract_cex_tier1,
+    quick_fingerprint,
+    rate_rows_from_tier1,
+    schema_version,
+    step_current_ma,
+)
 from .folder_scan import path_key
+
+PROTOCOL_ALGO_VERSION = "cex-protocol-1"
 
 EXPORT_COLUMNS = {
     "cycles": {"number": "循环序号", **{key: c.heading for key, c in CYCLE_COLUMNS.items()}},
@@ -114,6 +131,23 @@ class Document:
     stamp: tuple[int, int]
     digest: str
     info: dict
+    quick_fp: str | None = None
+
+
+def pack_first_view(file: CexFile) -> bytes | None:
+    """Store only the default full time trace and the first cycle table page."""
+    if not isinstance(file, CexFile) or not file.counts["cycles"]:
+        return None
+    try:
+        view = {
+            "version": 1,
+            "series": _time_series(file, 0, file.counts["records"]),
+            "rows": [file.cycle_row(i) for i in range(min(60, file.counts["cycles"]))],
+        }
+        return zlib.compress(json.dumps(view, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(), 1)
+    except (ValueError, OSError, OverflowError):
+        # The optional display columns may be unavailable even for a valid summary.
+        return None
 
 
 @dataclass(frozen=True)
@@ -132,6 +166,9 @@ class _PlotQuery:
 
 
 PLOT_CACHE_LIMIT = 48
+PROTOCOL_CACHE_LIMIT = 512
+PROCEDURE_CACHE_LIMIT = 256
+TIER1_CACHE_LIMIT = 256
 
 
 def _stamp(path: Path) -> tuple[int, int]:
@@ -140,18 +177,24 @@ def _stamp(path: Path) -> tuple[int, int]:
 
 
 class CexViewer:
-    def __init__(self, store: DataStore, db: Database):
+    def __init__(self, store: DataStore, db: Database, disk_cache: EcDiskCache | None = None):
+        self._owns_disk_cache = disk_cache is None
+        self.disk_cache = disk_cache if disk_cache is not None else EcDiskCache(store.root / "cache")
+        self.tier1_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
         self.store = store
         self.db = db
         self.directory = store.root / "cache" / f"cex-{uuid4().hex}"
         self.documents: dict[str, Document] = {}
-        self.active_file: tuple[str, CexFile] | None = None
+        self._handles: OrderedDict[str, tuple[CexFile, float]] = OrderedDict()
+        self._first_views: OrderedDict[str, dict] = OrderedDict()
         self.api: LandCex | None = None
         self.dqdv_cache: OrderedDict[tuple[str, str, int, DqdvSettings], dict] = OrderedDict()
         self.gitt_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
         self.gitt_last: dict[str, tuple[dict, str, dict]] = {}
         self.plot_cache: OrderedDict[_PlotQuery, dict] = OrderedDict()
-        self.activation_cache: OrderedDict[str, tuple[int | None, str]] = OrderedDict()
+        self.activation_cache: OrderedDict[tuple[str, str, float | None, float | None], tuple[int | None, str]] = OrderedDict()
+        self.protocol_cache: OrderedDict[tuple[str, str, float | None, float | None], dict] = OrderedDict()
+        self.procedure_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
 
     def _document(self, key: str) -> Document:
         if key not in self.documents:
@@ -197,8 +240,15 @@ class CexViewer:
         return self.get_dll_info()
 
     def _file(self, doc: Document) -> CexFile:
-        if self.active_file is not None and self.active_file[0] == doc.id:
-            return self.active_file[1]
+        # SDK handles belong to immutable private snapshots. Sweep only between SDK calls.
+        now = time.monotonic()
+        for key, (_, used) in list(self._handles.items()):
+            if now - used >= 120:
+                self._close_file(key)
+        if doc.id in self._handles:
+            file, _ = self._handles.pop(doc.id)
+            self._handles[doc.id] = (file, now)
+            return file
         if self.api is None:
             dll_path, _ = self.resolve_dll()
             if dll_path is None:
@@ -206,16 +256,28 @@ class CexViewer:
                     "未找到蓝电 LANDCex_x64.dll，请在「设置 → 数据」中指定蓝电安装位置（或设置环境变量 XRD_LAND_DLL）"
                 )
             self.api = LandCex(dll_path)
-        # Keep only one SDK handle alive. Multiple tabs retain their snapshots.
-        self._close_file()
+        if len(self._handles) >= 4:
+            self._close_file(next(iter(self._handles)))
         file = self.api.open(doc.path)
-        self.active_file = (doc.id, file)
+        self._handles[doc.id] = (file, time.monotonic())
         return file
 
-    def _close_file(self) -> None:
-        if self.active_file is not None:
-            self.active_file[1].close()
-            self.active_file = None
+    def _close_file(self, key: str | None = None) -> None:
+        for doc_id in list(self._handles) if key is None else [key]:
+            entry = self._handles.pop(doc_id, None)
+            if entry:
+                entry[0].close()
+
+    def _first_view(self, doc: Document) -> dict | None:
+        if doc.digest not in self._first_views:
+            view = self.disk_cache.first_view(doc.digest)
+            if view is None:
+                return None
+            self._first_views[doc.digest] = view
+            if len(self._first_views) > 4:
+                self._first_views.popitem(last=False)
+        self._first_views.move_to_end(doc.digest)
+        return self._first_views[doc.digest]
 
     @staticmethod
     def scan_folder(p: dict) -> dict:
@@ -267,9 +329,12 @@ class CexViewer:
         if source.suffix.lower() != ".cex" or not source.is_file():
             raise CexError("找不到原始 CEX 文件，请选择 .cex 文件")
         try:
-            stamp = _stamp(source)
+            before = source.stat()
+            stamp = (before.st_size, before.st_mtime_ns)
+            fp = quick_fingerprint(source, before)
             for doc in self.documents.values():
-                if doc.source == source and doc.stamp == stamp and doc.info["cellId"] == cell_id:
+                if (doc.source == source and doc.stamp == stamp and doc.quick_fp == fp and doc.info["cellId"] == cell_id
+                        and doc.digest == p.get("_expected_digest", doc.digest)):
                     return doc.info
             self.directory.mkdir(parents=True, exist_ok=True)
             key = uuid4().hex
@@ -279,12 +344,24 @@ class CexViewer:
                 "cellId": cell_id, "sampleId": sample_id,
             })
             try:
-                shutil.copyfile(source, working_copy)
-                doc.digest = sha256_of_file(working_copy)
-                if doc.digest != sha256_of_file(source) or stamp != _stamp(source):
+                doc.quick_fp = fp
+                doc.digest = copy_snapshot(source, working_copy, before, p.get("_expected_digest"))
+                if quick_fingerprint(source, source.stat()) != fp or stamp != _stamp(source):
                     raise CexError("CEX 正在写入，暂未能获得一致的快照，请稍后重新打开")
-                file = self._file(doc)
-                doc.info.update(counts=file.counts, sha256=doc.digest, **file.session_info())
+                # A verified working copy still backs the tab. Defer the SDK until a
+                # raw curve/page is requested when overview already extracted its metadata.
+                data = self._session_tier1(doc.digest)
+                if data is None:
+                    file = self._file(doc)
+                    doc.info.update(counts=file.counts, sha256=doc.digest, **file.session_info())
+                    # Overview owns its own extraction and transaction. Interactive tabs
+                    # can reuse the current SDK load for procedure and subsequent overview.
+                    if "_expected_digest" not in p:
+                        # Optional columns must not prevent opening a readable tab.
+                        with suppress(OSError, ValueError):
+                            self.put_tier1(doc.digest, extract_cex_tier1(file, session_info=doc.info, cycle_limit=8))
+                else:
+                    doc.info.update(counts=dict(data["counts"]), sha256=doc.digest, **deepcopy(data["sessionInfo"]))
                 self.documents[key] = doc
                 return doc.info
             except Exception:
@@ -336,7 +413,7 @@ class CexViewer:
         expected_counts = dict(old_file.counts)
 
         # Close native handle before patching working copy, then re-open via DLL to verify.
-        self._close_file()
+        self._close_file(doc.id)
         try:
             with doc.path.open("r+b") as work_stream:
                 work_stream.seek(0)
@@ -350,7 +427,7 @@ class CexViewer:
             if abs(verified_g - expected_written_g) > max(1e-5, abs(expected_written_g) * 1e-4):
                 raise CexError("修改后的活性物质校验不一致，已取消保存")
         except Exception as exc:
-            self._close_file()
+            self._close_file(doc.id)
             with doc.path.open("r+b") as work_stream:
                 work_stream.seek(0)
                 work_stream.write(old_work_header)
@@ -365,7 +442,7 @@ class CexViewer:
                 src_stream.write(new_header)
                 src_stream.flush()
         except OSError as exc:
-            self._close_file()
+            self._close_file(doc.id)
             with doc.path.open("r+b") as work_stream:
                 work_stream.seek(0)
                 work_stream.write(old_work_header)
@@ -374,11 +451,21 @@ class CexViewer:
 
         old_digest = doc.digest
         doc.stamp = _stamp(doc.source)
+        doc.quick_fp = quick_fingerprint(doc.source, doc.source.stat())
         doc.digest = sha256_of_file(doc.path)
+        self._first_views.pop(old_digest, None)
         doc.info.update(massMg=verified.mass_mg, sha256=doc.digest)
         self.gitt_last.pop(doc.id, None)
+        self.tier1_cache.pop((old_digest, "cex"), None)
+        self.disk_cache.invalidate_path(doc.source)
         for cache_key in [k for k in self.gitt_cache if k[0] == old_digest]:
             self.gitt_cache.pop(cache_key, None)
+        for cache_key in [k for k in self.procedure_cache if k[0] == old_digest]:
+            self.procedure_cache.pop(cache_key, None)
+        for cache_key in [k for k in self.protocol_cache if k[0] == old_digest]:
+            self.protocol_cache.pop(cache_key, None)
+        for cache_key in [k for k in self.activation_cache if k[0] == old_digest]:
+            self.activation_cache.pop(cache_key, None)
 
         with self.db.transaction() as conn:
             cell_id = doc.info.get("cellId")
@@ -413,8 +500,7 @@ class CexViewer:
         return dict(doc.info)
 
     def close_document(self, key: str) -> None:
-        if self.active_file is not None and self.active_file[0] == key:
-            self._close_file()
+        self._close_file(key)
         self.gitt_last.pop(key, None)
         if key in self.documents:
             self.documents.pop(key).path.unlink(missing_ok=True)
@@ -425,14 +511,23 @@ class CexViewer:
         self.dqdv_cache.clear()
         self.gitt_cache.clear()
         self.gitt_last.clear()
-        self.activation_cache.clear()
+        self.clear_summary_caches()
+        if self._owns_disk_cache:
+            self.disk_cache.close()
         self.plot_cache.clear()
         if self.directory.is_dir():
             shutil.rmtree(self.directory, ignore_errors=True)
 
     def page(self, p: dict) -> dict:
-        file = self._file(self._document(p.get("id")))
+        doc = self._document(p.get("id"))
         kind = p.get("level")
+        if kind == "cycles" and int(p.get("start", 0)) == 0 and 1 <= int(p.get("count", 100)) <= 500:
+            count = int(p.get("count", 100))
+            total = doc.info["counts"][kind]
+            view = self._first_view(doc) if min(count, total) <= 60 else None
+            if view and len(view["rows"]) == min(total, 60):
+                return {"start": 0, "total": total, "rows": deepcopy(view["rows"][:count])}
+        file = self._file(doc)
         readers = {"cycles": file.cycle_row, "steps": file.step_row, "records": file.record_row}
         if kind not in readers:
             raise CexError("请选择循环、工步或记录")
@@ -655,10 +750,95 @@ class CexViewer:
             raise CexError("活性物质质量覆盖值必须是大于零的有限数值")
         return value
 
+    def clear_summary_caches(self) -> None:
+        self.tier1_cache.clear()
+        self._first_views.clear()
+        self.activation_cache.clear()
+        self.protocol_cache.clear()
+        self.procedure_cache.clear()
+
+    def get_tier1(self, digest: str, kind: str = "cex") -> dict | None:
+        key = (digest, kind)
+        data = self.tier1_cache.get(key)
+        if data is not None:
+            self.tier1_cache.move_to_end(key)
+        return data
+
+    def put_tier1(self, digest: str, tier1: dict, kind: str = "cex") -> None:
+        key = (digest, kind)
+        self.tier1_cache[key] = tier1
+        self.tier1_cache.move_to_end(key)
+        if len(self.tier1_cache) > TIER1_CACHE_LIMIT:
+            self.tier1_cache.popitem(last=False)
+
+    def _session_tier1(self, digest: str) -> dict | None:
+        data = self.get_tier1(digest)
+        if data is None:
+            data = self.disk_cache.get_tier1(digest, "cex")
+            if data is not None:
+                self.put_tier1(digest, data)
+                self.disk_cache.touch_hits([], [(digest, "cex", schema_version("cex"))], time.time())
+        return data
+
+    def procedure(self, p: dict) -> dict:
+        """Lazy-load planned Format 55 procedures, collapsed execution summary, test events, and analysis."""
+        doc = self._document(p.get("id"))
+        key = (doc.digest, PROTOCOL_ALGO_VERSION)
+        cached = self.procedure_cache.get(key)
+        if cached is not None:
+            self.procedure_cache.move_to_end(key)
+            return deepcopy(cached)
+        data = self._session_tier1(doc.digest)
+        payload = (deepcopy(build_procedure_from_tier1(data)) if data is not None
+                   else build_procedure_payload(self._file(doc), doc.info))
+        self.procedure_cache[key] = deepcopy(payload)
+        if len(self.procedure_cache) > PROCEDURE_CACHE_LIMIT:
+            self.procedure_cache.popitem(last=False)
+        return payload
+
+    def _protocol_analysis(
+        self,
+        doc: Document,
+        file: CexFile,
+        *,
+        rate_rows: list[dict] | None = None,
+        activation_limit_ma_g: float | None = None,
+    ) -> dict:
+        return self.protocol_for_digest(doc.digest, file, rate_rows, activation_limit_ma_g)
+
+    def protocol_for_digest(
+        self, digest: str, file, rate_rows: list[dict] | None,
+        activation_limit_ma_g: float | None, tier1: dict | None = None,
+    ) -> dict:
+        mass = file.mass_mg if activation_limit_ma_g is not None else None
+        key = (digest, PROTOCOL_ALGO_VERSION, activation_limit_ma_g, mass)
+        cached = self.protocol_cache.get(key)
+        if cached is not None:
+            self.protocol_cache.move_to_end(key)
+            return deepcopy(cached)
+        result = analyze_cex_protocol(
+            file,
+            light_steps=tier1["lightSteps"] if tier1 is not None else None,
+            procedures=tier1["plannedProcedures"] if tier1 is not None else None,
+            events=tier1["testEvents"] if tier1 is not None else None,
+            rate_rows=rate_rows,
+            activation_limit_ma_g=activation_limit_ma_g,
+        )
+        self.protocol_cache[key] = deepcopy(result)
+        if len(self.protocol_cache) > PROTOCOL_CACHE_LIMIT:
+            self.protocol_cache.popitem(last=False)
+        self.activation_cache[key] = (result["baseCycle"], result["reason"])
+        self.activation_cache.move_to_end(key)
+        if len(self.activation_cache) > PROTOCOL_CACHE_LIMIT:
+            self.activation_cache.popitem(last=False)
+        return result
+
     def gitt_detect(self, p: dict) -> dict:
         doc = self._document(p.get("id"))
         settings = GittSettings.read(p.get("settings"))
-        result = detect_gitt(self._file(doc), settings)
+        file = self._file(doc)
+        hint = self._protocol_analysis(doc, file)
+        result = detect_gitt(file, settings, protocol_hint=hint)
         cell_id = self._linked_cell_id(doc)
         return {
             **result,
@@ -868,9 +1048,15 @@ class CexViewer:
         return result
 
     def _render_plot(self, doc: Document, query: _PlotQuery, *, preview: bool) -> dict:
-        file = self._file(doc)
-        size = file.counts["cycles"]
         kind, first, last = query.kind, query.first, query.last
+        if (not preview and kind == "time" and first == 1 and last == doc.info["counts"]["cycles"]
+                and query.record_start is None and query.record_end is None):
+            view = self._first_view(doc)
+            if view is not None:
+                return {"series": deepcopy(view["series"])}
+        data = self._session_tier1(doc.digest) if kind in {"cycles", "specificCycles"} else None
+        file = Tier1CexAdapter(data) if data is not None else self._file(doc)
+        size = file.counts["cycles"]
         indices = range(first - 1, last) if size else range(0)
         if kind == "voltageCapacity":
             directions = ("charge", "discharge") if query.direction == "both" else (query.direction,)
@@ -954,7 +1140,10 @@ class CexViewer:
             "qCharge", "qDischarge",
         )
         base_param = query.base_cycle
-        auto_base_cycle, auto_reason = self._activation_base(doc, file)
+        protocol = (self.protocol_for_digest(doc.digest, file, rate_rows_from_tier1(data), None, data)
+                    if data is not None else self._protocol_analysis(doc, file))
+        auto_base_cycle = protocol["baseCycle"]
+        auto_reason = protocol["reason"]
         base_cycle = base_param if base_param is not None else auto_base_cycle
         is_auto = base_param is None or base_param == auto_base_cycle
         reason = auto_reason if is_auto else f"已手动指定基准第 {base_cycle} 圈"
@@ -962,6 +1151,7 @@ class CexViewer:
             file, indices, discharge, kind=kind,
             auto_base_cycle=auto_base_cycle, base_cycle=base_cycle, is_auto=is_auto, reason=reason,
             preview=preview,
+            activation_cycles=protocol.get("activationCycles") if is_auto else None,
         )
         return {
             "series": [
@@ -973,14 +1163,22 @@ class CexViewer:
             "retention": retention_info,
         }
 
-    def _activation_base(self, doc: Document, file: CexFile) -> tuple[int | None, str]:
-        cached = self.activation_cache.get(doc.digest)
+    def _activation_base(
+        self, doc: Document, file: CexFile, *, rate_rows: list[dict] | None = None,
+        activation_limit_ma_g: float | None = None,
+    ) -> tuple[int | None, str]:
+        mass = file.mass_mg if activation_limit_ma_g is not None else None
+        key = (doc.digest, PROTOCOL_ALGO_VERSION, activation_limit_ma_g, mass)
+        cached = self.activation_cache.get(key)
         if cached is not None:
-            self.activation_cache.move_to_end(doc.digest)
+            self.activation_cache.move_to_end(key)
             return cached
-        result = detect_post_activation_cycle(_cycle_rate_rows(file))
-        self.activation_cache[doc.digest] = result
-        if len(self.activation_cache) > 64:
+        analysis = self._protocol_analysis(
+            doc, file, rate_rows=rate_rows, activation_limit_ma_g=activation_limit_ma_g,
+        )
+        result = (analysis["baseCycle"], analysis["reason"])
+        self.activation_cache[key] = result
+        if len(self.activation_cache) > PROTOCOL_CACHE_LIMIT:
             self.activation_cache.popitem(last=False)
         return result
 
@@ -1054,30 +1252,27 @@ class CexViewer:
                 continue
 
             auto_base, auto_reason = self._activation_base(doc, file)
-            raw_override = source.get("baseCycle")
-            if raw_override not in (None, ""):
-                try:
-                    override = int(raw_override)
-                except (TypeError, ValueError) as exc:
-                    raise CexError("基准圈序号无效") from exc
-                if not 1 <= override <= total:
-                    raise CexError(f"基准圈 {override} 超出 {doc.info['name']} 的循环范围（共 {total} 圈）")
-                base_cycle, base_reason = override, f"手动指定第 {override} 圈"
-            else:
-                base_cycle, base_reason = auto_base, auto_reason
+            base_cycle, base_reason, _ = resolve_base_cycle(
+                total, auto_base, auto_reason, source.get("baseCycle"), name=doc.info["name"],
+            )
 
             base_idx = base_cycle - 1 if base_cycle is not None else 0
             x_offset = base_idx if align_from_base else 0
 
-            # Compute discharge capacity baseline for retention (prefer specific capacity when mass present)
-            has_mass = file.mass_mg is not None and file.mass_mg > 0
-            ret_col = CYCLE_COLUMNS["sqDischarge" if has_mass else "qDischarge"]
-            base_ret_cap = file.value(ret_col, base_idx) if 0 <= base_idx < total else None
-            valid_base = base_ret_cap is not None and base_ret_cap > 0
-
             filtered_indices = [idx for idx in indices if (not align_from_base or idx >= base_idx)]
             if not filtered_indices:
                 filtered_indices = indices
+
+            summary = summarize_cycling_metrics(
+                file,
+                filtered_indices,
+                base_cycle=base_cycle,
+                auto_base=auto_base,
+                base_reason=base_reason,
+            )
+            ret_col = CYCLE_COLUMNS["sqDischarge" if summary["hasMass"] else "qDischarge"]
+            base_ret_cap = summary["baseRetCap"]
+            valid_base = summary["validBase"]
 
             positions = np.asarray([idx - x_offset for idx in filtered_indices], dtype=np.int64)
             if metric == "retention":
@@ -1123,33 +1318,6 @@ class CexViewer:
                     )
                     series.append({**s_ce, "id": f"{doc.id}:ce", "group": doc.id})
 
-            # Build per-file cycling summary
-            end_cycle = None
-            end_sq = None
-            end_q = None
-            retention_val = None
-            for idx in reversed(filtered_indices):
-                q_val = file.value(CYCLE_COLUMNS["qDischarge"], idx)
-                sq_val = file.value(CYCLE_COLUMNS["sqDischarge"], idx)
-                val_for_ret = sq_val if has_mass else q_val
-                if val_for_ret is not None and val_for_ret > 0:
-                    end_cycle = idx + 1
-                    end_q = q_val
-                    end_sq = sq_val
-                    if valid_base and idx >= base_idx:
-                        retention_val = val_for_ret / base_ret_cap * 100.0
-                    break
-
-            formal_ce = [
-                v for idx in filtered_indices
-                if idx >= base_idx
-                and (v := file.value(CYCLE_COLUMNS["efficiency"], idx)) is not None
-                and 0 < v <= 200
-            ]
-            ice = file.value(CYCLE_COLUMNS["efficiency"], 0) if total > 0 else None
-            base_sq = file.value(CYCLE_COLUMNS["sqDischarge"], base_idx) if 0 <= base_idx < total else None
-            base_q = file.value(CYCLE_COLUMNS["qDischarge"], base_idx) if 0 <= base_idx < total else None
-
             summary_rows.append({
                 "id": doc.id,
                 "filename": doc.info["filename"],
@@ -1157,17 +1325,17 @@ class CexViewer:
                 "channel": doc.info["channel"],
                 "totalCycles": total,
                 "massMg": doc.info.get("massMg"),
-                "baseCycle": base_cycle,
-                "autoBaseCycle": auto_base,
-                "baseReason": base_reason,
-                "ice": ice,
-                "baseSqDischarge": base_sq,
-                "baseQDischarge": base_q,
-                "endCycle": end_cycle,
-                "endSqDischarge": end_sq,
-                "endQDischarge": end_q,
-                "retention": retention_val,
-                "meanEfficiency": float(np.mean(formal_ce)) if formal_ce else None,
+                "baseCycle": summary["baseCycle"],
+                "autoBaseCycle": summary["autoBaseCycle"],
+                "baseReason": summary["baseReason"],
+                "ice": summary["ice"],
+                "baseSqDischarge": summary["baseSqDischarge"],
+                "baseQDischarge": summary["baseQDischarge"],
+                "endCycle": summary["endCycle"],
+                "endSqDischarge": summary["endSqDischarge"],
+                "endQDischarge": summary["endQDischarge"],
+                "retention": summary["retention"],
+                "meanEfficiency": summary["meanEfficiency"],
             })
 
         return {
@@ -1373,17 +1541,7 @@ def _scalar_series(file: CexFile, indices: range, column, name: str, axis: int, 
 
 
 def _step_current_ma(file: CexFile, step_idx: int) -> float | None:
-    start_i = file.value(STEP_COLUMNS["startI"], step_idx)
-    if start_i is not None and abs(start_i) > 0:
-        return abs(start_i)
-    end_i = file.value(STEP_COLUMNS["endI"], step_idx)
-    if end_i is not None and abs(end_i) > 0:
-        return abs(end_i)
-    cap = file.value(STEP_COLUMNS["capacity"], step_idx)
-    secs = file.value(STEP_COLUMNS["seconds"], step_idx)
-    if cap is not None and secs is not None and secs > 0 and abs(cap) > 0:
-        return abs(cap) * 3600.0 / secs
-    return None
+    return step_current_ma(lambda name: file.value(STEP_COLUMNS[name], step_idx))
 
 
 def _weighted_direction_current(file: CexFile, cycle_idx: int, modes: set[int]) -> float | None:
@@ -1421,105 +1579,145 @@ def _cycle_rate_rows(file: CexFile) -> list[dict]:
     return rows
 
 
-def detect_post_activation_cycle(cycles: list[dict]) -> tuple[int | None, str]:
-    """Select the 1-based baseline cycle right after initial activation completes."""
-    valid = [c for c in cycles if c.get("qDischarge") is not None and c["qDischarge"] > 0]
+def _activation_current(row: dict) -> float | None:
+    for key in ("iDischarge", "iCharge"):
+        current = row.get(key)
+        if current is not None and math.isfinite(current) and current > 0:
+            return current
+    return None
+
+
+def detect_post_activation_cycle(
+    cycles: list[dict], *, mass_mg: float | None = None, activation_limit_ma_g: float | None = None,
+) -> tuple[int | None, str]:
+    """Use the first one or two low-current plateaus, never a capacity peak, as activation."""
+    valid = [c for c in cycles if (c.get("qDischarge") or 0) > 0]
     if not valid:
         return None, "当前文件没有有效放电循环"
+    # Some files contain only discharge records. Otherwise skip incomplete pairs.
+    candidates = [c for c in valid if (c.get("qCharge") or 0) > 0] or valid
+    first = candidates[0]["number"]
+    note = f"已跳过前 {first - 1} 圈半循环，" if first > 1 else ""
+    if activation_limit_ma_g is not None:
+        if mass_mg is not None and mass_mg > 0:
+            threshold = activation_limit_ma_g * 1.02 * mass_mg / 1000
+            for row in candidates:
+                current = _activation_current(row)
+                number = row["number"]
+                if current is None:
+                    return number, f"{note}第 {number} 圈电流缺失，停止按活化上限跳过"
+                if current > threshold and not math.isclose(current, threshold):
+                    return number, f"{note}按活化上限 {activation_limit_ma_g:g} mA/g，正式循环从第 {number} 圈开始"
+            return first, f"{note}全部有效圈均未超过活化上限，保留第 {first} 圈"
+        note += "缺少活性物质质量，已回退至自适应识别，"
 
-    paired = [c for c in valid if c.get("qCharge") is not None and c["qCharge"] > 0]
-    candidates = paired if paired else valid
-    skipped_half = candidates[0]["number"] - 1
-
-    rate_skipped = 0
-    start_pos = 0
-    with_curr = [c for c in candidates if c.get("iDischarge") is not None and c["iDischarge"] > 0]
-    if len(with_curr) >= max(3, len(candidates) // 2) and len(candidates) >= 3:
-        clusters: list[list[dict]] = []
-        centers: list[float] = []
-        for c in with_curr:
-            curr = float(c["iDischarge"])
-            placed = False
-            for idx, center in enumerate(centers):
-                if abs(curr - center) <= 0.15 * center:
-                    clusters[idx].append(c)
-                    centers[idx] = float(np.median([item["iDischarge"] for item in clusters[idx]]))
-                    placed = True
-                    break
-            if not placed:
-                clusters.append([c])
-                centers.append(curr)
-        main_idx = max(
-            range(len(clusters)),
-            key=lambda idx: (len(clusters[idx]), clusters[idx][-1]["index"]),
-        )
-        main_cluster = clusters[main_idx]
-        main_i_dis = centers[main_idx]
-        main_chg_vals = [c["iCharge"] for c in main_cluster if c.get("iCharge") is not None and c["iCharge"] > 0]
-        main_i_chg = float(np.median(main_chg_vals)) if main_chg_vals else None
-        if len(main_cluster) >= max(2, math.ceil(0.4 * len(candidates))):
-            prefix = 0
-            while prefix < len(candidates):
-                c = candidates[prefix]
-                i_dis = c.get("iDischarge")
-                i_chg = c.get("iCharge")
-                low_dis = i_dis is not None and i_dis < 0.85 * main_i_dis
-                low_chg = main_i_chg is not None and i_chg is not None and i_chg < 0.85 * main_i_chg
-                if low_dis or low_chg:
-                    prefix += 1
-                else:
-                    break
-            if (
-                0 < prefix < len(main_cluster)
-                and candidates[prefix].get("iDischarge") is not None
-                and abs(candidates[prefix]["iDischarge"] - main_i_dis) <= 0.15 * main_i_dis
-            ):
-                start_pos = prefix
-                rate_skipped = prefix
-
-    rest = candidates[start_pos:]
-    if not rate_skipped and len(rest) >= 3:
-        eff0 = rest[0].get("efficiency")
-        eff1 = rest[1].get("efficiency")
-        eff2 = rest[2].get("efficiency")
-        if (
-            eff0 is not None and (eff0 > 125 or eff0 < 60)
-            and eff1 is not None and 85 <= eff1 <= 112
-            and eff2 is not None and 85 <= eff2 <= 112
-        ):
-            rest = rest[1:]
-            rate_skipped += 1
-
-    ref_i = rest[0].get("iDischarge")
-    same_rate: list[dict] = []
-    max_window = min(10, max(3, len(rest) // 5))
-    for c in rest[:max_window]:
-        i_dis = c.get("iDischarge")
-        if ref_i and i_dis and abs(i_dis - ref_i) > 0.15 * ref_i:
+    # Only the first three transitions matter. Four successive rising plateaus
+    # indicate a rate test. Do not require a long final plateau in a running test.
+    levels: list[tuple[int, float]] = []
+    for pos, row in enumerate(candidates):
+        current = _activation_current(row)
+        if current is None:
             break
-        same_rate.append(c)
+        if not levels:
+            levels.append((pos, current))
+        elif current >= 1.5 * levels[-1][1]:
+            levels.append((pos, current))
+            if len(levels) == 4:
+                return first, f"{note}检测到持续多阶梯倍率测试，保留第 {first} 圈"
+        elif current < 0.85 * levels[-1][1]:
+            break
+    for pos, _ in reversed(levels[1:]):
+        if pos <= 10:
+            number = candidates[pos]["number"]
+            return number, f"{note}电流升档，已跳过 {pos} 圈活化，正式循环从第 {number} 圈开始"
+    return first, f"{note}未检测到前置活化，正式循环从第 {first} 圈开始"
 
-    chosen = rest[0]
-    climb_detected = False
-    if len(same_rate) >= 2:
-        q0 = same_rate[0]["qDischarge"]
-        peak_pos = max(range(len(same_rate)), key=lambda k: same_rate[k]["qDischarge"])
-        if peak_pos > 0 and same_rate[peak_pos]["qDischarge"] > q0 * 1.015:
-            chosen = same_rate[peak_pos]
-            climb_detected = True
 
-    base_cycle = chosen["number"]
-    if base_cycle == 1:
-        return 1, "未检测到前置活化，基准第 1 圈"
-    if rate_skipped > 0 and climb_detected:
-        return base_cycle, f"已跳过低倍率活化及爬坡阶段，基准第 {base_cycle} 圈"
-    if rate_skipped > 0:
-        return base_cycle, f"已跳过前 {base_cycle - 1} 圈活化，基准第 {base_cycle} 圈"
-    if climb_detected:
-        return base_cycle, f"已识别活化爬坡峰值，基准第 {base_cycle} 圈"
-    if skipped_half > 0:
-        return base_cycle, f"已跳过前 {skipped_half} 圈半循环，基准第 {base_cycle} 圈"
-    return base_cycle, f"基准第 {base_cycle} 圈"
+def resolve_base_cycle(
+    total: int,
+    auto_base: int | None,
+    auto_reason: str,
+    raw_override: object,
+    *,
+    name: str = "",
+) -> tuple[int | None, str, bool]:
+    """Resolve manual vs auto baseline cycle (1-based). Returns (base_cycle, reason, is_auto)."""
+    if raw_override in (None, ""):
+        return auto_base, auto_reason, True
+    if isinstance(raw_override, bool):
+        raise CexError("基准圈序号无效")
+    if isinstance(raw_override, float) and not raw_override.is_integer():
+        raise CexError("基准圈序号无效")
+    try:
+        override = int(raw_override)
+    except (TypeError, ValueError) as exc:
+        raise CexError("基准圈序号无效") from exc
+    if not 1 <= override <= total:
+        target = f" {name} 的" if name else ""
+        raise CexError(f"基准圈 {override} 超出{target}循环范围（共 {total} 圈）")
+    return override, f"手动指定第 {override} 圈", False
+
+
+def summarize_cycling_metrics(
+    file: CexFile,
+    indices: list[int],
+    *,
+    base_cycle: int | None,
+    auto_base: int | None,
+    base_reason: str,
+) -> dict:
+    """Shared cycling summary logic for both cex.compare(cycling) and ec.overview_batch."""
+    total = file.counts["cycles"]
+    base_idx = base_cycle - 1 if base_cycle is not None else 0
+    has_mass = file.mass_mg is not None and file.mass_mg > 0
+    ret_col = CYCLE_COLUMNS["sqDischarge" if has_mass else "qDischarge"]
+    base_ret_cap = file.value(ret_col, base_idx) if 0 <= base_idx < total else None
+    valid_base = base_ret_cap is not None and base_ret_cap > 0
+
+    end_cycle = None
+    end_sq = None
+    end_q = None
+    retention_val = None
+    for idx in reversed(indices):
+        q_val = file.value(CYCLE_COLUMNS["qDischarge"], idx)
+        sq_val = file.value(CYCLE_COLUMNS["sqDischarge"], idx)
+        val_for_ret = sq_val if has_mass else q_val
+        if val_for_ret is not None and val_for_ret > 0:
+            end_cycle = idx + 1
+            end_q = q_val
+            end_sq = sq_val
+            if valid_base and idx >= base_idx:
+                retention_val = val_for_ret / base_ret_cap * 100.0
+            break
+
+    formal_ce = [
+        v for idx in indices
+        if idx >= base_idx
+        and (v := file.value(CYCLE_COLUMNS["efficiency"], idx)) is not None
+        and 0 < v <= 200
+    ]
+    ice = file.value(CYCLE_COLUMNS["efficiency"], 0) if total > 0 else None
+    base_sq = file.value(CYCLE_COLUMNS["sqDischarge"], base_idx) if 0 <= base_idx < total else None
+    base_q = file.value(CYCLE_COLUMNS["qDischarge"], base_idx) if 0 <= base_idx < total else None
+
+    return {
+        "hasMass": has_mass,
+        "baseIdx": base_idx,
+        "baseRetCap": base_ret_cap if valid_base else None,
+        "validBase": valid_base,
+        "baseCycle": base_cycle,
+        "autoBaseCycle": auto_base,
+        "baseReason": base_reason,
+        "ice": ice,
+        "baseSqDischarge": base_sq,
+        "baseQDischarge": base_q,
+        "endCycle": end_cycle,
+        "endSqDischarge": end_sq,
+        "endQDischarge": end_q,
+        "retention": retention_val,
+        "meanEfficiency": float(np.mean(formal_ce)) if formal_ce else None,
+        "ceCount": len(formal_ce),
+    }
 
 
 def _cycle_retention(
@@ -1533,6 +1731,7 @@ def _cycle_retention(
     is_auto: bool,
     reason: str,
     preview: bool = False,
+    activation_cycles: list[int] | None = None,
 ) -> tuple[dict, dict]:
     column = CYCLE_COLUMNS[discharge_key]
     unit = "mAh/g" if kind == "specificCycles" else "mAh"
@@ -1573,6 +1772,7 @@ def _cycle_retention(
                 retention_value = cap / base_cap * 100.0
                 break
 
+    skipped = len(activation_cycles) if activation_cycles is not None else (max(0, base_cycle - 1) if base_cycle is not None else 0)
     info = {
         "autoBaseCycle": auto_base_cycle,
         "baseCycle": base_cycle,
@@ -1583,7 +1783,7 @@ def _cycle_retention(
         "endCapacity": end_cap,
         "value": retention_value,
         "unit": unit,
-        "skippedCycles": max(0, base_cycle - 1) if base_cycle is not None else 0,
+        "skippedCycles": skipped,
     }
     return series, info
 

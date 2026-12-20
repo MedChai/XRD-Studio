@@ -1,10 +1,11 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
-import { Activity, BatteryCharging, Download, FolderOpen, Info, Layers, Pencil, X } from "lucide-react";
+import { Activity, ArrowLeft, BatteryCharging, Download, FolderOpen, Info, Layers, Loader2, Pencil, Table2, X } from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
 import { cn } from "../../../components/cn";
 import { COMPARE_COLORS } from "../../../services/engine";
 import { useSelectionStore, useUiStore } from "../../../stores";
+import { beginLoadingToast } from "../../../stores/loadingToast";
 import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
 import { CexDataPane, CexTable } from "./CexDataPane";
 import { CexCycleOverview } from "./CexCycleOverview";
@@ -17,13 +18,14 @@ import {
   type CexDirectionFilter, type CexDocument, type CexLocation,
   type CexOverlayInfo, type CexPlotKind, type CexRetentionInfo, type CexSeries, type Unit,
 } from "./model";
-import { keepOpen, syncTabs, type CexTool, type TabMemory } from "../tabs";
+import { keepOpen, samePath, syncTabs, type CexTool, type TabMemory } from "../tabs";
 import { useCexSession } from "./session";
-import { ChiDocumentView } from "../chi/ChiWorkspace";
+import { ChiCompareView, ChiDocumentView } from "../chi/ChiWorkspace";
 import { useChiSession } from "../chi/session";
 import { ChiLegacyPanel } from "../ChiLegacyPanel";
+import { ElectrochemOverviewPanel } from "../overview/Panel";
 import { cexArchiveItem, useEcArchive } from "../EcArchiveDialog";
-import { chooseEcFiles } from "../open";
+import { chooseEcFiles, openEcFiles } from "../open";
 import { useCexPlot } from "./useCexPlot";
 
 const PLOT_AXES: Record<CexPlotKind, { x: string; y: string; u?: Unit; second?: string; secondUnit?: Unit }> = {
@@ -619,12 +621,37 @@ type CompareResult =
       summaryRows: CexCyclingSummaryRow[];
     };
 
-function ComparisonView({ docs }: { docs: CexDocument[] }) {
+function ComparisonView({
+  docs,
+  selectedIds,
+  compareSeq,
+}: {
+  docs: CexDocument[];
+  selectedIds: string[] | null;
+  compareSeq: number;
+}) {
+  const overviewTarget = useSelectionStore((s) => s.overviewTarget);
+  const selectOverview = useSelectionStore((s) => s.selectOverview);
   const [compareMode, setCompareMode] = useState<CexCompareMode>("cycling");
   const [metric, setMetric] = useState<CexCyclingMetric>("specificDischarge");
   const [showEfficiency, setShowEfficiency] = useState(false);
   const [alignFromBase, setAlignFromBase] = useState(false);
-  const [unselected, setUnselected] = useState<Set<string>>(new Set());
+  const [unselected, setUnselected] = useState<Set<string>>(() => {
+    if (!selectedIds) return new Set();
+    const keep = new Set(selectedIds);
+    return new Set(docs.filter((doc) => !keep.has(doc.id)).map((doc) => doc.id));
+  });
+  // 当外部重新触发 compare(ids) 时重置勾选集合，仅选中传入的 ids
+  useEffect(() => {
+    if (!selectedIds) {
+      setUnselected(new Set());
+      return;
+    }
+    const keep = new Set(selectedIds);
+    setUnselected(new Set(docs.filter((doc) => !keep.has(doc.id)).map((doc) => doc.id)));
+    // 仅响应 compareSeq 变化
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compareSeq]);
   const [perFile, setPerFile] = useState<Record<string, string>>({});
   const [perBaseCycle, setPerBaseCycle] = useState<Record<string, string>>({});
   const [commonCycling, setCommonCycling] = useState("");
@@ -661,6 +688,10 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
   const draw = useCallback(async () => {
     if (!sources.length) return;
     const sequence = ++drawSequence.current;
+    const loading = beginLoadingToast(
+      compareMode === "cycling" ? "正在生成循环对比曲线…" : "正在生成比容量–电压对比曲线…",
+      `${sources.length} 个文件`,
+    );
     setBusy(true);
     setError("");
     try {
@@ -695,6 +726,7 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
       setResult(undefined);
       setError(errorText(failure));
     } finally {
+      loading.finish();
       if (sequence === drawSequence.current) setBusy(false);
     }
   }, [
@@ -769,7 +801,14 @@ function ComparisonView({ docs }: { docs: CexDocument[] }) {
     <div className="grid min-h-0 flex-1 grid-rows-[auto_minmax(180px,1fr)] min-[1060px]:grid-cols-[minmax(256px,24%)_minmax(0,1fr)] min-[1060px]:grid-rows-1">
       <section aria-label="选择对比循环" className="max-h-56 min-w-0 space-y-2.5 overflow-y-auto border-b border-[var(--divider)] p-3 text-[12px] min-[1060px]:max-h-none min-[1060px]:border-b-0 min-[1060px]:border-r">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[14px] font-semibold">循环对比</h2>
+          <div className="flex items-center gap-1.5">
+            {overviewTarget && (
+              <Button kind="ghost" className="h-7 px-1.5 text-[11px]" onClick={() => selectOverview()}>
+                <ArrowLeft size={13} /> 返回总览
+              </Button>
+            )}
+            <h2 className="text-[14px] font-semibold">循环对比</h2>
+          </div>
           <Button kind="primary" onClick={() => void draw()} disabled={!sources.length || busy}>
             {busy ? "正在绘制…" : "刷新叠图"}
           </Button>
@@ -1042,19 +1081,30 @@ export function CexWorkspace() {
   const docs = useCexSession((s) => s.documents);
   const active = useCexSession((s) => s.active);
   const comparing = useCexSession((s) => s.comparing);
+  const compareIds = useCexSession((s) => s.compareIds);
+  const compareSeq = useCexSession((s) => s.compareSeq);
   const pending = useCexSession((s) => s.pending);
   const select = useCexSession((s) => s.select);
   const compare = useCexSession((s) => s.compare);
   const close = useCexSession((s) => s.close);
   const chiDocs = useChiSession((s) => s.documents);
   const chiActive = useChiSession((s) => s.active);
+  const chiComparing = useChiSession((s) => s.comparing);
+  const chiCompareIds = useChiSession((s) => s.compareIds);
+  const chiCompareSeq = useChiSession((s) => s.compareSeq);
   const chiPending = useChiSession((s) => s.pending);
   const selectChi = useChiSession((s) => s.select);
+  const compareChi = useChiSession((s) => s.compare);
   const closeChi = useChiSession((s) => s.close);
-  const showingCex = useSelectionStore((s) => s.ecDocKind) === "cex";
+  const ecDocKind = useSelectionStore((s) => s.ecDocKind);
+  const overviewTarget = useSelectionStore((s) => s.overviewTarget);
+  const selectOverview = useSelectionStore((s) => s.selectOverview);
+  const showingCex = ecDocKind === "cex";
+  const showingChi = ecDocKind === "chi";
+  const showingOverview = ecDocKind === "overview";
   const doc = docs.find((item) => item.id === active);
-  const chiDoc = showingCex ? undefined : chiDocs.find((item) => item.id === chiActive);
-  const currentId = showingCex ? (comparing ? null : doc?.id) : chiDoc?.id;
+  const chiDoc = showingChi && !chiComparing ? chiDocs.find((item) => item.id === chiActive) : undefined;
+  const currentId = showingCex ? (comparing ? null : doc?.id) : showingChi ? chiDoc?.id : null;
   const open = useMemo(() => new Set([...docs, ...chiDocs].map((item) => item.id)), [docs, chiDocs]);
   const nextMemory = syncTabs(memory, open, currentId ?? null);
   if (nextMemory !== memory) setMemory(nextMemory);
@@ -1066,6 +1116,12 @@ export function CexWorkspace() {
     setMemory((prev) => ({
       ...prev, views: { ...prev.views, [doc.id]: !away && tool === target ? "browse" : target },
     }));
+  }
+  function openOverviewDetail(path: string) {
+    // An already-open CEX may have been left in GITT or dQ/dV.
+    const known = docs.find((item) => samePath(item.path, path));
+    if (known) setMemory((prev) => ({ ...prev, views: { ...prev.views, [known.id]: "browse" } }));
+    void openEcFiles([path]);
   }
   const opening = pending + chiPending > 0;
   const tabClass = (current: boolean) => cn(
@@ -1105,7 +1161,7 @@ export function CexWorkspace() {
             );
           })}
           {chiDocs.map((item) => {
-            const current = !showingCex && item.id === chiActive;
+            const current = showingChi && !chiComparing && item.id === chiActive;
             return (
               <div key={item.id} className={tabClass(current)}>
                 <button className="flex max-w-42 items-center gap-1.5 py-1 pl-2 pr-1 text-[12px]"
@@ -1121,18 +1177,45 @@ export function CexWorkspace() {
             );
           })}
         </nav>
-        {opening && <span role="status" className="shrink-0 text-[11px] text-[var(--text-secondary)]">正在打开…</span>}
+        {opening && (
+          <span
+            role="status"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[color-mix(in_srgb,var(--accent)_35%,var(--divider))] bg-[color-mix(in_srgb,var(--accent)_10%,transparent)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--accent)]"
+          >
+            <Loader2 size={13} className="animate-spin" />
+            正在打开…
+          </span>
+        )}
         <Button kind={tool === "dqdv" && !comparing && showingCex ? "primary" : "secondary"} disabled={!doc?.counts.cycles}
           aria-pressed={tool === "dqdv" && !comparing && showingCex} onClick={() => toggleTool("dqdv")}>dQ/dV</Button>
         <Button kind={tool === "gitt" && !comparing && showingCex ? "primary" : "secondary"} disabled={!doc?.counts.steps}
           aria-pressed={tool === "gitt" && !comparing && showingCex} onClick={() => toggleTool("gitt")}>GITT</Button>
         <Button kind={comparing && showingCex ? "primary" : "secondary"} disabled={!docs.length}
-          onClick={compare}>
+          onClick={() => compare()}>
           <Layers size={14} />循环对比
         </Button>
+        {chiDocs.length > 0 && (
+          <Button kind={chiComparing && showingChi ? "primary" : "secondary"} onClick={() => compareChi()}>
+            <Activity size={14} />CHI 叠图
+          </Button>
+        )}
+        <Button kind={showingOverview ? "primary" : "secondary"} aria-pressed={showingOverview}
+          onClick={() => selectOverview()}>
+          <Table2 size={14} />性能总览
+        </Button>
       </div>
+      <KeepView visible={showingOverview}>
+        <ElectrochemOverviewPanel target={overviewTarget} onOpenDetail={openOverviewDetail} />
+      </KeepView>
       {docs.length > 0 && (
-        <KeepView visible={showingCex && comparing}><ComparisonView docs={docs} /></KeepView>
+        <KeepView visible={showingCex && comparing}>
+          <ComparisonView docs={docs} selectedIds={compareIds} compareSeq={compareSeq} />
+        </KeepView>
+      )}
+      {chiDocs.length > 0 && (
+        <KeepView visible={showingChi && chiComparing}>
+          <ChiCompareView docs={chiDocs} selectedIds={chiCompareIds} compareSeq={chiCompareSeq} />
+        </KeepView>
       )}
       {docs.map((item) => memory.mounted.includes(item.id) && (
         <div key={item.id} hidden={currentId !== item.id} className="flex min-h-0 flex-1 flex-col">
@@ -1145,7 +1228,7 @@ export function CexWorkspace() {
           <ChiDocumentView file={item} />
         </div>
       ))}
-      {!currentId && !(showingCex && comparing && docs.length) && empty}
+      {!currentId && !showingOverview && !(showingCex && comparing && docs.length) && !(showingChi && chiComparing && chiDocs.length) && empty}
     </div>
   );
 }

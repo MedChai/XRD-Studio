@@ -95,3 +95,9 @@
 - **定位本地**：通过系统资源管理器定位当前文件或目录。
 - **重命名本地文件 / 子文件夹（`ec.watch_rename`）**：文件保留原扩展名并支持 Windows 仅大小写改名；同步更新磁盘文件、`ec_watch_*` 清单（不误报 `New`）、`ec_copy_records`、已归档的 `source_path` 以及已打开的 CEX/CHI 标签页。
 - **复制到选定文件夹（`ec.watch_copy` / `ec.watch_clear_copy`）**：记住上次选定的目标目录，遇重名支持「保留两者（自动命名）」或「覆盖已有项」，并防止将文件夹复制到自身或子目录内。原文件展示「已复制」，复制目标展示琥珀色「复制副本」徽标与高亮（父目录展示 `副本 N`）且不触发 `New` 提醒；右键菜单支持「清除复制提示」手动消除标识。
+
+## 9. 性能总览联动与首次发现时间（`0.6.0` 已实施）
+
+- 数据库升级至 `SCHEMA_VERSION = 16`，为 `ec_watch_files` 新增可空 `first_seen_at` 列（旧记录保持 `NULL`），记录新增受支持文件的首次发现时间。
+- 电化学性能总览（`ec.overview_list` / `ec.overview_batch`）直接消费 `ec_watch_files` 的 `changeKind`、`seenRevision` 与 `firstSeenAt`，支持按变动状态与首次发现/修改时间范围多维筛选。
+- 本机独立维护 `ec_cache.db`（不入业务库、不参与导出与同步），结合 `cex_pool.py` 多进程冷解析池与 `ec.overview_prewarm` 后台预热加速大目录浏览。

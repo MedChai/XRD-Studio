@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+/** 全局单例电化学目录监控状态：合并侧栏与性能总览多处挂载，避免重复扫描与状态失步。 */
+import { useEffect } from "react";
+import { create } from "zustand";
 import { useUiStore } from "../../stores";
 import { errorText } from "./chi/model";
 import { ecCommand } from "./open";
@@ -98,152 +100,264 @@ function newestSnapshot(previous: TrackedFolder | null, incoming: TrackedFolder 
   return incoming;
 }
 
-export function useEcFolderWatch() {
-  const [root, setRoot] = useState<TrackedFolder | null>(null);
-  const [task, setTask] = useState<FolderScanTask | null>(null);
-  const selection = useRef(0);
-  const starting = useRef(false);
-  const selecting = useRef(false);
-  const taskId = useRef<string | null>(null);
+interface WatchStoreState {
+  root: TrackedFolder | null;
+  task: FolderScanTask | null;
+  init: () => void;
+  choose: (path: string) => Promise<boolean>;
+  refresh: () => Promise<FolderScanTask | null>;
+  refreshAndWait: (rootId?: number) => Promise<TrackedFolder | null>;
+  cancel: () => Promise<void>;
+  markSeen: (scope: SeenScope) => Promise<void>;
+  rename: (rootId: number, key: string, newName: string) => Promise<WatchRenameResult>;
+  copy: (rootId: number, key: string, targetDir: string, conflict?: WatchCopyConflictAction) => Promise<WatchCopyResult>;
+  clearCopy: (rootId: number, key: string) => Promise<void>;
+}
 
+let initialized = false;
+let selectionGen = 0;
+let selecting = false;
+let starting = false;
+let currentTaskId: string | null = null;
+let pollTimer: number | null = null;
+let pollingId: string | null = null;
+let scanWaiters: { taskId: string | null; rootId: number | null; resolve: (root: TrackedFolder | null) => void }[] = [];
+
+function clearPoll() {
+  if (pollTimer != null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  pollingId = null;
+}
+
+function flushWaiters(taskId: string | null, root: TrackedFolder | null) {
+  if (!scanWaiters.length) return;
+  const remaining: typeof scanWaiters = [];
+  for (const waiter of scanWaiters) {
+    const taskMatch = waiter.taskId == null || waiter.taskId === taskId;
+    const rootMatch = waiter.rootId == null || root == null || waiter.rootId === root.id;
+    if (taskMatch && rootMatch) waiter.resolve(root);
+    else remaining.push(waiter);
+  }
+  scanWaiters = remaining;
+}
+
+function flushAllWaiters(root: TrackedFolder | null) {
+  const list = scanWaiters;
+  scanWaiters = [];
+  for (const waiter of list) waiter.resolve(root);
+}
+
+export const useEcFolderWatchStore = create<WatchStoreState>((set, get) => {
   function applyTask(next: FolderScanTask | null) {
-    taskId.current = next?.id ?? null;
-    setTask(next);
+    currentTaskId = next?.id ?? null;
+    set({ task: next });
+    if (scanInProgress(next)) {
+      schedulePoll(next.id, 250);
+    } else {
+      clearPoll();
+      flushWaiters(next?.id ?? null, get().root);
+    }
   }
 
-  useEffect(() => {
-    let mounted = true;
-    const generation = selection.current;
-    const timer = window.setTimeout(async () => {
-      try {
-        const state = await ecCommand<FolderWatchState>("watch_state");
-        if (!mounted || selection.current !== generation || !state.root) return;
-        setRoot(state.root);
-        const next = await ecCommand<FolderScanTask>("watch_start", { rootId: state.root.id });
-        if (mounted && selection.current === generation && !taskId.current) applyTask(next);
-      } catch (error) {
-        if (mounted && selection.current === generation) reportError(error);
-      }
-    }, 0);
-    return () => { mounted = false; window.clearTimeout(timer); };
-  }, []);
+  function schedulePoll(id: string, delayMs: number) {
+    if (pollingId === id && pollTimer != null) return;
+    clearPoll();
+    pollingId = id;
+    pollTimer = window.setTimeout(() => {
+      pollTimer = null;
+      void pollOnce(id);
+    }, delayMs);
+  }
 
-  const pollingId = scanInProgress(task) ? task.id : null;
-  useEffect(() => {
-    if (!pollingId) return;
-    let mounted = true;
-    let timer: number;
-    const current = () => mounted && taskId.current === pollingId;
-    async function poll() {
-      try {
-        const next = await ecCommand<FolderScanTask>("watch_status", { taskId: pollingId });
-        if (!current()) return;
-        if (scanInProgress(next)) {
-          setTask(next);
-          timer = window.setTimeout(poll, 350);
-          return;
+  async function pollOnce(id: string) {
+    if (currentTaskId !== id) {
+      if (pollingId === id) pollingId = null;
+      return;
+    }
+    try {
+      const next = await ecCommand<FolderScanTask>("watch_status", { taskId: id });
+      if (currentTaskId !== id) return;
+      if (scanInProgress(next)) {
+        set({ task: next });
+        pollingId = null;
+        schedulePoll(id, 350);
+        return;
+      }
+      const state = await ecCommand<FolderWatchState>("watch_state");
+      if (currentTaskId !== id) return;
+      const mergedRoot = newestSnapshot(get().root, state.root);
+      set({ root: mergedRoot });
+      applyTask(state.task ?? next);
+    } catch (error) {
+      if (currentTaskId !== id) return;
+      applyTask(null);
+      reportError(error);
+    }
+  }
+
+  function waitForIdle(taskId: string | null, rootId: number | null): Promise<TrackedFolder | null> {
+    if (!scanInProgress(get().task)) {
+      return Promise.resolve(get().root);
+    }
+    return new Promise((resolve) => {
+      scanWaiters.push({ taskId, rootId, resolve });
+    });
+  }
+
+  return {
+    root: null,
+    task: null,
+
+    init: () => {
+      if (initialized) return;
+      initialized = true;
+      const generation = selectionGen;
+      window.setTimeout(async () => {
+        try {
+          const state = await ecCommand<FolderWatchState>("watch_state");
+          if (selectionGen !== generation || !state.root) return;
+          set((prev) => ({ root: newestSnapshot(prev.root, state.root) }));
+          if (state.task && scanInProgress(state.task)) {
+            if (!currentTaskId) applyTask(state.task);
+            return;
+          }
+          if (!currentTaskId) {
+            const next = await ecCommand<FolderScanTask>("watch_start", { rootId: state.root.id });
+            if (selectionGen === generation && !currentTaskId) applyTask(next);
+          }
+        } catch (error) {
+          if (selectionGen === generation) reportError(error);
         }
-        const state = await ecCommand<FolderWatchState>("watch_state");
-        if (!current()) return;
-        setRoot((previous) => newestSnapshot(previous, state.root));
-        applyTask(state.task ?? next);
+      }, 0);
+    },
+
+    choose: async (path: string) => {
+      const generation = ++selectionGen;
+      selecting = true;
+      flushAllWaiters(null);
+      try {
+        const state = await ecCommand<FolderWatchState>("watch_select", { path });
+        if (selectionGen !== generation) return false;
+        set({ root: state.root });
+        applyTask(state.task);
+        return true;
       } catch (error) {
-        if (!current()) return;
-        applyTask(null);
-        reportError(error);
+        if (selectionGen === generation) reportError(error);
+        return false;
+      } finally {
+        if (selectionGen === generation) selecting = false;
       }
-    }
-    timer = window.setTimeout(poll, 250);
-    return () => { mounted = false; window.clearTimeout(timer); };
-  }, [pollingId]);
+    },
 
-  async function choose(path: string) {
-    const generation = ++selection.current;
-    selecting.current = true;
-    try {
-      const state = await ecCommand<FolderWatchState>("watch_select", { path });
-      if (selection.current !== generation) return false;
-      setRoot(state.root);
-      applyTask(state.task);
-      // The scan can finish before the selection command returns.
-      return true;
-    } catch (error) {
-      if (selection.current === generation) reportError(error);
-      return false;
-    } finally {
-      if (selection.current === generation) selecting.current = false;
-    }
-  }
+    refresh: async () => {
+      const { root, task } = get();
+      if (!root || selecting || starting) return null;
+      if (scanInProgress(task)) return task;
+      const generation = selectionGen;
+      starting = true;
+      try {
+        const next = await ecCommand<FolderScanTask>("watch_start", { rootId: root.id });
+        if (selectionGen === generation) {
+          applyTask(next);
+          return next;
+        }
+        return null;
+      } catch (error) {
+        if (selectionGen === generation) reportError(error);
+        return null;
+      } finally {
+        starting = false;
+      }
+    },
 
-  async function refresh() {
-    if (!root || selecting.current || starting.current || scanInProgress(task)) return;
-    const generation = selection.current;
-    starting.current = true;
-    try {
-      const next = await ecCommand<FolderScanTask>("watch_start", { rootId: root.id });
-      if (selection.current === generation) applyTask(next);
-    } catch (error) {
-      if (selection.current === generation) reportError(error);
-    } finally {
-      starting.current = false;
-    }
-  }
+    refreshAndWait: async (rootId?: number) => {
+      const { root, task } = get();
+      if (!root || (rootId != null && root.id !== rootId)) return root;
+      const targetTask = scanInProgress(task) ? task : await get().refresh();
+      if (targetTask && scanInProgress(targetTask)) {
+        await waitForIdle(targetTask.id, root.id);
+      }
+      const latest = await ecCommand<FolderWatchState>("watch_state").catch(() => null);
+      if (latest?.root && latest.root.id === root.id) {
+        const merged = newestSnapshot(get().root, latest.root);
+        set({ root: merged });
+        return merged;
+      }
+      return get().root;
+    },
 
-  async function cancel() {
-    if (!scanInProgress(task)) return;
-    const id = task.id;
-    try {
-      const next = await ecCommand<FolderScanTask>("watch_cancel", { taskId: id });
-      if (taskId.current !== id) return;
-      if (scanInProgress(next)) setTask(next);
-      // A terminal result is applied by the poller together with its snapshot.
-    } catch (error) {
-      if (taskId.current === id) reportError(error);
-    }
-  }
+    cancel: async () => {
+      const { task } = get();
+      if (!scanInProgress(task)) return;
+      const id = task.id;
+      try {
+        const next = await ecCommand<FolderScanTask>("watch_cancel", { taskId: id });
+        if (currentTaskId !== id) return;
+        if (scanInProgress(next)) set({ task: next });
+        // A terminal result is applied by the poller together with its snapshot.
+      } catch (error) {
+        if (currentTaskId === id) reportError(error);
+      }
+    },
 
-  async function markSeen(scope: SeenScope) {
-    const generation = selection.current;
-    try {
-      const state = await ecCommand<FolderWatchState>("watch_seen", { ...scope });
-      if (selection.current === generation) setRoot((previous) => newestSnapshot(previous, state.root));
-    } catch (error) {
-      if (selection.current === generation) reportError(error);
-    }
-  }
+    markSeen: async (scope: SeenScope) => {
+      const generation = selectionGen;
+      try {
+        const state = await ecCommand<FolderWatchState>("watch_seen", { ...scope });
+        if (selectionGen === generation) set((prev) => ({ root: newestSnapshot(prev.root, state.root) }));
+      } catch (error) {
+        if (selectionGen === generation) reportError(error);
+      }
+    },
 
-  async function rename(rootId: number, key: string, newName: string) {
-    const generation = selection.current;
-    const result = await ecCommand<WatchRenameResult>("watch_rename", { rootId, key, newName });
-    if (selection.current === generation && result.root) {
-      setRoot((previous) => newestSnapshot(previous, result.root));
-    }
-    return result;
-  }
+    rename: async (rootId: number, key: string, newName: string) => {
+      const generation = selectionGen;
+      const result = await ecCommand<WatchRenameResult>("watch_rename", { rootId, key, newName });
+      if (selectionGen === generation && result.root) {
+        set((prev) => ({ root: newestSnapshot(prev.root, result.root) }));
+      }
+      return result;
+    },
 
-  async function copy(
-    rootId: number,
-    key: string,
-    targetDir: string,
-    conflict: WatchCopyConflictAction = "ask",
-  ) {
-    const generation = selection.current;
-    const result = await ecCommand<WatchCopyResult>("watch_copy", { rootId, key, targetDir, conflict });
-    if (selection.current === generation && result.status === "copied" && result.root) {
-      setRoot((previous) => newestSnapshot(previous, result.root));
-    }
-    return result;
-  }
+    copy: async (rootId, key, targetDir, conflict = "ask") => {
+      const generation = selectionGen;
+      const result = await ecCommand<WatchCopyResult>("watch_copy", { rootId, key, targetDir, conflict });
+      if (selectionGen === generation && result.status === "copied" && result.root) {
+        set((prev) => ({ root: newestSnapshot(prev.root, result.root) }));
+      }
+      return result;
+    },
 
-  async function clearCopy(rootId: number, key: string) {
-    const generation = selection.current;
-    try {
-      const state = await ecCommand<FolderWatchState>("watch_clear_copy", { rootId, key });
-      if (selection.current === generation) setRoot((previous) => newestSnapshot(previous, state.root));
-    } catch (error) {
-      if (selection.current === generation) reportError(error);
-    }
-  }
+    clearCopy: async (rootId: number, key: string) => {
+      const generation = selectionGen;
+      try {
+        const state = await ecCommand<FolderWatchState>("watch_clear_copy", { rootId, key });
+        if (selectionGen === generation) set((prev) => ({ root: newestSnapshot(prev.root, state.root) }));
+      } catch (error) {
+        if (selectionGen === generation) reportError(error);
+      }
+    },
+  };
+});
 
-  return { root, task, choose, refresh, cancel, markSeen, rename, copy, clearCopy };
+export function useEcFolderWatch() {
+  const root = useEcFolderWatchStore((s) => s.root);
+  const task = useEcFolderWatchStore((s) => s.task);
+  const init = useEcFolderWatchStore((s) => s.init);
+  const choose = useEcFolderWatchStore((s) => s.choose);
+  const refresh = useEcFolderWatchStore((s) => s.refresh);
+  const refreshAndWait = useEcFolderWatchStore((s) => s.refreshAndWait);
+  const cancel = useEcFolderWatchStore((s) => s.cancel);
+  const markSeen = useEcFolderWatchStore((s) => s.markSeen);
+  const rename = useEcFolderWatchStore((s) => s.rename);
+  const copy = useEcFolderWatchStore((s) => s.copy);
+  const clearCopy = useEcFolderWatchStore((s) => s.clearCopy);
+
+  useEffect(() => {
+    init();
+  }, [init]);
+
+  return { root, task, choose, refresh, refreshAndWait, cancel, markSeen, rename, copy, clearCopy };
 }

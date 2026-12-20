@@ -44,7 +44,7 @@ def test_detect_post_activation_cycle_handles_rates_wetting_and_half_cycles():
     base, reason = detect_post_activation_cycle(low_rate_prefix)
     assert base == 4 and "活化" in reason
 
-    # 3. Constant current with initial wetting capacity climb (140 -> 165 -> 175 -> 174 -> ...) -> cycle 3
+    # 3. Constant current with initial wetting capacity climb (140 -> 165 -> 175 -> 174 -> ...) -> keep cycle 1 without a current jump
     wetting = [
         {"index": 0, "number": 1, "qCharge": 155.0, "qDischarge": 140.0, "efficiency": 90.3, "iCharge": 50.0, "iDischarge": 50.0},
         {"index": 1, "number": 2, "qCharge": 168.0, "qDischarge": 165.0, "efficiency": 98.2, "iCharge": 50.0, "iDischarge": 50.0},
@@ -53,7 +53,7 @@ def test_detect_post_activation_cycle_handles_rates_wetting_and_half_cycles():
           for i in range(3, 15)],
     ]
     base, reason = detect_post_activation_cycle(wetting)
-    assert base == 3 and "爬坡" in reason
+    assert base == 1 and "未检测到" in reason
 
     # 4. Monotonic decay from cycle 1 at constant current -> cycle 1
     monotonic = [
@@ -71,6 +71,30 @@ def test_detect_post_activation_cycle_handles_rates_wetting_and_half_cycles():
     ]
     base, _ = detect_post_activation_cycle(rate_test)
     assert base == 1
+
+
+@pytest.mark.parametrize("one_c", [180, 190, 200])
+@pytest.mark.parametrize(("rates", "expected"), [
+    ([0.1] * 3 + [0.5] * 2, 4), ([0.1] * 10 + [1], 11), ([0.05, 0.05, 0.1, 1, 1], 4),
+    ([0.1] * 5, 1), ([0.1, 0.2, 0.5, 1, 2], 1), ([0.2, 0.3], 2),
+])
+def test_activation_current_plateaus(one_c, rates, expected):
+    # Asymmetric charge, just one or two formal discharges and >1.5% early capacity growth.
+    rows = [dict(number=i + 1, qCharge=1, qDischarge=1 + 0.03 * i,
+                 iCharge=one_c * 0.1, iDischarge=one_c * rate) for i, rate in enumerate(rates)]
+    assert detect_post_activation_cycle(rows)[0] == expected
+    assert detect_post_activation_cycle(rows, activation_limit_ma_g=22)[0] == expected
+    assert "缺少" in detect_post_activation_cycle(rows, activation_limit_ma_g=22)[1]
+
+
+def test_activation_limit_tolerance_fallback_and_all_low():
+    rows = [dict(number=i + 1, qCharge=1, qDischarge=1, iDischarge=None, iCharge=j * 0.002)
+            for i, j in enumerate([20, 22.44, 22.45, 200])]
+    assert detect_post_activation_cycle(rows)[0] == 4
+    assert detect_post_activation_cycle(rows, mass_mg=2, activation_limit_ma_g=22)[0] == 3
+    base, reason = detect_post_activation_cycle(rows, mass_mg=2, activation_limit_ma_g=200)
+    assert base == 1 and "全部" in reason
+    assert detect_post_activation_cycle([])[0] is None
 
 
 def test_cex_cycle_selection_accepts_strides_and_reverse_positions():

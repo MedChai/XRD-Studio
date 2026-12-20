@@ -1,14 +1,15 @@
 /** 电化学工作区里的辰华 CV/EIS 文档视图:CV 选段与叠加对比,EIS 等效电路拟合。
  *  文档来自 useChiSession;标签栏、空状态由统一的电化学工作区(CexWorkspace)负责。 */
-import { useMemo, useState } from "react";
-import { FileDown, Plus } from "lucide-react";
-import { Button } from "../../../components/controls";
+import { useEffect, useMemo, useState } from "react";
+import { ArrowLeft, FileDown, Plus } from "lucide-react";
+import { Button, Segmented } from "../../../components/controls";
+import { COMPARE_COLORS } from "../../../services/engine";
 import { useSelectionStore, useUiStore } from "../../../stores";
 import { chiArchiveItem, useEcArchive } from "../EcArchiveDialog";
 import { ChiChart, eisTraces, type AxisRange, type Trace, type View } from "./ChiChart";
 import {
   chiCommand, errorText, numberLabel,
-  type ChiFile, type ChiFit, type CvFile, type EisFile, type FitModel, type Weighting,
+  type ChiFile, type ChiFit, type CvFile, type EisFile, type FitModel, type Technique, type Weighting,
 } from "./model";
 import { afterFitSaved, useChiSession } from "./session";
 import "./chi.css";
@@ -347,6 +348,216 @@ function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void 
         </section>}
         <FileInformation file={file} />
       </aside>
+    </div>
+  );
+}
+
+/** 辰华 CV / EIS 多文件叠图对比视图：复用 ChiChart 与 eisTraces，支持从总览勾选集合直达并保留勾选返回。 */
+export function ChiCompareView({
+  docs,
+  selectedIds,
+  compareSeq,
+}: {
+  docs: ChiFile[];
+  selectedIds: string[] | null;
+  compareSeq: number;
+}) {
+  const overviewTarget = useSelectionStore((s) => s.overviewTarget);
+  const selectOverview = useSelectionStore((s) => s.selectOverview);
+  const [technique, setTechnique] = useState<Technique>(() => {
+    const firstPicked = selectedIds?.length ? docs.find((d) => d.id === selectedIds[0]) : docs[0];
+    return firstPicked?.kind === "EIS" ? "EIS" : "CV";
+  });
+  const [eisView, setEisView] = useState<"nyquist" | "bode">("nyquist");
+  const [equalAspect, setEqualAspect] = useState(true);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => {
+    if (selectedIds) return new Set(selectedIds);
+    return new Set(docs.map((d) => d.id));
+  });
+
+  // 每次从外部重新发起 compare(ids) 时重置选中集合与技术类型
+  useEffect(() => {
+    if (selectedIds) {
+      setCheckedIds(new Set(selectedIds));
+      const firstPicked = selectedIds.length ? docs.find((d) => d.id === selectedIds[0]) : undefined;
+      if (firstPicked) setTechnique(firstPicked.kind);
+    } else {
+      setCheckedIds(new Set(docs.map((d) => d.id)));
+    }
+    // 仅响应 compareSeq 变化，避免切换标签或关闭单文件时覆盖用户手动勾选
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compareSeq]);
+
+  // 清理已关闭的文件 ID
+  useEffect(() => {
+    const openSet = new Set(docs.map((d) => d.id));
+    setCheckedIds((prev) => {
+      const next = [...prev].filter((id) => openSet.has(id));
+      return next.length === prev.size ? prev : new Set(next);
+    });
+  }, [docs]);
+
+  const candidates = useMemo(
+    () => docs.filter((doc) => doc.kind === technique),
+    [docs, technique],
+  );
+  const activeDocs = useMemo(
+    () => candidates.filter((doc) => checkedIds.has(doc.id)),
+    [candidates, checkedIds],
+  );
+  const cvCount = docs.filter((d) => d.kind === "CV").length;
+  const eisCount = docs.filter((d) => d.kind === "EIS").length;
+
+  const traces = useMemo<Trace[]>(() => {
+    const out: Trace[] = [];
+    activeDocs.forEach((doc, idx) => {
+      const color = COMPARE_COLORS[idx % COMPARE_COLORS.length];
+      if (technique === "CV" && doc.kind === "CV") {
+        out.push({
+          name: doc.name,
+          color,
+          data: doc.points.map(([potential, current]) => [potential, current * 1_000]),
+        });
+      } else if (technique === "EIS" && doc.kind === "EIS") {
+        const raw = eisTraces(doc, eisView, true, false);
+        for (const trace of raw) {
+          out.push({
+            ...trace,
+            name: eisView === "bode"
+              ? `${doc.name}${trace.axis === 1 ? " · 相位" : " · |Z|"}`
+              : doc.name,
+            color,
+          });
+        }
+      }
+    });
+    return out;
+  }, [activeDocs, technique, eisView]);
+
+  const chartView: View = technique === "CV" ? "cv" : eisView;
+
+  function toggleDoc(id: string) {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  return (
+    <div className="chi-workspace">
+      <div className="chi-analysis h-full min-h-0 flex-1">
+        <div className="chi-figure min-w-0">
+          <div className="chi-figure-heading flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              {overviewTarget && (
+                <Button kind="ghost" className="h-7 px-2 text-[11px]" onClick={() => selectOverview()}>
+                  <ArrowLeft size={13} /> 返回总览
+                </Button>
+              )}
+              <h3 className="text-[13px] font-semibold">
+                {technique === "CV" ? "CV 多文件叠图对比" : `EIS 多文件叠图对比（${eisView === "nyquist" ? "Nyquist" : "Bode"}）`}
+              </h3>
+            </div>
+            <div className="flex items-center gap-2">
+              {technique === "EIS" && (
+                <>
+                  <Segmented<"nyquist" | "bode">
+                    value={eisView}
+                    onChange={setEisView}
+                    options={[
+                      { value: "nyquist", label: "Nyquist" },
+                      { value: "bode", label: "Bode" },
+                    ]}
+                  />
+                  {eisView === "nyquist" && (
+                    <label className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+                      <input type="checkbox" checked={equalAspect} onChange={(e) => setEqualAspect(e.target.checked)} />
+                      等比例
+                    </label>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+          {activeDocs.length > 0 && (
+            <div className="chi-legend flex-wrap gap-x-3 gap-y-1 border-b border-[var(--divider)] px-3 py-1.5 text-[11px]">
+              {activeDocs.map((doc, idx) => (
+                <span key={doc.id} className="inline-flex items-center gap-1.5">
+                  <i
+                    className="inline-block h-2 w-3 rounded-[1px]"
+                    style={{ backgroundColor: COMPARE_COLORS[idx % COMPARE_COLORS.length] }}
+                  />
+                  <span>{doc.filename}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="min-h-0 flex-1">
+            {traces.length ? (
+              <ChiChart
+                view={chartView}
+                traces={traces}
+                equalAspect={equalAspect}
+                filename={`辰华${technique}多文件对比_${chartView}`}
+              />
+            ) : (
+              <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-secondary)]">
+                请在右侧勾选需要叠图的 {technique} 文件
+              </div>
+            )}
+          </div>
+        </div>
+        <aside className="chi-settings" aria-label="选择叠图文件">
+          <section className="chi-section space-y-2">
+            <h3>技术类型</h3>
+            <Segmented<Technique>
+              value={technique}
+              onChange={setTechnique}
+              options={[
+                { value: "CV", label: `CV (${cvCount})` },
+                { value: "EIS", label: `EIS (${eisCount})` },
+              ]}
+            />
+          </section>
+          <section className="chi-section space-y-2">
+            <div className="flex items-center justify-between">
+              <h3>对比文件</h3>
+              <span className="text-[11px] text-[var(--text-secondary)]">
+                已选 {activeDocs.length}/{candidates.length}
+              </span>
+            </div>
+            {candidates.length === 0 ? (
+              <p className="text-[12px] text-[var(--text-secondary)]">当前没有已打开的 {technique} 文件</p>
+            ) : (
+              <div className="space-y-1">
+                {candidates.map((doc) => {
+                  const checked = checkedIds.has(doc.id);
+                  const activeIdx = activeDocs.findIndex((item) => item.id === doc.id);
+                  return (
+                    <label
+                      key={doc.id}
+                      title={doc.path}
+                      className="flex cursor-pointer items-center gap-2 rounded-[var(--radius-input)] border border-[var(--divider)] px-2 py-1.5 text-[12px] hover:bg-[var(--hover)]"
+                    >
+                      <input type="checkbox" checked={checked} onChange={() => toggleDoc(doc.id)} />
+                      {activeIdx >= 0 && (
+                        <i
+                          className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: COMPARE_COLORS[activeIdx % COMPARE_COLORS.length] }}
+                        />
+                      )}
+                      <span className="min-w-0 flex-1 truncate">{doc.filename}</span>
+                      <span className="shrink-0 text-[10px] text-[var(--text-secondary)]">{doc.pointCount} 点</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </aside>
+      </div>
     </div>
   );
 }

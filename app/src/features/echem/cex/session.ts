@@ -4,6 +4,7 @@ import { create } from "zustand";
 import { rememberDocument } from "../tabs";
 import { invalidateCexCache } from "./cache";
 import { useProjectStore, useSelectionStore, useUiStore } from "../../../stores";
+import { beginLoadingToast } from "../../../stores/loadingToast";
 import { useChiSession } from "../chi/session";
 import { cexCommand, errorText, type CexDocument } from "./model";
 
@@ -11,10 +12,12 @@ interface CexSession {
   documents: CexDocument[];
   active: string | null;
   comparing: boolean;
+  compareIds: string[] | null;
+  compareSeq: number;
   pending: number;
   select: (id: string) => void;
   update: (doc: CexDocument) => void;
-  compare: () => void;
+  compare: (ids?: string[]) => void;
   close: (id: string) => void;
 }
 
@@ -22,6 +25,8 @@ export const useCexSession = create<CexSession>((set, get) => ({
   documents: [],
   active: null,
   comparing: false,
+  compareIds: null,
+  compareSeq: 0,
   pending: 0,
   select: (id) => {
     latestOpen++;
@@ -34,15 +39,31 @@ export const useCexSession = create<CexSession>((set, get) => ({
   update: (doc) => set((state) => ({
     documents: state.documents.map((item) => item.id === doc.id ? doc : item),
   })),
-  compare: () => {
+  compare: (ids) => {
     latestOpen++;
-    set({ comparing: true });
+    set((state) => {
+      if (ids !== undefined) {
+        return {
+          comparing: true,
+          compareIds: [...new Set(ids)],
+          compareSeq: state.compareSeq + 1,
+        };
+      }
+      return {
+        comparing: true,
+        compareIds: state.compareIds,
+        compareSeq: state.compareSeq,
+      };
+    });
     useSelectionStore.getState().selectCex();
   },
   close: (id) => {
     const state = get();
     const documents = state.documents.filter((doc) => doc.id !== id);
-    set({ documents });
+    set((curr) => ({
+      documents,
+      compareIds: curr.compareIds ? curr.compareIds.filter((item) => item !== id) : null,
+    }));
     if (state.active === id) {
       const next = documents[documents.length - 1];
       const selection = useSelectionStore.getState();
@@ -83,13 +104,28 @@ let latestOpen = 0;
 /** 从磁盘打开 CEX(文件夹视图、拖放、打开对话框)。返回已打开的文档 id。 */
 export async function openCexFiles(paths: string[]): Promise<string[]> {
   if (!paths.length) return [];
+  const uniquePaths = [...new Set(paths)];
+  const total = uniquePaths.length;
+  const firstName = uniquePaths[0].split(/[\\/]/).pop() ?? uniquePaths[0];
+  const loading = beginLoadingToast(
+    total > 1 ? `正在打开并解析对比文件 1/${total}…` : `正在打开并解析 ${firstName}…`,
+    total > 1 ? firstName : "正在读取蓝电 CEX 曲线与工步数据",
+  );
   const request = ++latestOpen;
   useSelectionStore.getState().selectCex();
   useCexSession.setState((state) => ({ pending: state.pending + 1, comparing: false }));
   const opened: string[] = [];
   const failures: string[] = [];
   try {
-    for (const path of new Set(paths)) {
+    for (let i = 0; i < total; i++) {
+      const path = uniquePaths[i];
+      const fileName = path.split(/[\\/]/).pop() ?? path;
+      if (i > 0) {
+        loading.update({
+          title: `正在打开并解析对比文件 ${i + 1}/${total}…`,
+          subtitle: fileName,
+        });
+      }
       try {
         const doc = await cexCommand<CexDocument>("open", { path });
         remember(doc);
@@ -99,11 +135,12 @@ export async function openCexFiles(paths: string[]): Promise<string[]> {
           useCexSession.getState().select(doc.id);
         }
       } catch (error) {
-        failures.push((path.split(/[\\/]/).pop() ?? path) + " · " + errorText(error));
+        failures.push(fileName + " · " + errorText(error));
       }
     }
     if (failures.length) toast(failures.join("\n"));
   } finally {
+    loading.finish();
     useCexSession.setState((state) => ({ pending: state.pending - 1 }));
   }
   return opened;
@@ -119,6 +156,10 @@ export async function openArchivedCex(sampleId: number, cellId: number) {
     useCexSession.getState().select(known.id);
     return;
   }
+  const loading = beginLoadingToast(
+    "正在打开已归档的蓝电文件…",
+    sample ? `样品：${sample.name}` : "正在读取库内 CEX 副本",
+  );
   useCexSession.setState((state) => ({ pending: state.pending + 1, comparing: false }));
   try {
     const doc = await cexCommand<CexDocument>("open", { cell_id: cellId });
@@ -130,6 +171,7 @@ export async function openArchivedCex(sampleId: number, cellId: number) {
   } catch (error) {
     toast(errorText(error));
   } finally {
+    loading.finish();
     useCexSession.setState((state) => ({ pending: state.pending - 1 }));
   }
 }

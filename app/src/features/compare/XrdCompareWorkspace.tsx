@@ -5,7 +5,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ArrowDown,
-  ArrowLeft,
   ArrowUp,
   ArrowUpDown,
   Copy,
@@ -21,7 +20,6 @@ import {
 import { Button, Segmented } from "../../components/controls";
 import { RangeSlider } from "../../components/Slider";
 import { useAnalysisStore, useProjectStore } from "../../stores";
-import { showXrdWorkspace } from "../echem/open";
 import type { PipelineParams } from "../../types/engine";
 import { XrdCompareChart } from "./XrdCompareChart";
 import {
@@ -183,9 +181,6 @@ export function XrdCompareWorkspace() {
           <div className="flex items-center gap-1">
             <Button kind="ghost" onClick={() => void refreshAll()} disabled={items.length === 0 || anyLoading} title="重新计算全部曲线">
               <RefreshCw size={12} className={anyLoading ? "animate-spin" : ""} />
-            </Button>
-            <Button kind="secondary" onClick={showXrdWorkspace}>
-              <ArrowLeft size={12} /> 单谱
             </Button>
           </div>
         </div>

@@ -2,12 +2,16 @@
 
 XRD Studio 是面向材料实验室的 Windows 桌面软件，支持 XRD 图谱处理与峰分析、高镍层状正极结构分析，以及蓝电 CEX 循环数据和 dQ/dV 分析。
 
-## 当前版本 0.5.0
+## 当前版本 0.6.0
 
-- **XRD 图谱**：导入与管理样品，平滑、扣背景、裁剪、寻峰，切换 2θ、d、Q 显示并对比多条图谱。
+- **XRD 图谱与简洁主导航**：顶栏精简为 `XRD | 电化学数据` 双工作区切换；XRD 内部提供 `XrdSubNav` 子导航一键切换「单谱分析 | 叠加对比」，支持导入与管理样品、平滑、扣背景、裁剪、寻峰、2θ/d/Q 显示切换与多谱对比。
 - **高镍结构分析**：查看 Li/Ni 混排风险指标、层状结构峰分裂、晶胞参数和跨样品结构趋势。
-- **蓝电 CEX 与辰华 CHI**：打开和归档原生测试文件，管理本地电化学文件夹（定位本地、重命名本地文件、复制到选定文件夹与复制提示），直接修改并保存 `.cex` 活性物质质量，查看循环与工步记录，计算 dQ/dV 曲线、演变热图与 CV/EIS 拟合。[蓝电 CEX 使用说明](docs/DEVELOPMENT_EC.md)
-- **归档迁移与多端同步**：支持 `.xrdpkg` 归档包（整库/项目/实验）导出导入，以及基于 WebDAV / S3 兼容对象存储的多设备增量同步。
+- **电化学文件夹性能总览面板**：统一汇总本地电化学文件夹下的蓝电 `.cex` 与辰华 CV/EIS 数据，提供上表下图可拖拽分栏同屏联动、多级菜单与动态倍率对齐、按文件夹分组、多维时间/变动筛选（配合 `New` 首次发现时间与更新状态）、列预设与导出（xlsx/csv），以及勾选直达多文件对比。[蓝电 CEX 与总览说明](docs/DEVELOPMENT_EC.md)
+- **蓝电 `.cex` 原始程序设定核对与统一识别**：通过 `LANDCex_x64.dll` 读取 Format 55 原始工步程序，在「工作信息」弹窗中核对计划设定、折叠执行摘要、测试事件与分析结论；统一活化圈、倍率阶段与 GITT 边界/脉冲质量识别（共享 `cex_protocol.py`），并支持直接修改并保存 `.cex` 活性物质质量。
+- **辰华 CV/EIS 多文件叠图对比**：支持多文件 CV / EIS（Nyquist / Bode、等比例）叠图对比，可从性能总览勾选集合直达并保留勾选返回。
+- **独立双表持久化磁盘缓存与多进程并行加速**：本机独立维护 `ec_cache.db`（文件索引表 + 按内容 SHA-256 键控的分层摘要缓存表，跨重启保留、不入库也不参与同步），搭配 `cex_pool.py` 多进程只读冷解析池与 `ec.overview_prewarm` 后台预热，前台打开优先抢占确保交互流畅。
+- **全站醒目加载 Toast 与多标签保活**：顶部居中 `LoadingToast`（150ms 防闪烁、多任务并发安全、独立于底部成败 Toast）；支持最多 8 个 CEX/CHI 标签与 XRD ↔ 电化学工作区内存保活。
+- **归档迁移、多端同步与应用内自动更新**：支持 `.xrdpkg` 归档包导出导入、WebDAV / S3 增量同步，以及基于 Tauri v2 签名的应用内自动更新（本地签名发布脚本 `release.bat`）。
 
 在项目目录双击 `start.bat` 启动已有的本地安装版或开发环境。[启动与打包说明](LAUNCHER.md)
 
@@ -647,11 +651,20 @@ export.figure / export.data / export.peaks
 
 —— 蓝电 CEX ——
 cex.open            { path | cell_id } → { id, counts, massMg, ... }
+cex.procedure       { id } → { procedures[], executionSummary[], events[], analysis }
 cex.set_mass        { id, massMg } → { id, massMg, ... }
 cex.cells           { sample_id } → { cells[], historyCount }
 cex.dqdv            { id, cycles?, settings?, offset?, limit? } → { results[], total, sha256, algorithm }
 cex.dqdv_source     { id, record } → { record, step, cycle, points[] }
 cex.backup_legacy   { sample_id, path? } → { path, count, missing }
+
+—— 电化学文件夹监控与性能总览 ——
+ec.watch_state / select / start / poll / cancel / mark_seen
+ec.watch_rename / ec.watch_copy / ec.watch_clear_copy
+ec.overview_list    { scope?, offset?, limit?, ... } → { items[], total, ... }
+ec.overview_batch   { ids[], options? } → { summaries[], ... }
+ec.overview_prewarm { scope? } → { started, ... }
+ec.overview_export  { format: xlsx|csv, path?, columns[], rows[] } → { path, count }
 
 —— 预设 ——
 presets.save / list / apply

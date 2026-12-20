@@ -7,6 +7,7 @@
  */
 
 import { useAnalysisStore, usePlotStore, useSelectionStore } from "../stores";
+import { useXrdCompareStore } from "../features/compare/xrdCompareStore";
 import { formatAxisReadout, type XDisplay } from "../services/coords";
 import { t } from "../i18n";
 
@@ -18,7 +19,10 @@ export function StatusBar() {
   const cursor = usePlotStore((s) => s.cursor);
   const xView = usePlotStore((s) => s.xView);
   const cexActive = useSelectionStore((s) => s.cexActive);
+  const xrdCompareActive = useSelectionStore((s) => s.xrdCompareActive);
   const ecDocKind = useSelectionStore((s) => s.ecDocKind);
+  const compareCount = useXrdCompareStore((s) => s.items.length);
+  const compareMode = useXrdCompareStore((s) => s.mode);
   const view: XDisplay = curve && curve.xAxisType === "generic" ? "generic" : xView;
 
   if (cexActive) {
@@ -27,8 +31,23 @@ export function StatusBar() {
         className="blur-surface flex shrink-0 items-center gap-4 border-t border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 text-[11px] text-[var(--text-secondary)]"
         style={{ height: "var(--statusbar-h)" }}
       >
-        <span>电化学数据 · {ecDocKind === "chi" ? "辰华 CV / EIS" : "蓝电 CEX"}</span>
+        <span>电化学数据 · {ecDocKind === "chi" ? "辰华 CV / EIS" : ecDocKind === "overview" ? "性能总览" : "蓝电 CEX"}</span>
         <span className="flex-1" />
+      </footer>
+    );
+  }
+
+  if (xrdCompareActive) {
+    return (
+      <footer
+        className="blur-surface flex shrink-0 items-center gap-4 border-t border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 text-[11px] text-[var(--text-secondary)]"
+        style={{ height: "var(--statusbar-h)" }}
+      >
+        <span>
+          {t.workspace.xrd} · {t.workspace.xrdCompare} · {compareMode === "stacked" ? "堆叠" : "叠加"}
+        </span>
+        <span className="flex-1" />
+        <span className="tabular">已选 {compareCount} 条曲线</span>
       </footer>
     );
   }

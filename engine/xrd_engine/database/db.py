@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 SYNC_TABLES: tuple[str, ...] = (
     "projects",
@@ -34,6 +34,8 @@ SYNC_TABLES: tuple[str, ...] = (
 # 从 v2 → v3 的增量迁移(向后兼容,已存在的库只加列不重建表)。
 # (schema_version, table, column, ddl) —— ddl 执行前会先判列是否存在。
 _MIGRATIONS: tuple[tuple[int, str, str, str], ...] = (
+    # v16: 本机首次发现时间，旧快照保留 NULL，不从 mtime 推断。
+    (16, "ec_watch_files", "first_seen_at", "ALTER TABLE ec_watch_files ADD COLUMN first_seen_at TEXT"),
     # v14: 跨端导出导入与 WebDAV/S3 同步底座（全局 UUID、脏标记、逻辑修订号）。
     *(
         entry
@@ -381,6 +383,7 @@ CREATE TABLE IF NOT EXISTS ec_watch_files (
     since_version INTEGER NOT NULL,
     seen_digest TEXT,
     seen_version INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT,
     UNIQUE (root_id, key)
 );
 CREATE INDEX IF NOT EXISTS idx_ec_watch_file_parent ON ec_watch_files(root_id, parent)

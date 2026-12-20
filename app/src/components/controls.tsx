@@ -1,26 +1,17 @@
 /** 控件库:全部走设计 token,禁止硬编码色值(§6)。 */
 
 import * as ToggleGroup from "@radix-ui/react-toggle-group";
-import { useState, type ReactNode } from "react";
+import { forwardRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { cn } from "./cn";
 
-export function Button({
-  children,
-  onClick,
-  kind = "secondary",
-  className,
-  disabled,
-  title,
-  "aria-pressed": pressed,
-}: {
-  "aria-pressed"?: boolean;
-  children: ReactNode;
-  onClick?: () => void;
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   kind?: "primary" | "secondary" | "ghost" | "danger";
-  className?: string;
-  disabled?: boolean;
-  title?: string;
-}) {
+}
+
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  { children, kind = "secondary", className, type = "button", ...rest },
+  ref,
+) {
   const base =
     "tr inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-button)] px-3 text-[13px] font-medium disabled:opacity-40";
   const kinds = {
@@ -31,36 +22,35 @@ export function Button({
     danger: "bg-[var(--danger)] text-white hover:opacity-90",
   };
   return (
-    <button aria-pressed={pressed} className={cn(base, kinds[kind], className)} onClick={onClick} disabled={disabled} title={title}>
+    <button ref={ref} type={type} className={cn(base, kinds[kind], className)} {...rest}>
       {children}
     </button>
   );
+});
+
+export interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  active?: boolean;
 }
 
-export function IconButton({
-  children,
-  onClick,
-  active,
-  title,
-}: {
-  children: ReactNode;
-  onClick?: () => void;
-  active?: boolean;
-  title?: string;
-}) {
+export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconButton(
+  { children, active, className, type = "button", ...rest },
+  ref,
+) {
   return (
     <button
-      title={title}
-      onClick={onClick}
+      ref={ref}
+      type={type}
       className={cn(
         "tr flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]",
         active && "bg-[var(--selected)] text-[var(--accent)]",
+        className,
       )}
+      {...rest}
     >
       {children}
     </button>
   );
-}
+});
 
 /** Section 标题:14/600(§6.2) */
 export function SectionHeader({
@@ -136,14 +126,14 @@ export function Segmented<T extends string>({
       type="single"
       value={value}
       onValueChange={(v) => v && onChange(v as T)}
-      className="inline-flex rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-0.5"
+      className="inline-flex shrink-0 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-0.5"
     >
       {options.map((o) => (
         <ToggleGroup.Item
           key={o.value}
           value={o.value}
           className={cn(
-            "tr rounded-[4px] px-2.5 py-0.5 text-[12px] text-[var(--text-secondary)] data-[state=on]:bg-[var(--bg-panel)] data-[state=on]:text-[var(--text-primary)] data-[state=on]:shadow-sm",
+            "tr shrink-0 whitespace-nowrap rounded-[4px] px-2.5 py-0.5 text-[12px] text-[var(--text-secondary)] data-[state=on]:bg-[var(--bg-panel)] data-[state=on]:text-[var(--text-primary)] data-[state=on]:shadow-sm",
           )}
         >
           {o.label}

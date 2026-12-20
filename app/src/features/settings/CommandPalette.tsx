@@ -80,7 +80,8 @@ export function CommandPalette() {
         : { id: datasetId, name: dataset.name };
     };
     const openFigure = (format: "png" | "svg") => {
-      if (!curve || useSelectionStore.getState().cexActive) {
+      const sel = useSelectionStore.getState();
+      if (!curve || sel.cexActive || sel.xrdCompareActive) {
         useUiStore.getState().showToast("error", t.command.exportPending);
         return;
       }

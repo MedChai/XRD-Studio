@@ -165,7 +165,12 @@ export interface GittDetectResult {
   protocolStyle: string;
   protocolLabel: string;
   preConditioningCycles: number;
+  preConditioningCycleNumbers?: number[];
   preConditioningCcSteps: number;
+  firstPulseStep?: number | null;
+  firstPulseCycle?: number | null;
+  pulseQuality?: "normal" | "abnormal" | null;
+  pulseWarnings?: string[];
   segmentCount: number;
   chargeSegments: number;
   dischargeSegments: number;

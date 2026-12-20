@@ -50,7 +50,7 @@ npm run build      # tsc && vite build;tsc 零错误是硬要求
 npm run tauri dev  # 完整链路(Vite + Tauri 壳 + 真实 Python 引擎)
 ```
 
-前端目前**没有** ESLint / Vitest,也没有 lint 脚本;类型检查靠 `npm run build` 里的 `tsc`。
+前端测试使用 Node 内置测试运行器（`cd app && npm test` 跑 `app/tests/*.test.cjs`）；类型检查靠 `npm run build` 里的 `tsc`。目前没有 ESLint / Vitest。
 
 ### 一键启动(项目根目录,双击即可)
 
@@ -360,12 +360,12 @@ Inspector 参数预设区、峰表双击左界/右界。
 - **(006)/(102) 在 FWHM ≳ 0.35° 时物理上不可分**(间距/FWHM ≈ 1.0)。此时应返回 `ambiguous` 或只有一个分量,不要试图硬分。宽峰时 `assign_peaks` 已用 1.2× 间距触发降级。
 - PDF 导出未实现;CSV、PNG、SVG 已可用。
 - Sidecar 打包路线已定:**PyInstaller onedir**(`build-installer.bat` 出 NSIS 安装包,sidecar 为同目录 `xrd-engine.exe`,构建完成后自动镜像到 `app/src-tauri/target/release/` 保证 `start.bat` 启动最新版);`XRD_ENGINE` 注入点保留,用于指定自定义引擎可执行文件。
-- 前端无测试框架(Vitest/ESLint 都没有);类型检查靠 `npm run build` 里的 `tsc`。
+- 前端测试运行在 `app/tests/*.test.cjs`（`npm test`）；无 Vitest/ESLint，类型检查靠 `npm run build` 里的 `tsc`。
 - `material_profiles` 无 UPDATE/DELETE,前端每次「保存档案」都新增重复行。
 
 ### 环境事实(不是缺口,但会影响判断)
 
-- 数据库 `SCHEMA_VERSION = 15`；v15 新增 `ec_copy_records` 本地复制追踪表（记录源文件与副本关系，与 `ec_watch_*` 同属本机跟踪状态、不参与导出与同步），支持 `ec.watch_rename`、`ec.watch_copy`、`ec.watch_clear_copy`，以及 `cex.set_mass`（校验并写回蓝电 `.cex` 文件头 `0x1C` 活性物质质量与 `0x3C` 校验和，经 `LANDCex_x64.dll` 二次校验后落盘）。v14 为 12 张业务实体表新增 `uuid`/`dirty`/`sync_rev`（含自动填充 UUIDv4 触发器）以及 `sync_meta`/`sync_tombstones`/`sync_conflicts`，支持 `.xrdpkg` 归档迁移与 WebDAV/S3 多端增量同步；同步凭据经 Windows DPAPI 存于 `XRDStudio/library/sync_secrets.dat`（不入 SQLite 与归档包）；整库恢复前自动热备份至 `XRDStudio/library/backups/`；`ec_watch_*` 为本机跟踪状态，不参与导出与同步；`analyses`+`peaks`+`domain_results` 按原子快照同步并在双端并发修改时进入 `sync_conflicts`。
+- 数据库 `SCHEMA_VERSION = 16`；v16 为 `ec_watch_files` 新增可空 `first_seen_at` 列（记录新文件首次发现时间，旧记录保持 `NULL`），同时引入本机 `ec_cache.db` 分层摘要缓存、`cex_pool.py` 多进程冷解析池与 `ec.overview_prewarm` 后台预热（`ec.overview_list` / `ec.overview_batch` 同步输出 `changeKind`、`seenRevision`、`firstSeenAt`、`cacheHint` / `cacheSource`、`terminalStatus`、`hasNoDischarge`）。v15 新增 `ec_copy_records` 本地复制追踪表（记录源文件与副本关系，与 `ec_watch_*` 同属本机跟踪状态、不参与导出与同步），支持 `ec.watch_rename`、`ec.watch_copy`、`ec.watch_clear_copy`，以及 `cex.set_mass`（校验并写回蓝电 `.cex` 文件头 `0x1C` 活性物质质量与 `0x3C` 校验和，经 `LANDCex_x64.dll` 二次校验后落盘）。v14 为 12 张业务实体表新增 `uuid`/`dirty`/`sync_rev`（含自动填充 UUIDv4 触发器）以及 `sync_meta`/`sync_tombstones`/`sync_conflicts`，支持 `.xrdpkg` 归档迁移与 WebDAV/S3 多端增量同步；同步凭据经 Windows DPAPI 存于 `XRDStudio/library/sync_secrets.dat`（不入 SQLite 与归档包）；整库恢复前自动热备份至 `XRDStudio/library/backups/`；`ec_watch_*` 为本机跟踪状态，不参与导出与同步；`analyses`+`peaks`+`domain_results` 按原子快照同步并在双端并发修改时进入 `sync_conflicts`。
   v13 新增 `ec_watch_*` 源文件跟踪表，与归档独立。
   v9/v10 为项目/样品增加固定归档目录(`storage_folder`),
   v12 为 `chi_datasets` 加 `deleted_at`/`updated_at`(回收站与重命名;SQLite 的 ADD COLUMN
@@ -374,6 +374,10 @@ Inspector 参数预设区、峰表双击左界/右界。
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
   v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
   `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **0.6.0 电化学总览、统一协议与缓存架构**:
+  - 新增后端模块（`engine/xrd_engine/electrochem/`）:`ec_cache.py`（本机独立 `ec_cache.db`，含 `ec_file_index` 文件索引表与 `ec_tier1_cache` 内容 SHA-256 分层摘要缓存表 + `ec_cex_display` 独立展示缓存）、`cex_pool.py`（`spawn`-safe 只读多进程冷解析池，前台 `cex.open` 走 `pool.foreground()` 优先抢占）、`cex_protocol.py`（LAND Format 55 原始程序解析 + 活化圈 / 倍率阶段 / GITT 边界与脉冲质量统一识别，被 `cex.procedure` / `cex_viewer.py` / `cex_gitt.py` / `overview.py` 共享）、`overview.py`（文件夹级性能总览分页扫描、批量汇总、后台预热与 xlsx/csv 流式防公式注入导出）。
+  - 新增命令:`ec.overview_list`、`ec.overview_batch`、`ec.overview_prewarm`、`ec.overview_export`、`cex.procedure`。
+  - 新增前端模块:`app/src/features/echem/overview/`（`Panel.tsx` 上表下图可拖拽分栏 60fps 联动、`Toolbar.tsx` 多维时间/变动/程序类型/状态筛选与胶囊、`Controls.tsx` 多级菜单与倍率对齐、`Chart.tsx`、`columns.ts` 列分组预设、`model.ts`、`store.ts`）、`app/src/features/echem/cex/procedureFormat.ts`、`ChiCompareView`（位于 `ChiWorkspace.tsx`，辰华 CV/EIS 多文件叠图对比）、`app/src/stores/loadingToast.ts` 与 `LoadingToast`（位于 `Toast.tsx`，顶部居中 150ms 防闪烁并发任务浮层）、`app/src/components/XrdSubNav.tsx`（配合精简后的顶栏 `XRD | 电化学数据` 主导航切换「单谱分析 | 叠加对比」）。
 - **「电化学数据」是一个统一工作区**:蓝电 `.cex`(`ec_cells`)与辰华 CV/EIS 文本
   (`chi_datasets`)共用标签栏、文件夹侧栏和实验树分类,`selection.ecDocKind`(`cex`|`chi`)
   决定显示哪一类;原独立的「电化学工作站」模式已移除。磁盘上 CEX 归档目录**仍叫

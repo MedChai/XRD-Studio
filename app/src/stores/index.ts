@@ -29,6 +29,7 @@ import {
   type FigureFont,
 } from "../services/figure";
 import type { XView } from "../services/coords";
+import type { OverviewTarget } from "../features/echem/overview/model";
 import { t } from "../i18n";
 
 // 与 models/types.py 的 dataclass 默认值严格一致(§7.4 快照语义)
@@ -241,7 +242,9 @@ interface SelectionState {
   /** XRD 叠加/堆叠对比工作区是否显示。与 cexActive 互斥。 */
   xrdCompareActive: boolean;
   /** 工作区当前显示的文档类型。离开工作区时保留,返回时据此恢复。 */
-  ecDocKind: "cex" | "chi";
+  ecDocKind: "cex" | "chi" | "overview";
+  /** 性能总览当前目标（跟踪文件夹根 ID、作用域 key 与名称、快照版本）。 */
+  overviewTarget: OverviewTarget | null;
   /** "ds:<id>" 形式的曲线显隐集合;null 表示全选 */
   hiddenCurves: Set<string> | null;
   /** 联动中枢(§35):点击表格行 ↔ 点击图中峰 */
@@ -251,6 +254,7 @@ interface SelectionState {
   selectXrdCompare: () => void;
   selectCex: (sampleId?: number | null, cellId?: number | null) => void;
   selectChi: (sampleId?: number | null, chiId?: number | null) => void;
+  selectOverview: (target?: OverviewTarget | null) => void;
   toggleCurve: (key: string) => void;
   setSelectedPeak: (index: number | null) => void;
 }
@@ -263,6 +267,7 @@ export const useSelectionStore = create<SelectionState>((set) => ({
   cexActive: false,
   xrdCompareActive: false,
   ecDocKind: "cex",
+  overviewTarget: null,
   hiddenCurves: null,
   selectedPeakIndex: null,
   selectDataset: (sampleId, datasetId) =>
@@ -292,18 +297,26 @@ export const useSelectionStore = create<SelectionState>((set) => ({
     set({
       cexActive: false,
       xrdCompareActive: true,
+      cellId: null,
+      chiId: null,
       selectedPeakIndex: null,
     }),
   selectCex: (sampleId = null, cellId = null) =>
     set({
       sampleId, cellId, chiId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
-      cexActive: true, xrdCompareActive: false, ecDocKind: "cex",
+      cexActive: true, ecDocKind: "cex",
     }),
   selectChi: (sampleId = null, chiId = null) =>
     set({
       sampleId, chiId, cellId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
-      cexActive: true, xrdCompareActive: false, ecDocKind: "chi",
+      cexActive: true, ecDocKind: "chi",
     }),
+  selectOverview: (target) =>
+    set((s) => ({
+      cellId: null, chiId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
+      cexActive: true, ecDocKind: "overview",
+      overviewTarget: target === undefined ? s.overviewTarget : target,
+    })),
   toggleCurve: (key) =>
     set((s) => {
       const cur = new Set(s.hiddenCurves ?? []);

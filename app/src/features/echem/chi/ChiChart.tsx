@@ -19,7 +19,7 @@ import { numberLabel, type EisFile } from "./model";
 
 export type View = "cv" | "nyquist" | "bode" | "residual";
 export type Trace = { name: string; data: [number, number, number?][]; color: string;
-  scatter?: boolean; axis?: 0 | 1; faded?: boolean };
+  scatter?: boolean; axis?: 0 | 1; faded?: boolean; dashed?: boolean };
 export interface AxisRange {
   min?: number;
   max?: number;
@@ -34,10 +34,12 @@ const CHI_PRINT_COLORS: Record<string, string> = {
 };
 
 function theme(name: string) {
+  if (!name.startsWith("--")) return name;
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
 function printColor(token: string): string {
+  if (!token.startsWith("--")) return token;
   return CHI_PRINT_COLORS[token] ?? theme(token);
 }
 
@@ -190,7 +192,7 @@ function makeOption(
       };
       return trace.scatter
         ? { ...series, type: "scatter", symbolSize: 6, z: 3 }
-        : { ...series, type: "line", showSymbol: false, lineStyle: { ...style, width: 2 }, z: 4 };
+        : { ...series, type: "line", showSymbol: false, lineStyle: { ...style, width: 2, type: trace.dashed ? "dashed" : "solid" }, z: 4 };
     }),
   };
 }

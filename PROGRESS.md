@@ -7,6 +7,15 @@
 
 ---
 
+## 2026-12-20：0.6.0 电化学性能总览、原始程序核对、持久化缓存加速与导航重构
+
+- **电化学文件夹性能总览面板（`overview.py` / `app/src/features/echem/overview/`）**：递归分页列出电化学目录全部 `.cex` 与辰华 CV/EIS 文件（无 200 项截断），提供上表下图可拖拽分栏 60fps 联动、多级筛选菜单与动态倍率对齐、按文件夹分组、列分组与预设持久化、时间/变动/程序类型/终止状态/异常提示等多维筛选胶囊、xlsx/csv 流式导出（防公式注入），以及勾选直达多文件对比。
+- **LAND Format 55 原始程序设定核对与统一识别（`cex_protocol.py` / `cex_native.py` / `procedureFormat.ts`）**：新增 `cex.procedure` 命令并在「工作信息」弹窗展示计划程序、折叠执行摘要、测试事件与分析结论；统一活化圈、倍率阶段与 GITT 边界/脉冲质量识别口径，共享给总览、单文件保持率与 GITT 视图。
+- **辰华 CV/EIS 多文件叠图对比（`ChiCompareView`）**：支持从总览勾选直达 Nyquist/Bode 叠图对比，保留勾选返回。
+- **独立双表持久化磁盘缓存与多进程并行加速（`ec_cache.py` / `cex_pool.py` / `SCHEMA_VERSION = 16`）**：`ec_watch_files` 新增可空 `first_seen_at`；本机 `ec_cache.db` 独立管理 `ec_file_index`、`ec_tier1_cache` 与 `ec_cex_display`；`cex_pool.py` 提供只读多进程冷解析池与 `ec.overview_prewarm` 后台预热，前台 `cex.open` 优先抢占。
+- **全站醒目加载 Toast 与主导航重构（`LoadingToast` / `XrdSubNav`）**：顶部居中加载浮层（150ms 防闪烁、多任务并发安全、独立于底部成败提示）；顶栏精简为 `XRD | 电化学数据`，XRD 内部由 `XrdSubNav` 切换「单谱分析 | 叠加对比」。
+- **版本与发布**：全仓前后端版本号统一升至 `0.6.0`，同步更新 `README.md`、`CLAUDE.md`、`CHANGELOG.md`、`PROGRESS.md` 与 `docs/`，按本地签名发布流程打包并发布 GitHub Release `v0.6.0`（含 `latest.json` 与 `.sig`）。
+
 ## 2026-12-03：电化学本地文件夹操作增强与蓝电 CEX 活性物质写回
 
 - **电化学本地文件夹树功能增强（`EcFolderSidebar` / `FolderWatch` / `SCHEMA_VERSION = 15`）**：

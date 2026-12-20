@@ -10,6 +10,7 @@ from xrd_engine.api.commands import Engine
 from xrd_engine.coords import convert
 from xrd_engine.high_ni.profiles import default_profile
 from xrd_engine.importers.loader import load_curve
+from xrd_engine.services.data_store import DataStore
 
 
 @pytest.fixture
@@ -106,7 +107,7 @@ def test_v7_column_recovery_keeps_dataset_id(api, tmp_path):
     info = api("datasets.import", project_id=project, new_sample={"name": "S"},
                paths=[str(path)], x_column=0, y_column=2)
     ds = info["imported"][0]["id"]
-    dbfile = next((tmp_path / "store").rglob("*.db"))
+    dbfile = DataStore(tmp_path / "store").db_path
     with sqlite3.connect(dbfile) as conn:
         conn.execute("UPDATE datasets SET x_column=NULL, y_column=NULL WHERE id=?", (ds,))
     again = api("datasets.import", project_id=project, sample_id=info["sampleId"], paths=[str(path)],

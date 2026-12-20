@@ -4,6 +4,7 @@ import { Button, Segmented } from "../../../components/controls";
 import { COMPARE_COLORS } from "../../../services/engine";
 import { exportCexGittTable } from "../../../services/exports";
 import { useUiStore } from "../../../stores";
+import { beginLoadingToast } from "../../../stores/loadingToast";
 import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
 import { parseAxisRange } from "../../plot/axisBounds";
 import { keepOpen, refreshSources } from "../tabs";
@@ -165,38 +166,50 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     const missing = activeDocs.filter((d) => !detections[d.id] && !detectErrors[d.id]);
     if (!missing.length) return;
     void (async () => {
-      for (const doc of missing) {
-        try {
-          const detected = await detectCexGitt(doc.id);
-          if (cancelled) return;
-          const initialSegs = defaultSegmentSelection(detected);
-          setDetections((prev) => ({ ...prev, [doc.id]: detected }));
-          setSelectedSegments((prev) => (prev[doc.id] ? prev : { ...prev, [doc.id]: initialSegs }));
-          if (doc.id === primary.id && detected.saved && restoredPrimaryRef.current !== doc.id) {
-            restoredPrimaryRef.current = doc.id;
-            const savedParams = detected.saved.params;
-            const merged: GittSettings = {
-              ...DEFAULT_GITT_SETTINGS,
-              ...(savedParams?.settings ?? {}),
-            };
-            setSettings(merged);
-            setDiameterDraft(merged.diameterMm != null ? String(merged.diameterMm) : "");
-            setAreaDraft(merged.areaCm2.toFixed(4));
-            if (savedParams?.massOverrideMg != null) {
-              setMassOverrides((prev) => ({ ...prev, [doc.id]: String(savedParams.massOverrideMg) }));
-            }
-            setRuns([{ doc, result: detected.saved.result }]);
-            setAppliedKey(JSON.stringify({
-              settings: merged,
-              docs: [[doc.id, doc.massMg]],
-              segments: { [doc.id]: initialSegs },
-              masses: { [doc.id]: savedParams?.massOverrideMg != null ? String(savedParams.massOverrideMg) : "" },
-            }));
+      const loading = beginLoadingToast(
+        "正在识别 GITT 脉冲结构…",
+        missing.length > 1 ? `1/${missing.length} · ${missing[0].filename}` : missing[0].filename,
+      );
+      try {
+        for (let i = 0; i < missing.length; i++) {
+          const doc = missing[i];
+          if (i > 0) {
+            loading.update({ subtitle: `${i + 1}/${missing.length} · ${doc.filename}` });
           }
-        } catch (err) {
-          if (cancelled) return;
-          setDetectErrors((prev) => ({ ...prev, [doc.id]: errorText(err) }));
+          try {
+            const detected = await detectCexGitt(doc.id);
+            if (cancelled) return;
+            const initialSegs = defaultSegmentSelection(detected);
+            setDetections((prev) => ({ ...prev, [doc.id]: detected }));
+            setSelectedSegments((prev) => (prev[doc.id] ? prev : { ...prev, [doc.id]: initialSegs }));
+            if (doc.id === primary.id && detected.saved && restoredPrimaryRef.current !== doc.id) {
+              restoredPrimaryRef.current = doc.id;
+              const savedParams = detected.saved.params;
+              const merged: GittSettings = {
+                ...DEFAULT_GITT_SETTINGS,
+                ...(savedParams?.settings ?? {}),
+              };
+              setSettings(merged);
+              setDiameterDraft(merged.diameterMm != null ? String(merged.diameterMm) : "");
+              setAreaDraft(merged.areaCm2.toFixed(4));
+              if (savedParams?.massOverrideMg != null) {
+                setMassOverrides((prev) => ({ ...prev, [doc.id]: String(savedParams.massOverrideMg) }));
+              }
+              setRuns([{ doc, result: detected.saved.result }]);
+              setAppliedKey(JSON.stringify({
+                settings: merged,
+                docs: [[doc.id, doc.massMg]],
+                segments: { [doc.id]: initialSegs },
+                masses: { [doc.id]: savedParams?.massOverrideMg != null ? String(savedParams.massOverrideMg) : "" },
+              }));
+            }
+          } catch (err) {
+            if (cancelled) return;
+            setDetectErrors((prev) => ({ ...prev, [doc.id]: errorText(err) }));
+          }
         }
+      } finally {
+        loading.finish();
       }
     })();
     return () => {
@@ -223,6 +236,10 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     if (!canRun) return;
     const request = activeDocs.map((doc) => doc.id);
     fitting.current = request;
+    const loading = beginLoadingToast(
+      "正在拟合 GITT 扩散系数…",
+      activeDocs.length > 1 ? `${activeDocs.length} 个文件` : activeDocs[0]?.filename,
+    );
     setBusy(true);
     try {
       const nextRuns: GittSourceRun[] = [];
@@ -231,6 +248,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
         const det = detections[doc.id];
         const segs = selectedSegments[doc.id] ?? [];
         if (!det?.detected || !segs.length) continue;
+        loading.update({ subtitle: doc.filename });
         const massOverride = parsePositive(massOverrides[doc.id]);
         const fitted = await fitCexGitt(doc.id, settings, segs, massOverride, save);
         if (fitting.current !== request) return;
@@ -258,6 +276,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     } catch (err) {
       if (fitting.current === request) notify("error", errorText(err));
     } finally {
+      loading.finish();
       if (fitting.current === request) {
         fitting.current = null;
         setBusy(false);
@@ -980,9 +999,25 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                 )}
 
                 {checked && det && !det.detected && (
-                  <p className="mt-1.5 text-[11px] text-[var(--text-secondary)]">
-                    未检测到 GITT 脉冲–静置序列（需要连续至少 {settings.minPulsesPerSegment} 个定时充放电脉冲与静置交替）。
-                  </p>
+                  <div className="mt-1.5 space-y-1 text-[11px] text-[var(--text-secondary)]">
+                    <p>
+                      {det.protocolStyle === "abnormal_pulse"
+                        ? `${det.protocolLabel}${det.firstPulseCycle != null ? ` · 首脉冲 C${det.firstPulseCycle}${det.firstPulseStep != null ? ` 第 ${det.firstPulseStep} 步` : ""}` : ""}`
+                        : `未检测到 GITT 脉冲–静置序列（需要连续至少 ${settings.minPulsesPerSegment} 个定时充放电脉冲与静置交替）。`}
+                    </p>
+                    {det.preConditioningCycles > 0 && (
+                      <p className="text-[var(--text-primary)]">
+                        前置常规活化：{det.preConditioningCycleNumbers?.length
+                          ? `C${det.preConditioningCycleNumbers[0]}${det.preConditioningCycleNumbers.length > 1 ? `–C${det.preConditioningCycleNumbers[det.preConditioningCycleNumbers.length - 1]}` : ""}（${det.preConditioningCycles} 圈）`
+                          : `${det.preConditioningCycles} 圈`}
+                      </p>
+                    )}
+                    {(det.pulseWarnings ?? []).length > 0 && (
+                      <p className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+                        {(det.pulseWarnings ?? []).join("；")}
+                      </p>
+                    )}
+                  </div>
                 )}
 
                 {checked && det && det.detected && (
@@ -991,8 +1026,18 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                       <div className="font-medium text-[var(--text-primary)]">{det.protocolLabel}</div>
                       <div>
                         脉冲 {Math.round(det.segments[0]?.nominalPulseSec ?? 0)} s / 静置 {Math.round(det.segments[0]?.nominalRestSec ?? 0)} s
-                        {det.preConditioningCycles > 0 && ` · 已剥离 ${det.preConditioningCycles} 圈前置活化`}
+                        {det.firstPulseCycle != null && ` · 首脉冲 C${det.firstPulseCycle}${det.firstPulseStep != null ? ` 步${det.firstPulseStep}` : ""}`}
+                        {det.preConditioningCycles > 0 && (
+                          det.preConditioningCycleNumbers?.length
+                            ? ` · 已剥离前置活化 C${det.preConditioningCycleNumbers[0]}${det.preConditioningCycleNumbers.length > 1 ? `–C${det.preConditioningCycleNumbers[det.preConditioningCycleNumbers.length - 1]}` : ""}（${det.preConditioningCycles} 圈）`
+                            : ` · 已剥离 ${det.preConditioningCycles} 圈前置活化`
+                        )}
                       </div>
+                      {(det.pulseWarnings ?? []).length > 0 && (
+                        <div className="mt-1 text-amber-700 dark:text-amber-300">
+                          {(det.pulseWarnings ?? []).join("；")}
+                        </div>
+                      )}
                     </div>
 
                     <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
