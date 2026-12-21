@@ -80,7 +80,7 @@ test("dataset menu locates the project copy and the original independently", () 
   assert.deepEqual(calls, [["datasets", 19, "stored"], ["datasets", 19, "source"]]);
 });
 
-function makeStore() {
+function makeStore({ holdPreview = false } = {}) {
   const timers = new Map();
   let id = 0;
   const window = {
@@ -98,7 +98,10 @@ function makeStore() {
         peaks: [], annotation: null, peaksStored: false,
       }};
       case "analysis.preview":
-        await new Promise((resolve) => { resumePreview = resolve; });
+        if (holdPreview) {
+          holdPreview = false;
+          await new Promise((resolve) => { resumePreview = resolve; });
+        }
         return { ok: true, data: { curve, peaks: [] }};
       case "analysis.commit":
         saved.set(payload.dataset_id, structuredClone(payload.pipeline));
@@ -138,14 +141,16 @@ test("switching before debounce saves the original dataset, including undo and r
 });
 
 test("a late preview cannot write another sample's settings", async () => {
-  const { state, saved, finishPreview, startCommitTimer } = makeStore();
+  const { state, saved, finishPreview, startCommitTimer } = makeStore({ holdPreview: true });
   await state().loadDataset(1);
   state().patchPipeline({ crop: cropA });
   const oldRequest = startCommitTimer();
-  await state().loadDataset(2);
-  state().patchPipeline({ crop: cropB });
+  const switching = state().loadDataset(2);
+  assert.equal(saved.has(1), false, "切谱也要等收尾预览通过");
   finishPreview();
-  await oldRequest;
+  await Promise.all([oldRequest, switching]);
+  assert.equal(state().pipeline.crop.enabled, false);
+  state().patchPipeline({ crop: cropB });
   await state().loadDataset(1);
   assert.deepEqual(state().pipeline.crop, cropA);
   assert.deepEqual(saved.get(2).crop, cropB);

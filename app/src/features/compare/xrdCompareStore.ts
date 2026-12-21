@@ -47,6 +47,7 @@ export interface XrdCompareItem {
   visible: boolean;
   scale: number;
   pipeline: PipelineParams;
+  savedPipeline: PipelineParams | null;
   curve: CurvePayload | null;
   peaks: PeakResult[];
   loading: boolean;
@@ -98,6 +99,62 @@ function nextPaletteColor(existing: XrdCompareItem[]): string {
   return fresh ?? XRD_COMPARE_PALETTE[existing.length % XRD_COMPARE_PALETTE.length];
 }
 
+type Fields = { background: boolean; smoothing: boolean };
+type Preprocessing = Pick<PipelineParams, keyof Fields>;
+type Patch = { [K in keyof Fields]?: Partial<Preprocessing[K]> };
+const noFields: Fields = { background: false, smoothing: false };
+
+/** 预览、套用、保存共用面板字段白名单。隐藏的迭代次数及另一种背景方法的参数仍归各谱。 */
+function panelPatch({ background: bg, smoothing: sm }: Preprocessing, fields: Fields): Patch {
+  const patch: Patch = {};
+  if (fields.background) {
+    patch.background = !bg.enabled ? { enabled: false } : bg.method === "asls"
+      ? { enabled: true, method: bg.method, smoothness: bg.smoothness, asymmetry: bg.asymmetry }
+      : { enabled: true, method: bg.method, order: bg.order };
+  }
+  if (fields.smoothing) {
+    patch.smoothing = sm.enabled
+      ? { enabled: true, window_length: sm.window_length, polyorder: sm.polyorder }
+      : { enabled: false };
+  }
+  return patch;
+}
+
+function applyPatch(base: PipelineParams, patch: Patch): PipelineParams {
+  return {
+    ...base,
+    background: { ...base.background, ...patch.background },
+    smoothing: { ...base.smoothing, ...patch.smoothing },
+  };
+}
+
+type Settings = Pick<XrdCompareState, "processingMode" | "unifiedPipeline" | "unifiedFields">;
+
+function itemPatch(item: XrdCompareItem, settings: Settings): Patch {
+  const base = item.savedPipeline;
+  if (!base) return {};
+  const patch = settings.processingMode === "unified"
+    ? panelPatch(settings.unifiedPipeline, settings.unifiedFields)
+    : panelPatch(item.pipeline, { background: true, smoothing: true });
+  for (const group of ["background", "smoothing"] as const) {
+    const fields = patch[group];
+    if (fields && Object.entries(fields).every(([k, v]) => Reflect.get(base[group], k) === v)) {
+      delete patch[group];
+    }
+  }
+  return patch;
+}
+
+export function comparePipeline(item: XrdCompareItem, settings: Settings) {
+  return applyPatch(item.savedPipeline ?? item.pipeline, itemPatch(item, settings));
+}
+
+export function preprocessingTargets(items: XrdCompareItem[], settings: Settings) {
+  return items.filter((it) => it.visible && it.curve && it.savedPipeline && !it.loading && !it.error)
+    .map((it) => ({ dataset_id: it.datasetId, patch: itemPatch(it, settings) }))
+    .filter(({ patch }) => Object.keys(patch).length > 0);
+}
+
 interface XrdCompareState {
   items: XrdCompareItem[];
   mode: "stacked" | "overlay";
@@ -137,8 +194,9 @@ interface XrdCompareState {
   resetAxisDraft: (view: XView) => void;
   setProcessingMode: (mode: CompareProcessingMode) => void;
   setEditingDatasetId: (id: number | null) => void;
-  patchUnifiedPipeline: (patch: Partial<PipelineParams>) => void;
-  patchItemPipeline: (datasetId: number, patch: Partial<PipelineParams>) => void;
+  unifiedFields: Fields;
+  patchUnifiedPipeline: (patch: Partial<Preprocessing>, fields?: Partial<Fields>) => void;
+  patchItemPipeline: (datasetId: number, patch: Partial<Preprocessing>) => void;
   copyItemPipelineToAll: (datasetId: number) => void;
   commitAllPipelines: () => Promise<void>;
   refreshAll: () => Promise<void>;
@@ -149,12 +207,33 @@ interface XrdCompareState {
 
 // Per-dataset request sequence counters so rapid slider drags never race or overwrite newer frames.
 const itemSeqMap = new Map<number, number>();
-let unifiedDebounceTimer: number | null = null;
 const itemDebounceTimers = new Map<number, number>();
 
-async function previewSingleItem(datasetId: number, pipeline: PipelineParams): Promise<void> {
-  const seq = (itemSeqMap.get(datasetId) ?? 0) + 1;
-  itemSeqMap.set(datasetId, seq);
+function cancelPreview(datasetId: number) {
+  const timer = itemDebounceTimers.get(datasetId);
+  if (timer != null) window.clearTimeout(timer);
+  itemDebounceTimers.delete(datasetId);
+  itemSeqMap.set(datasetId, (itemSeqMap.get(datasetId) ?? 0) + 1);
+}
+
+function queuePreview(item: XrdCompareItem) {
+  if (!item.savedPipeline) return;
+  const id = item.datasetId;
+  cancelPreview(id);
+  // 等待滑块节流时也不能把旧预览当成新参数的成功结果。
+  useXrdCompareStore.setState((s) => ({
+    items: s.items.map((it) => it.datasetId === id ? { ...it, loading: true } : it),
+  }));
+  itemDebounceTimers.set(id, window.setTimeout(() => previewSingleItem(id), 80));
+}
+
+async function previewSingleItem(datasetId: number): Promise<void> {
+  const state = useXrdCompareStore.getState();
+  const item = state.items.find((it) => it.datasetId === datasetId);
+  if (!item?.savedPipeline) return;
+  const pipeline = comparePipeline(item, state);
+  cancelPreview(datasetId);
+  const seq = itemSeqMap.get(datasetId);
 
   useXrdCompareStore.setState((s) => ({
     items: s.items.map((it) => (it.datasetId === datasetId ? { ...it, loading: true, error: null } : it)),
@@ -167,7 +246,7 @@ async function previewSingleItem(datasetId: number, pipeline: PipelineParams): P
     annotate: false,
     restoreAnnotation: true,
     compute_peak_metrics: false,
-  });
+  }).catch((error) => ({ ok: false as const, error: String(error) }));
 
   if (itemSeqMap.get(datasetId) !== seq) return;
   if (!res.ok) {
@@ -195,7 +274,7 @@ async function loadInitialItem(datasetId: number): Promise<void> {
   const stateRes = await engineCommand<AnalysisStateResult>("analysis.state", {
     dataset_id: datasetId,
     max_points: DISPLAY_MAX_POINTS,
-  });
+  }).catch((error) => ({ ok: false as const, error: String(error) }));
   if (itemSeqMap.get(datasetId) !== seq) return;
 
   if (!stateRes.ok) {
@@ -208,7 +287,7 @@ async function loadInitialItem(datasetId: number): Promise<void> {
   }
 
   const savedPipeline = mergePipeline(stateRes.data.pipeline);
-  const { processingMode, unifiedPipeline } = useXrdCompareStore.getState();
+  const { processingMode } = useXrdCompareStore.getState();
 
   useXrdCompareStore.setState((s) => ({
     items: s.items.map((it) =>
@@ -216,6 +295,7 @@ async function loadInitialItem(datasetId: number): Promise<void> {
         ? {
             ...it,
             pipeline: savedPipeline,
+            savedPipeline,
             curve: stateRes.data.curve,
             peaks: stateRes.data.peaks,
             loading: processingMode === "unified",
@@ -226,7 +306,7 @@ async function loadInitialItem(datasetId: number): Promise<void> {
   }));
 
   if (processingMode === "unified") {
-    await previewSingleItem(datasetId, unifiedPipeline);
+    await previewSingleItem(datasetId);
   }
 }
 
@@ -245,6 +325,7 @@ export const useXrdCompareStore = create<XrdCompareState>((set, get) => ({
   },
   processingMode: "unified",
   unifiedPipeline: clonePipeline(DEFAULT_PIPELINE),
+  unifiedFields: noFields,
   editingDatasetId: null,
   peakSource: "top",
   peaksHklOnly: false,
@@ -257,7 +338,7 @@ export const useXrdCompareStore = create<XrdCompareState>((set, get) => ({
 
     const analysis = useAnalysisStore.getState();
     const plot = usePlotStore.getState();
-    const initialPipeline = clonePipeline(analysis.pipeline);
+    const initialPipeline = applyPatch(DEFAULT_PIPELINE, analysis.pipeline);
     set({ unifiedPipeline: initialPipeline, xView: plot.xView });
 
     const seedIds: { id: number; label?: string; color?: string }[] = [];
@@ -293,6 +374,7 @@ export const useXrdCompareStore = create<XrdCompareState>((set, get) => ({
       visible: true,
       scale: 1,
       pipeline: clonePipeline(DEFAULT_PIPELINE),
+      savedPipeline: null,
       curve: null,
       peaks: [],
       loading: true,
@@ -307,6 +389,7 @@ export const useXrdCompareStore = create<XrdCompareState>((set, get) => ({
 
   removeDataset: (datasetId) =>
     set((s) => {
+      cancelPreview(datasetId);
       const next = s.items.filter((it) => it.datasetId !== datasetId);
       const editingDatasetId =
         s.editingDatasetId === datasetId ? (next[0]?.datasetId ?? null) : s.editingDatasetId;
@@ -314,7 +397,10 @@ export const useXrdCompareStore = create<XrdCompareState>((set, get) => ({
       return { items: next, editingDatasetId, peakSource };
     }),
 
-  clearAll: () => set({ items: [], editingDatasetId: null }),
+  clearAll: () => {
+    for (const item of get().items) cancelPreview(item.datasetId);
+    set({ items: [], editingDatasetId: null, unifiedFields: noFields });
+  },
 
   moveItem: (datasetId, delta) =>
     set((s) => {
@@ -360,104 +446,89 @@ export const useXrdCompareStore = create<XrdCompareState>((set, get) => ({
 
   setProcessingMode: (processingMode) => {
     set({ processingMode });
-    const { items, unifiedPipeline } = get();
-    for (const item of items) {
-      const targetPipe = processingMode === "unified" ? unifiedPipeline : item.pipeline;
-      void previewSingleItem(item.datasetId, targetPipe);
-    }
+    void get().refreshAll();
   },
 
   setEditingDatasetId: (editingDatasetId) => set({ editingDatasetId }),
 
-  patchUnifiedPipeline: (patch) => {
-    const next = { ...clonePipeline(get().unifiedPipeline), ...patch };
-    set({ unifiedPipeline: next });
-    if (get().processingMode !== "unified") return;
-    if (unifiedDebounceTimer != null) window.clearTimeout(unifiedDebounceTimer);
-    unifiedDebounceTimer = window.setTimeout(() => {
-      unifiedDebounceTimer = null;
-      const { items, unifiedPipeline } = get();
-      for (const item of items) {
-        void previewSingleItem(item.datasetId, unifiedPipeline);
-      }
-    }, 80);
+  patchUnifiedPipeline: (patch, fields) => {
+    const state = get();
+    set({
+      unifiedPipeline: applyPatch(state.unifiedPipeline, patch),
+      unifiedFields: {
+        background: !!patch.background || state.unifiedFields.background,
+        smoothing: !!patch.smoothing || state.unifiedFields.smoothing,
+        ...fields,
+      },
+    });
+    if (state.processingMode === "unified") state.items.forEach(queuePreview);
   },
 
   patchItemPipeline: (datasetId, patch) => {
     const item = get().items.find((it) => it.datasetId === datasetId);
-    if (!item) return;
-    const next = { ...clonePipeline(item.pipeline), ...patch };
-    set((s) => ({
-      items: s.items.map((it) => (it.datasetId === datasetId ? { ...it, pipeline: next } : it)),
-    }));
-    if (get().processingMode !== "individual") return;
-    const prevTimer = itemDebounceTimers.get(datasetId);
-    if (prevTimer != null) window.clearTimeout(prevTimer);
-    itemDebounceTimers.set(
-      datasetId,
-      window.setTimeout(() => {
-        itemDebounceTimers.delete(datasetId);
-        const latest = get().items.find((it) => it.datasetId === datasetId);
-        if (latest) void previewSingleItem(datasetId, latest.pipeline);
-      }, 80),
-    );
+    if (!item?.savedPipeline) return;
+    const pipeline = applyPatch(item.pipeline, patch);
+    set((s) => ({ items: s.items.map((it) => it === item ? { ...it, pipeline } : it) }));
+    if (get().processingMode === "individual") queuePreview(item);
   },
 
   copyItemPipelineToAll: (datasetId) => {
     const src = get().items.find((it) => it.datasetId === datasetId);
-    if (!src) return;
-    const copied = clonePipeline(src.pipeline);
+    if (!src?.savedPipeline || src.error || src.loading) return;
+    const patch = panelPatch(src.pipeline, { background: true, smoothing: true });
     set((s) => ({
-      unifiedPipeline: clonePipeline(copied),
-      items: s.items.map((it) => ({ ...it, pipeline: clonePipeline(copied) })),
+      items: s.items.map((it) => it.savedPipeline && it.visible && !it.error && !it.loading
+        ? { ...it, pipeline: applyPatch(it.pipeline, patch) } : it),
     }));
-    for (const item of get().items) {
-      void previewSingleItem(item.datasetId, copied);
-    }
-    useUiStore.getState().showToast("success", `已将「${src.label}」的处理参数应用到全部曲线`);
+    void get().refreshAll();
   },
 
   commitAllPipelines: async () => {
-    const { items, processingMode, unifiedPipeline, committing } = get();
-    if (!items.length || committing) return;
+    const state = get();
+    const items = preprocessingTargets(state.items, state);
+    if (!items.length || state.committing) return;
     set({ committing: true });
-    let saved = 0;
-    const errors: string[] = [];
     try {
-      for (const item of items) {
-        const pipe = processingMode === "unified" ? clonePipeline(unifiedPipeline) : clonePipeline(item.pipeline);
-        const r = await engineCommand("analysis.commit", { dataset_id: item.datasetId, pipeline: pipe });
-        if (r.ok) {
-          saved += 1;
-          set((s) => ({
-            items: s.items.map((it) => (it.datasetId === item.datasetId ? { ...it, pipeline: pipe } : it)),
-          }));
-        } else {
-          errors.push(`${item.label}: ${r.error}`);
-        }
+      const analysis = useAnalysisStore.getState();
+      const activeId = analysis.loadedDatasetId;
+      const refreshActive = activeId != null && items.some((it) => it.dataset_id === activeId);
+      // 不在批量事务外单独写入单谱草稿。等待该谱完成自己的编辑后再保存。
+      if (refreshActive && analysis.status !== "idle") {
+        useUiStore.getState().showToast("error", "当前单谱有未保存或正在处理的改动，请先完成或放弃草稿后再保存");
+        return;
       }
-      // 若当前单谱正在显示其中某条数据集，也同步刷新以保持一致。
-      const activeId = useAnalysisStore.getState().loadedDatasetId;
-      if (activeId != null && items.some((it) => it.datasetId === activeId)) {
-        await useAnalysisStore.getState().loadDataset(activeId);
+      const result = await engineCommand<{ items: { dataset_id: number; pipeline: Partial<PipelineParams> }[] }>(
+        "analysis.commit_preprocessing", { items },
+      );
+      if (!result.ok) {
+        useUiStore.getState().showToast("error", result.error);
+        return;
       }
-      if (errors.length) {
-        useUiStore.getState().showToast("error", `已保存 ${saved}/${items.length} 条；${errors[0]}`);
-      } else {
-        useUiStore.getState().showToast("success", `已将当前处理参数保存到全部 ${saved} 条数据集`);
+      const saved = new Map(result.data.items.map((it) => [it.dataset_id, mergePipeline(it.pipeline)]));
+      set((s) => ({
+        items: s.items.map((it) => {
+          const savedPipeline = saved.get(it.datasetId);
+          const original = state.items.find((prev) => prev.datasetId === it.datasetId);
+          if (!savedPipeline || original?.savedPipeline !== it.savedPipeline) return it;
+          const pipeline = original.pipeline === it.pipeline ? savedPipeline : it.pipeline;
+          return { ...it, savedPipeline, pipeline };
+        }),
+      }));
+      const current = useAnalysisStore.getState();
+      if (refreshActive && current.loadedDatasetId === activeId && current.status === "idle") {
+        await current.loadDataset(activeId);
       }
+      useUiStore.getState().showToast("success", `已保存 ${saved.size} 条谱图的前处理参数`);
+    } catch (error) {
+      useUiStore.getState().showToast("error", String(error));
     } finally {
       set({ committing: false });
     }
   },
 
   refreshAll: async () => {
-    const { items, processingMode, unifiedPipeline } = get();
-    await Promise.all(
-      items.map((item) =>
-        previewSingleItem(item.datasetId, processingMode === "unified" ? unifiedPipeline : item.pipeline),
-      ),
-    );
+    await Promise.all(get().items.map((item) => item.savedPipeline
+      ? previewSingleItem(item.datasetId) : loadInitialItem(item.datasetId)));
   },
 
   setPeakSource: (peakSource) => set({ peakSource }),

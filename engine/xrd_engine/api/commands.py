@@ -55,12 +55,18 @@ from ..models.types import (
     SmoothingParams,
 )
 from ..processing.downsample import select_minmax_indices
-from ..processing.pipeline import PipelineError, clear_stage_cache, run_pipeline, validate_params
+from ..processing.pipeline import (
+    CachedCurve,
+    PipelineError,
+    clear_stage_cache,
+    run_pipeline,
+    validate_params,
+)
 from ..services.data_store import DataStore, sha256_of_file
 from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.6.0"
+ENGINE_VERSION = "0.6.1"
 
 
 class EngineError(Exception):
@@ -572,7 +578,10 @@ class Engine:
 
     def _load_dataset_curve(self, dataset_id: int):
         row = self.db.query_one(
-            "SELECT * FROM datasets WHERE id = ? AND deleted_at IS NULL",
+            """SELECT d.* FROM datasets d JOIN samples s ON s.id = d.sample_id
+               JOIN projects p ON p.id = s.project_id LEFT JOIN batches b ON b.id = d.batch_id
+               WHERE d.id = ? AND d.deleted_at IS NULL AND s.deleted_at IS NULL
+                 AND p.deleted_at IS NULL AND b.deleted_at IS NULL""",
             (dataset_id,),
         )
         if row is None:
@@ -614,8 +623,22 @@ class Engine:
         # 而每条 4751 点的曲线约 76 KB,总量可控。FIFO 淘汰。
         if len(self._curve_cache) >= 32:
             self._curve_cache.pop(next(iter(self._curve_cache)))
-        self._curve_cache[int(dataset_id)] = (fingerprint, result.curve)
-        return result.curve
+        curve = CachedCurve(result.curve, row["file_hash"], result.source_columns)
+        self._curve_cache[int(dataset_id)] = (fingerprint, curve)
+        return curve
+
+    @staticmethod
+    def _evaluate_pipeline(curve, pipeline, *, compute_peak_metrics=True):
+        """预览和所有参数写入共用。只有拖动预览允许跳过峰度量。"""
+        if not isinstance(pipeline, dict) or any(
+            not isinstance(pipeline.get(key, {}), dict) for key in PipelineParams.__dataclass_fields__
+        ):
+            raise EngineError("处理参数格式无效")
+        params = params_from_json(pipeline)
+        report = validate_params(curve, params)
+        if not report.ok:
+            raise EngineError("；".join(report.errors))
+        return run_pipeline(curve, params, compute_peak_metrics=compute_peak_metrics)
 
     def _cmd_analysis_preview(self, p: dict) -> dict:
         """按参数求值处理链但**不落库**(§10.3 previewing 态)。
@@ -629,15 +652,9 @@ class Engine:
         无任何拟合计算,标签不会在拖滑块时消失。
         """
         curve = self._load_dataset_curve(p["dataset_id"])
-        params = params_from_json(p.get("pipeline") or {})
-        report = validate_params(curve, params)
-        if not report.ok:
-            raise EngineError(";".join(report.errors))
-        # 拖动中前端传 compute_peak_metrics=false:跳过 FWHM/Area,只保
-        # 曲线形状跟手。收尾 preview 再传 true 把度量补回来(§9.2)。
-        result = run_pipeline(
+        result = self._evaluate_pipeline(
             curve,
-            params,
+            p.get("pipeline", {}),
             compute_peak_metrics=bool(p.get("compute_peak_metrics", True)),
         )
         annotation = None
@@ -666,11 +683,60 @@ class Engine:
     def _cmd_analysis_commit(self, p: dict) -> dict:
         """把 preview 满意后的参数落库(§10.3 committing 态)。"""
         dataset_id = p["dataset_id"]
-        analysis = self._active_analysis(dataset_id)
-        pipeline = p.get("pipeline") or {}
+        pipeline = p.get("pipeline")
         with self.db.transaction() as conn:
+            self._evaluate_pipeline(self._load_dataset_curve(dataset_id), pipeline)
+            analysis = self._active_analysis(dataset_id)
             self._write_pipeline(conn, analysis, pipeline, analysis["preset_id"])
         return {"analysisId": analysis["id"]}
+
+    _cmd_processing_commit = _cmd_analysis_commit
+
+    def _cmd_analysis_commit_preprocessing(self, p: dict) -> dict:
+        """对比页仅合并面板可编辑的字段。裁剪和寻峰始终使用各谱的库内版本。"""
+        allowed = {
+            "background": {"enabled", "method", "smoothness", "asymmetry", "order"},
+            "smoothing": {"enabled", "window_length", "polyorder"},
+        }
+        items = p.get("items")
+        if not isinstance(items, list) or not items:
+            raise EngineError("请选择要保存的谱图")
+        prepared = {}
+        with self.db.transaction() as conn:
+            for item in items:
+                if not isinstance(item, dict) or set(item) != {"dataset_id", "patch"}:
+                    raise EngineError("对比保存请求格式无效")
+                ds_id, patch = item["dataset_id"], item["patch"]
+                if type(ds_id) is not int or ds_id in prepared:
+                    raise EngineError("数据集编号无效或重复")
+                if not isinstance(patch, dict) or not patch:
+                    raise EngineError("请选择要保存的前处理参数")
+                analysis = conn.execute(
+                    "SELECT * FROM analyses WHERE dataset_id = ? AND is_active = 1", (ds_id,)
+                ).fetchone()
+                if analysis is None:
+                    raise EngineError(f"数据集 {ds_id} 缺少当前分析")
+                pipeline = json.loads(analysis["pipeline_json"])
+                for key, fields in patch.items():
+                    if (key not in allowed or not isinstance(fields, dict) or not fields
+                            or not fields.keys() <= allowed[key]):
+                        raise EngineError("对比保存仅支持背景扣除和平滑面板中的参数")
+                    pipeline[key] = {**pipeline.get(key, {}), **fields}
+                try:
+                    self._evaluate_pipeline(self._load_dataset_curve(ds_id), pipeline)
+                except (EngineError, PipelineError) as exc:
+                    raise EngineError(f"数据集 {ds_id} 无法保存，{exc}", exc.detail) from exc
+                prepared[ds_id] = analysis, pipeline
+
+            saved = []
+            for ds_id, (analysis, pipeline) in prepared.items():
+                current = json.loads(analysis["pipeline_json"])
+                # 仅补齐默认值也会改变快照指纹，不能因此删除人工峰。
+                if params_from_json(current) != params_from_json(pipeline):
+                    self._write_pipeline(conn, analysis, pipeline, analysis["preset_id"])
+                    current = pipeline
+                saved.append({"dataset_id": ds_id, "pipeline": current})
+        return {"items": saved}
 
     def _write_pipeline(self, conn, analysis, pipeline, preset_id):
         analysis_id = analysis["id"]
@@ -703,11 +769,7 @@ class Engine:
             pipeline = {}
 
         curve = self._load_dataset_curve(int(dataset_id))
-        params = params_from_json(pipeline)
-        report = validate_params(curve, params)
-        if not report.ok:
-            raise EngineError(";".join(report.errors))
-        result = run_pipeline(curve, params)
+        result = self._evaluate_pipeline(curve, pipeline)
         stored = self._cmd_peaks_list({"analysis_id": analysis["id"]})["peaks"]
         annotation = self._load_annotation(analysis["id"])
         peaks = stored or [pk.to_dict() for pk in result.peaks]
@@ -1576,7 +1638,7 @@ class Engine:
             raise EngineError("Preset 不存在")
         dataset_ids = list(dict.fromkeys(p.get("dataset_ids") or []))
         pipeline = json.loads(preset["pipeline_json"])
-        params = params_from_json(pipeline)
+        prepared = []
         with self.db.transaction() as conn:
             for ds_id in dataset_ids:
                 analysis = conn.execute(
@@ -1588,9 +1650,12 @@ class Engine:
                 ).fetchone()
                 if analysis is None:
                     raise EngineError("所选数据集不属于当前项目或已删除")
-                report = validate_params(self._load_dataset_curve(ds_id), params)
-                if not report.ok:
-                    raise EngineError(f"数据集 {ds_id} 无法应用预设", "；".join(report.errors))
+                try:
+                    self._evaluate_pipeline(self._load_dataset_curve(ds_id), pipeline)
+                except (EngineError, PipelineError) as exc:
+                    raise EngineError(f"数据集 {ds_id} 无法应用预设，{exc}", exc.detail) from exc
+                prepared.append(analysis)
+            for analysis in prepared:
                 self._write_pipeline(conn, analysis, pipeline, preset["id"])
         return {"applied": len(dataset_ids)}
 

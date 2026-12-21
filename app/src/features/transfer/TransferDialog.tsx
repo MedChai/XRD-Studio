@@ -10,6 +10,7 @@ import {
   useAnalysisStore,
   useEcLibraryStore,
   useProjectStore,
+  useSelectionStore,
   useSyncStore,
   useUiStore,
 } from "../../stores";
@@ -37,6 +38,7 @@ export function TransferDialog() {
   const [importPath, setImportPath] = useState("");
   const [inspecting, setInspecting] = useState(false);
   const [inspected, setInspected] = useState<TransferInspectResult | null>(null);
+  const [starting, setStarting] = useState(false);
   const [importMode, setImportMode] = useState<TransferImportMode>("as_new");
   const [dupPolicy, setDupPolicy] = useState<TransferDuplicatePolicy>("skip");
   const [task, setTask] = useState<TransferTaskStatus | null>(null);
@@ -66,8 +68,8 @@ export function TransferDialog() {
   async function runInspect(path: string) {
     setInspecting(true);
     setInspected(null);
-    const r = await engineCommand<TransferInspectResult>("transfer.inspect", { path });
-    setInspecting(false);
+    const r = await engineCommand<TransferInspectResult>("transfer.inspect", { path })
+      .finally(() => setInspecting(false));
     if (!r.ok) {
       showToast("error", r.error);
       return;
@@ -110,6 +112,11 @@ export function TransferDialog() {
       pollRef.current = null;
       if (r.data.status === "done") {
         if (kind === "export") {
+          const missing = r.data.result.missingFiles?.length ?? 0;
+          if (missing) {
+            showToast("error", `归档包缺少 ${missing} 个原件，请勿用它恢复整库`);
+            return;
+          }
           const c = r.data.result.counts ?? {};
           const total = (c.datasets ?? 0) + (c.ec_cells ?? 0) + (c.chi_datasets ?? 0);
           showToast("success", t.transfer.exportDone(total));
@@ -119,6 +126,10 @@ export function TransferDialog() {
             "success",
             t.transfer.importDone(res.datasets ?? 0, res.ec_cells ?? 0, res.chi_datasets ?? 0),
           );
+          if (importMode === "restore") {
+            useSelectionStore.getState().selectDataset(null, null);
+            useAnalysisStore.getState().clearDataset();
+          }
           await useProjectStore.getState().load();
           await useProjectStore.getState().loadTrash();
           useEcLibraryStore.getState().invalidate();
@@ -179,7 +190,20 @@ export function TransferDialog() {
   }
 
   async function handleImport() {
-    if (!importPath) return;
+    if (!importPath || starting) return;
+    setStarting(true);
+    try {
+      if (importMode === "restore" && !(await useAnalysisStore.getState().flushEdits())) {
+        showToast("error", "当前分析尚未保存，已停止整库恢复");
+        return;
+      }
+      await startImport();
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  async function startImport() {
     const r = await engineCommand<{ taskId: string }>("transfer.import_start", {
       path: importPath,
       mode: importMode,
@@ -204,7 +228,7 @@ export function TransferDialog() {
     startPoll(r.data.taskId, "import");
   }
 
-  const running = task?.status === "running" || task?.status === "queued";
+  const running = starting || task?.status === "running" || task?.status === "queued";
   const pct =
     task && task.total > 0 ? Math.min(100, Math.round((task.done / task.total) * 100)) : 0;
 
@@ -212,7 +236,7 @@ export function TransferDialog() {
     <Dialog.Root open={req != null} onOpenChange={(v) => !v && !running && setReq(null)}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/25 backdrop-blur-[2px]" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex w-[480px] -translate-x-1/2 -translate-y-1/2 flex-col gap-4 rounded-[var(--radius-dialog)] bg-[var(--bg-panel)] p-5 shadow-[var(--shadow-dialog)]">
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[90vh] w-[480px] -translate-x-1/2 overflow-y-auto -translate-y-1/2 flex-col gap-4 rounded-[var(--radius-dialog)] bg-[var(--bg-panel)] p-5 shadow-[var(--shadow-dialog)]">
           <Dialog.Title className="flex items-center gap-2 text-[17px] font-semibold">
             {req?.mode === "export" ? <Archive size={17} /> : <Upload size={17} />}
             {req?.mode === "export" ? t.transfer.exportTitle : t.transfer.importTitle}
@@ -297,6 +321,11 @@ export function TransferDialog() {
                       )}
                     </select>
                   </label>
+                  {importMode === "restore" && (
+                    <p className="text-[var(--danger)]">
+                      将替换全部本地项目和回收站，清除旧同步队列与冲突。恢复后的项目将按已选范围等待同步。
+                    </p>
+                  )}
                   {importMode === "merge" && (
                     <label className="flex flex-col gap-1">
                       <span className="text-[11px] text-[var(--text-tertiary)]">
@@ -333,6 +362,28 @@ export function TransferDialog() {
               {task.status === "error" && (
                 <div className="text-[11px] text-[var(--danger)]">{task.error}</div>
               )}
+              {!!task.result.missingFiles?.length && (
+                <div role="alert" className="text-[var(--danger)]">
+                  缺失或损坏的原件（{task.result.missingFiles.length} 个）
+                  <ul className="max-h-32 select-text overflow-y-auto break-all pl-3 text-[11px]">
+                    {task.result.missingFiles.map((file, i) => <li key={i}>{file}</li>)}
+                  </ul>
+                </div>
+              )}
+              {task.result.backupPath && (
+                <div className="break-all text-[11px] text-[var(--text-secondary)]">
+                  恢复前自动备份
+                  <div className="select-text font-mono">{task.result.backupPath}</div>
+                  {isTauri && (
+                    <button
+                      className="text-[var(--accent)] hover:underline"
+                      onClick={() => void revealPath(task.result.backupPath!)}
+                    >
+                      {t.transfer.revealFile}
+                    </button>
+                  )}
+                </div>
+              )}
               {task.status === "done" && task.result.path && (
                 <div className="flex items-center justify-between pt-1">
                   <span className="truncate font-mono text-[11px] text-[var(--text-tertiary)]">
@@ -352,7 +403,9 @@ export function TransferDialog() {
           )}
 
           <div className="flex justify-end gap-2">
-            {running ? (
+            {starting ? (
+              <span className="text-[12px] text-[var(--text-secondary)]">正在核对归档包…</span>
+            ) : running ? (
               <Button
                 kind="ghost"
                 onClick={() =>

@@ -14,6 +14,7 @@ import { t } from "../i18n";
 export function StatusBar() {
   const curve = useAnalysisStore((s) => s.curve);
   const status = useAnalysisStore((s) => s.status);
+  const editError = useAnalysisStore((s) => s.editError);
   const peaksDirty = useAnalysisStore((s) => s.peaksDirty);
   const crosshair = usePlotStore((s) => s.crosshair);
   const cursor = usePlotStore((s) => s.cursor);
@@ -80,13 +81,25 @@ export function StatusBar() {
       {curve && peaksDirty && status === "idle" && (
         <span className="text-[var(--warning)]">{t.status.peaksDirty}</span>
       )}
-      <span className={status === "idle" ? "text-[var(--success)]" : "text-[var(--warning)]"}>
-        {status === "idle"
-          ? t.status.saved
-          : status === "committing"
-            ? t.status.saving
-            : status === "unsaved" ? t.status.unsaved : t.status.computing}
-      </span>
+      {editError ? (
+        <>
+          <span role="alert" title={editError} className="truncate text-[var(--warning)]">
+            未保存 · {editError}
+          </span>
+          <button type="button" className="shrink-0 underline"
+            onClick={() => void useAnalysisStore.getState().discardFailedEdit()}>
+            放弃草稿并重新载入
+          </button>
+        </>
+      ) : (
+        <span className={status === "idle" ? "text-[var(--success)]" : "text-[var(--warning)]"}>
+          {status === "idle"
+            ? t.status.saved
+            : status === "committing"
+              ? t.status.saving
+              : status === "unsaved" ? t.status.unsaved : t.status.computing}
+        </span>
+      )}
     </footer>
   );
 }

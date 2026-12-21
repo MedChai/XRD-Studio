@@ -316,31 +316,8 @@ def snapshot_library(
         )
         analyses_out = [serialize_analysis_snapshot(db, row) for row in analysis_rows]
 
-    blobs_by_hash: dict[str, dict[str, str]] = {}
-    for d in datasets:
-        if d["file_hash"] and d["stored_path"] and d["file_hash"] not in blobs_by_hash:
-            blobs_by_hash[d["file_hash"]] = {
-                "sha256": d["file_hash"],
-                "stored_path": d["stored_path"],
-                "kind": "xrd",
-                "filename": d["original_filename"],
-            }
-    for c in ec_cells:
-        if c["file_hash"] and c["stored_path"] and c["file_hash"] not in blobs_by_hash:
-            blobs_by_hash[c["file_hash"]] = {
-                "sha256": c["file_hash"],
-                "stored_path": c["stored_path"],
-                "kind": "cex",
-                "filename": c["original_filename"],
-            }
-    for h in chi_datasets:
-        if h["sha256"] and h["stored_path"] and h["sha256"] not in blobs_by_hash:
-            blobs_by_hash[h["sha256"]] = {
-                "sha256": h["sha256"],
-                "stored_path": h["stored_path"],
-                "kind": "chi",
-                "filename": Path(h["source_path"] or h["name"]).name,
-            }
+    # 每个本地副本都要核验，即使另一个同摘要副本完好。仅在实际写包时去重。
+    blobs = blob_references(datasets, ec_cells, chi_datasets)
 
     payload = {
         "projects": [
@@ -487,4 +464,19 @@ def snapshot_library(
             for h in chi_datasets
         ],
     }
-    return payload, list(blobs_by_hash.values())
+    return payload, blobs
+
+
+def blob_references(datasets: list, ec_cells: list, chi_datasets: list) -> list[dict[str, str]]:
+    return [
+        {
+            "sha256": row[key],
+            "stored_path": row["stored_path"],
+            "kind": kind,
+            "filename": (Path(row["source_path"] or row["name"]).name
+                         if kind == "chi" else row["original_filename"]),
+        }
+        for rows, kind, key in ((datasets, "xrd", "file_hash"), (ec_cells, "cex", "file_hash"),
+                                (chi_datasets, "chi", "sha256"))
+        for row in rows
+    ]

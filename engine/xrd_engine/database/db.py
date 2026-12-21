@@ -31,6 +31,20 @@ SYNC_TABLES: tuple[str, ...] = (
     "chi_datasets",
 )
 
+_SYNC_PARENT = {
+    "peaks": ("analyses", "analysis_id"),
+    "domain_results": ("analyses", "analysis_id"),
+    "analyses": ("datasets", "dataset_id"),
+    "ec_analyses": ("ec_cells", "cell_id"),
+    "batches": ("samples", "sample_id"),
+    "datasets": ("samples", "sample_id"),
+    "ec_cells": ("samples", "sample_id"),
+    "chi_datasets": ("samples", "sample_id"),
+    "samples": ("projects", "project_id"),
+    "analysis_presets": ("projects", "project_id"),
+    "material_profiles": ("projects", "project_id"),
+}
+
 # 从 v2 → v3 的增量迁移(向后兼容,已存在的库只加列不重建表)。
 # (schema_version, table, column, ddl) —— ddl 执行前会先判列是否存在。
 _MIGRATIONS: tuple[tuple[int, str, str, str], ...] = (
@@ -435,6 +449,7 @@ CREATE TABLE IF NOT EXISTS sync_tombstones (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     entity_type TEXT NOT NULL,
     entity_uuid TEXT NOT NULL,
+    project_uuid TEXT,
     deleted_at TEXT NOT NULL DEFAULT (datetime('now')),
     device_id TEXT NOT NULL DEFAULT '',
     synced INTEGER NOT NULL DEFAULT 0
@@ -473,6 +488,8 @@ class Database:
         self.db_path = str(db_path)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
+        # 同一引擎的迁移和同步互斥。普通编辑仍可在网络传输期间提交。
+        self.library_operation = threading.Lock()
         self._init_schema()
 
     def _conn(self) -> sqlite3.Connection:
@@ -506,6 +523,9 @@ class Database:
                 }
                 if col not in cols:
                     conn.execute(ddl)
+            # 本机同步队列兼容扩展，业务库仍为 v16。旧删除记录无法可靠追溯，保留 NULL 隔离。
+            if not any(r["name"] == "project_uuid" for r in conn.execute("PRAGMA table_info(sync_tombstones)")):
+                conn.execute("ALTER TABLE sync_tombstones ADD COLUMN project_uuid TEXT")
             # v14: 为存量行补齐 uuid、chi_datasets.updated_at、唯一索引与自动填充触发器
             for table in SYNC_TABLES:
                 missing = conn.execute(
@@ -527,9 +547,10 @@ class Database:
                             UPDATE {table} SET uuid = {_uuid_expr()} WHERE id = NEW.id;
                         END"""
                 )
-            conn.execute(
-                "UPDATE chi_datasets SET updated_at = datetime('now') WHERE updated_at IS NULL"
-            )
+            if current < 14:
+                conn.execute(
+                    "UPDATE chi_datasets SET updated_at = datetime('now') WHERE updated_at IS NULL"
+                )
             conn.execute(
                 "INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('device_id', ?)",
                 (str(uuid4()),),
@@ -702,6 +723,28 @@ class Database:
             self.set_meta("device_id", val)
         return val
 
+    def entity_lineage(self, table: str, entity_uuid: str) -> tuple[str, ...]:
+        """沿真实外键返回对象及其级联删除祖先，最后一项是项目 UUID。"""
+        if table not in SYNC_TABLES:
+            return ()
+        columns = [f"{table}.uuid"]
+        joins = []
+        parent = table
+        while parent != "projects":
+            target, key = _SYNC_PARENT[parent]
+            joins.append(f"JOIN {target} ON {target}.id = {parent}.{key}")
+            columns.append(f"{target}.uuid")
+            parent = target
+        row = self.query_one(
+            f"SELECT {','.join(columns)} FROM {table} {' '.join(joins)} WHERE {table}.uuid = ?",
+            (entity_uuid,),
+        )
+        return tuple(row) if row else ()
+
+    def entity_project_uuid(self, table: str, entity_uuid: str) -> str | None:
+        lineage = self.entity_lineage(table, entity_uuid)
+        return lineage[-1] if lineage else None
+
     def record_tombstone(
         self,
         entity_type: str,
@@ -711,13 +754,16 @@ class Database:
     ) -> None:
         if not entity_uuid:
             return
-        device_id = self.get_device_id()
-        sql = """INSERT INTO sync_tombstones (entity_type, entity_uuid, device_id, synced)
-                 VALUES (?, ?, ?, 0)"""
-        if conn is not None:
-            conn.execute(sql, (entity_type, entity_uuid, device_id))
-        else:
-            self.execute(sql, (entity_type, entity_uuid, device_id))
+        if conn is None:
+            with self.transaction() as tx:
+                self.record_tombstone(entity_type, entity_uuid, conn=tx)
+            return
+        project_uuid = self.entity_project_uuid(entity_type, entity_uuid)
+        conn.execute(
+            """INSERT INTO sync_tombstones (entity_type, entity_uuid, project_uuid, device_id, synced)
+               VALUES (?, ?, ?, ?, 0)""",
+            (entity_type, entity_uuid, project_uuid, self.get_device_id()),
+        )
 
     def mark_analysis_dirty(self, analysis_id: int, *, conn: sqlite3.Connection | None = None) -> None:
         sql = """UPDATE analyses SET updated_at = datetime('now'),

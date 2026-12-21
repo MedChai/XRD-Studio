@@ -410,8 +410,11 @@ def test_real_gitt_files_end_to_end_with_persistence_and_export(
         csv_path = tmp_path / f"{expected_style}_gitt.csv"
         exported = engine.handle("cex.gitt_export", {
             "path": str(csv_path),
-            "settings": {"diameterMm": 13},
-            "sources": [{"id": reopened["data"]["id"], "segments": seg_ids}],
+            "settings": refit["data"]["settings"],
+            "sources": [{
+                "id": reopened["data"]["id"], "segments": seg_ids,
+                "sha256": refit["data"]["sha256"], "fitId": refit["data"]["fitId"],
+            }],
         })
         assert exported["ok"], exported
         assert exported["data"]["rows"] >= 40

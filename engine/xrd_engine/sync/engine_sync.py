@@ -29,6 +29,7 @@ from .remote import RemoteConfig, RemoteError, RemotePreconditionError, RemoteSt
 from .secrets import clear_secrets, load_secrets, save_secrets
 from .serialization import (
     analysis_content_hash,
+    blob_references,
     parse_ts,
     serialize_analysis_snapshot,
     serialize_ec_cell,
@@ -83,6 +84,19 @@ class SyncTask:
 
 def _blob_key(sha256: str) -> str:
     return f"blobs/{sha256[:2]}/{sha256}"
+
+
+_MarkedRows = list[tuple[str, list[tuple[int, int, str]]]]
+_TOMBSTONE_TABLES = {"projects", "samples", "batches", "datasets", "ec_cells", "chi_datasets",
+                     "analysis_presets", "material_profiles"}
+
+
+def _updated_uuids(payload: dict) -> set[str]:
+    ids = {row["uuid"] for table in SYNC_TABLES for row in payload.get(table, [])}
+    for analysis in payload.get("analyses", []):
+        for table in ("peaks", "domain_results"):
+            ids.update(row["uuid"] for row in analysis.get(table, []) if row.get("uuid"))
+    return ids
 
 
 class SyncManager:
@@ -273,9 +287,16 @@ class SyncManager:
             for sql in queries:
                 row = self.db.query_one(sql, params)
                 total += int(row["n"]) if row else 0
-        tomb = self.db.query_one("SELECT COUNT(*) AS n FROM sync_tombstones WHERE synced = 0")
-        total += int(tomb["n"]) if tomb else 0
-        return total
+        return total + len(self._pending_deletions(set(selected)))
+
+    def _pending_deletions(self, selected: set[str]) -> list:
+        # 旧版无项目归属的记录只留在本机。即使范围为全部，也不能猜测删除对象。
+        rows = self.db.query_all(
+            "SELECT * FROM sync_tombstones WHERE synced=0 AND project_uuid IS NOT NULL ORDER BY id"
+        )
+        return [t for t in rows if t["project_uuid"] and t["entity_type"] in _TOMBSTONE_TABLES
+                and (not selected or t["project_uuid"] in selected)
+                and not self.db.entity_project_uuid(t["entity_type"], t["entity_uuid"])]
 
     def state(self) -> dict[str, Any]:
         cfg = self._raw_config()
@@ -518,6 +539,8 @@ class SyncManager:
         blob_map: dict[str, Path] = {}
         missing: list[str] = []
         for sha in sorted(needed):
+            if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                raise SyncError("远端原件摘要无效")
             local_hit = self._find_local_blob(sha)
             if local_hit is not None:
                 blob_map[sha] = local_hit
@@ -686,56 +709,50 @@ class SyncManager:
                 (entity_type, entity_uuid, title, local_json, remote_json, remote_device),
             )
 
-    def _apply_remote_tombstones(self, tombstones: list[dict[str, Any]]) -> tuple[list[str], int]:
+    def _apply_remote_tombstones(
+        self, tombstones: list[dict[str, Any]], selected: set[str], upserts: dict,
+    ) -> tuple[list[str], int]:
+        if not tombstones:
+            return [], 0
         removed_paths: list[str] = []
         deleted_count = 0
-        for tomb in tombstones:
-            etype = tomb.get("entity_type")
-            euuid = tomb.get("entity_uuid")
-            if not etype or not euuid:
-                continue
-            tomb_ts = parse_ts(tomb.get("deleted_at"))
-            if etype == "projects":
-                row = self.db.query_one("SELECT id, dirty, updated_at FROM projects WHERE uuid = ?", (euuid,))
-                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
-                    removed_paths.extend(self.db.purge_project(row["id"], record_tombstone=False))
-                    deleted_count += 1
-            elif etype == "samples":
-                row = self.db.query_one("SELECT id, dirty, updated_at FROM samples WHERE uuid = ?", (euuid,))
-                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
-                    removed_paths.extend(self.db.purge_sample(row["id"], record_tombstone=False))
-                    deleted_count += 1
-            elif etype == "batches":
-                row = self.db.query_one("SELECT id, updated_at FROM batches WHERE uuid = ?", (euuid,))
-                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
-                    self.db.execute("UPDATE datasets SET batch_id = NULL WHERE batch_id = ?", (row["id"],))
-                    self.db.purge_batch(row["id"], record_tombstone=False)
-                    deleted_count += 1
-            elif etype == "datasets":
-                row = self.db.query_one("SELECT id, dirty, updated_at FROM datasets WHERE uuid = ?", (euuid,))
-                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
-                    p = self.db.purge_dataset(row["id"], record_tombstone=False)
-                    if p:
-                        removed_paths.append(p)
-                    deleted_count += 1
-            elif etype == "ec_cells":
-                row = self.db.query_one("SELECT id, dirty, updated_at FROM ec_cells WHERE uuid = ?", (euuid,))
-                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
-                    removed_paths.extend(self.db.purge_ec_cell(row["id"], record_tombstone=False))
-                    deleted_count += 1
-            elif etype == "chi_datasets":
-                row = self.db.query_one("SELECT id, dirty, updated_at FROM chi_datasets WHERE uuid = ?", (euuid,))
-                if row and not (parse_ts(row["updated_at"]) > tomb_ts):
-                    removed_paths.extend(self.db.purge_chi_dataset(row["id"], record_tombstone=False))
-                    deleted_count += 1
-            elif etype == "analysis_presets":
-                cur = self.db.execute("DELETE FROM analysis_presets WHERE uuid = ?", (euuid,))
-                if cur.rowcount:
-                    deleted_count += 1
-            elif etype == "material_profiles":
-                cur = self.db.execute("DELETE FROM material_profiles WHERE uuid = ?", (euuid,))
-                if cur.rowcount:
-                    deleted_count += 1
+        updated = _updated_uuids(upserts)
+        with self.db.transaction() as conn:
+            # 同一操作也不能通过删除父对象级联清掉刚更新的子对象。
+            for table in SYNC_TABLES:
+                for record in upserts.get(table, []):
+                    updated.update(self.db.entity_lineage(table, record["uuid"]))
+            for tomb in tombstones:
+                etype = tomb.get("entity_type")
+                euuid = tomb.get("entity_uuid")
+                project = tomb.get("project_uuid")
+                if (etype not in _TOMBSTONE_TABLES or not euuid or euuid in updated
+                        or not project or (selected and project not in selected)
+                        or self.db.entity_project_uuid(etype, euuid) != project):
+                    continue
+                row = self.db.query_one(f"SELECT id, dirty, updated_at FROM {etype} WHERE uuid=?", (euuid,))
+                deleted_at = parse_ts(tomb.get("deleted_at"))
+                if not row or row["dirty"] or not deleted_at or parse_ts(row["updated_at"]) > deleted_at:
+                    continue
+                rid = row["id"]
+                if etype == "projects":
+                    removed_paths.extend(self.db.purge_project(rid, record_tombstone=False))
+                elif etype == "samples":
+                    removed_paths.extend(self.db.purge_sample(rid, record_tombstone=False))
+                elif etype == "batches":
+                    conn.execute("UPDATE datasets SET batch_id=NULL WHERE batch_id=?", (rid,))
+                    self.db.purge_batch(rid, record_tombstone=False)
+                elif etype == "datasets":
+                    path = self.db.purge_dataset(rid, record_tombstone=False)
+                    if path:
+                        removed_paths.append(path)
+                elif etype == "ec_cells":
+                    removed_paths.extend(self.db.purge_ec_cell(rid, record_tombstone=False))
+                elif etype == "chi_datasets":
+                    removed_paths.extend(self.db.purge_chi_dataset(rid, record_tombstone=False))
+                else:
+                    conn.execute(f"DELETE FROM {etype} WHERE id=?", (rid,))
+                deleted_count += 1
         for rel in removed_paths:
             self.store.remove_stored(rel)
         return removed_paths, deleted_count
@@ -758,6 +775,9 @@ class SyncManager:
         )
         last_seq = 0 if need_replay else orig_last_seq
         replay_cutoff_seq = orig_last_seq if need_replay else 0
+        # 扩大范围时，历史创建记录不能复活本机已经删除、仍待推送的对象。
+        pending_deletes = ({r["entity_uuid"] for r in self._pending_deletions(selected_projects)}
+                           if need_replay else set())
 
         ops = self._list_remote_ops(remote)
         pulled_stats = {
@@ -772,21 +792,18 @@ class SyncManager:
 
         with TemporaryDirectory(prefix=".xrd-sync-", dir=self.store.root / "cache") as tmp:
             tmp_dir = Path(tmp)
-            # 初次加入或安全重放且已有基线快照时，先拉最新 base 再追增量 ops
-            if last_seq == 0:
+            # 基线只有存量数据，没有删除事件。扩大范围时必须重放相应历史操作。
+            if last_seq == 0 and not replay_cutoff_seq:
                 base = self._latest_base_snapshot(remote)
                 if base is not None:
                     base_seq, base_key = base
-                    is_replay_base = need_replay and base_seq <= replay_cutoff_seq
                     task.phase = f"拉取基线快照 #{base_seq}"
                     raw_gz = remote.get_bytes(base_key, allow_missing=True)
                     if raw_gz is not None:
                         snap = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
                         filtered = self._filter_by_selected_projects(snap, selected_projects)
                         blob_map = self._download_needed_blobs(remote, filtered, tmp_dir, task)
-                        filtered, c_cnt = self._filter_analysis_conflicts(
-                            filtered, "snapshot", strict_lww=is_replay_base
-                        )
+                        filtered, c_cnt = self._filter_analysis_conflicts(filtered, "snapshot")
                         pulled_stats["conflicts"] += c_cnt
                         res = apply_serialized_payload(
                             self.db,
@@ -794,7 +811,6 @@ class SyncManager:
                             filtered,
                             blob_resolver=lambda sha: blob_map.get(sha),
                             mark_dirty=False,
-                            strict_lww=is_replay_base,
                         )
                         pulled_stats["datasets"] += res["datasets"]
                         pulled_stats["ec_cells"] += res["ec_cells"]
@@ -822,9 +838,13 @@ class SyncManager:
                     is_replay_op = need_replay and seq <= replay_cutoff_seq
                     raw_gz = remote.get_bytes(key, allow_missing=False)
                     op_data = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
-                    upserts = self._filter_by_selected_projects(
-                        op_data.get("upserts") or {}, selected_projects
-                    )
+                    incoming = op_data.get("upserts") or {}
+                    if is_replay_op and pending_deletes:
+                        incoming = {
+                            table: [row for row in rows if row["uuid"] not in pending_deletes]
+                            for table, rows in incoming.items()
+                        }
+                    upserts = self._filter_by_selected_projects(incoming, selected_projects)
                     blob_map = self._download_needed_blobs(remote, upserts, tmp_dir, task)
                     upserts, c_cnt = self._filter_analysis_conflicts(
                         upserts, op_dev, strict_lww=is_replay_op
@@ -838,7 +858,9 @@ class SyncManager:
                         mark_dirty=False,
                         strict_lww=is_replay_op,
                     )
-                    _, del_cnt = self._apply_remote_tombstones(op_data.get("tombstones") or [])
+                    _, del_cnt = self._apply_remote_tombstones(
+                        op_data.get("tombstones") or [], selected_projects, op_data.get("upserts") or {},
+                    )
                     applied_any = (
                         res["projects"]
                         + res["samples"]
@@ -877,9 +899,14 @@ class SyncManager:
 
     def _collect_dirty_payload(
         self, selected_projects: set[str]
-    ) -> tuple[dict[str, Any], list[dict[str, str]], list[tuple[str, list[int]]], list[int]]:
-        """收集本地所有 dirty=1 的待推送记录（含其完整分析快照）和未同步墓碑。"""
-        marked_ids: list[tuple[str, list[int]]] = []
+    ) -> tuple[dict[str, Any], list[dict[str, str]], _MarkedRows, list[int]]:
+        # 父记录、分析子表和待清理的修订号必须来自同一个 SQLite 快照。
+        with self.db.transaction():
+            return self._dirty_snapshot(selected_projects)
+
+    def _dirty_snapshot(
+        self, selected_projects: set[str],
+    ) -> tuple[dict[str, Any], list[dict[str, str]], _MarkedRows, list[int]]:
         conflicted: dict[str, set[str]] = {}
         for row in self.db.query_all(
             "SELECT entity_type, entity_uuid FROM sync_conflicts WHERE resolved_at IS NULL"
@@ -947,9 +974,9 @@ class SyncManager:
             r["analysis_id"] for r in self.db.query_all("SELECT DISTINCT analysis_id FROM domain_results WHERE dirty = 1")
         }
         analyses_out: list[dict[str, Any]] = []
-        peak_ids_to_clear: list[int] = []
-        dr_ids_to_clear: list[int] = []
-        analysis_ids_to_clear: list[int] = []
+        peaks = []
+        results = []
+        analyses = []
         for aid in sorted(dirty_analysis_ids):
             arow = self.db.query_one(
                 """SELECT a.*, s.project_id FROM analyses a
@@ -964,13 +991,11 @@ class SyncManager:
                 and arow["uuid"] not in conflicted.get("analyses", set())
             ):
                 analyses_out.append(serialize_analysis_snapshot(self.db, arow))
-                analysis_ids_to_clear.append(aid)
-                peak_ids_to_clear.extend(
-                    r["id"] for r in self.db.query_all("SELECT id FROM peaks WHERE analysis_id = ?", (aid,))
-                )
-                dr_ids_to_clear.extend(
-                    r["id"] for r in self.db.query_all("SELECT id FROM domain_results WHERE analysis_id = ?", (aid,))
-                )
+                analyses.append(arow)
+                for table, rows in (("peaks", peaks), ("domain_results", results)):
+                    rows.extend(self.db.query_all(
+                        f"SELECT id, sync_rev, uuid FROM {table} WHERE analysis_id=?", (aid,)
+                    ))
 
         ec_cells = [
             r for r in self.db.query_all(
@@ -999,34 +1024,11 @@ class SyncManager:
             if _proj_filter(r["project_id"]) and r["uuid"] not in conflicted.get("chi_datasets", set())
         ]
 
-        tombstones = self.db.query_all(
-            "SELECT * FROM sync_tombstones WHERE synced = 0 ORDER BY id"
-        )
-        tomb_ids = [t["id"] for t in tombstones]
-
         proj_uuid_by_id = {
             r["id"]: r["uuid"] for r in self.db.query_all("SELECT id, uuid FROM projects")
         }
 
-        blobs_by_hash: dict[str, dict[str, str]] = {}
-        for d in datasets:
-            if d["file_hash"] and d["stored_path"]:
-                blobs_by_hash.setdefault(
-                    d["file_hash"],
-                    {"sha256": d["file_hash"], "stored_path": d["stored_path"], "filename": d["original_filename"]},
-                )
-        for c in ec_cells:
-            if c["file_hash"] and c["stored_path"]:
-                blobs_by_hash.setdefault(
-                    c["file_hash"],
-                    {"sha256": c["file_hash"], "stored_path": c["stored_path"], "filename": c["original_filename"]},
-                )
-        for h in chi_datasets:
-            if h["sha256"] and h["stored_path"]:
-                blobs_by_hash.setdefault(
-                    h["sha256"],
-                    {"sha256": h["sha256"], "stored_path": h["stored_path"], "filename": h["name"]},
-                )
+        blobs = blob_references(datasets, ec_cells, chi_datasets)
 
         payload = {
             "projects": [
@@ -1122,34 +1124,60 @@ class SyncManager:
             ],
         }
 
-        marked_ids.extend([
-            ("projects", [p["id"] for p in projects]),
-            ("samples", [s["id"] for s in samples]),
-            ("batches", [b["id"] for b in batches]),
-            ("analysis_presets", [pr["id"] for pr in presets]),
-            ("material_profiles", [mp["id"] for mp in profiles]),
-            ("datasets", [d["id"] for d in datasets]),
-            ("analyses", analysis_ids_to_clear),
-            ("peaks", peak_ids_to_clear),
-            ("domain_results", dr_ids_to_clear),
-            ("ec_cells", [c["id"] for c in ec_cells]),
-            ("ec_analyses", [ea["id"] for ea in ec_analyses]),
-            ("chi_datasets", [h["id"] for h in chi_datasets]),
-        ])
+        marked_ids = [
+            (table, [(r["id"], r["sync_rev"], r["uuid"]) for r in rows])
+            for table, rows in (
+                ("projects", projects), ("samples", samples), ("batches", batches),
+                ("analysis_presets", presets), ("material_profiles", profiles), ("datasets", datasets),
+                ("analyses", analyses), ("peaks", peaks), ("domain_results", results),
+                ("ec_cells", ec_cells), ("ec_analyses", ec_analyses), ("chi_datasets", chi_datasets),
+            )
+        ]
+        updated = _updated_uuids(payload)
+        tombstones = [t for t in self._pending_deletions(selected_projects) if t["entity_uuid"] not in updated]
+        tomb_ids = [t["id"] for t in tombstones]
         tomb_out = [
             {
                 "entity_type": t["entity_type"],
                 "entity_uuid": t["entity_uuid"],
+                "project_uuid": t["project_uuid"],
                 "deleted_at": t["deleted_at"],
                 "device_id": t["device_id"],
             }
             for t in tombstones
         ]
-        return {"upserts": payload, "tombstones": tomb_out}, list(blobs_by_hash.values()), marked_ids, tomb_ids
+        return {"upserts": payload, "tombstones": tomb_out}, blobs, marked_ids, tomb_ids
+
+    def _upload_blobs(
+        self, remote: RemoteStore, blobs: list[dict[str, str]], task: SyncTask, pushed: dict,
+    ) -> None:
+        if not blobs:
+            return
+        task.phase = f"核对并上传原始文件（共 {len(blobs)} 个）"
+        task.total = len(blobs)
+        seen = set()
+        for idx, blob in enumerate(blobs, 1):
+            if task.cancel.is_set():
+                raise SyncError("同步已取消")
+            sha = blob["sha256"]
+            src = self.store.abs_path(blob["stored_path"])
+            if not src.is_file() or sha256_of_file(src) != sha:
+                raise SyncError(f"原件缺失或损坏，已保留待同步记录：{blob['filename']}")
+            key = _blob_key(sha)
+            if sha not in seen and not remote.exists(key):
+                remote.upload_file(key, src)
+                task.bytes_transferred += src.stat().st_size
+                pushed["blobs"] += 1
+            seen.add(sha)
+            task.done = idx
 
     def _run_sync(
         self, task: SyncTask, cfg: RemoteConfig, direction: str, full_resync: bool = False
     ) -> None:
+        if not self.db.library_operation.acquire(blocking=False):
+            task.error = "正在导入或同步数据，请等待完成后再试"
+            task.status = "error"
+            return
         try:
             remote = create_remote(cfg)
             selected_projects = set(self._raw_config().get("selectedProjectUuids") or [])
@@ -1173,20 +1201,7 @@ class SyncManager:
                 op_body, blobs, marked_ids, tomb_ids = self._collect_dirty_payload(selected_projects)
                 has_changes = any(op_body["upserts"].values()) or bool(op_body["tombstones"])
                 if has_changes:
-                    if blobs:
-                        task.phase = f"上传原始文件（共 {len(blobs)} 个）"
-                        task.total = len(blobs)
-                        for idx, blob in enumerate(blobs):
-                            if task.cancel.is_set():
-                                raise SyncError("同步已取消")
-                            key = _blob_key(blob["sha256"])
-                            if not remote.exists(key):
-                                src = self.store.abs_path(blob["stored_path"])
-                                if src.is_file():
-                                    remote.upload_file(key, src)
-                                    task.bytes_transferred += src.stat().st_size
-                                    pushed["blobs"] += 1
-                            task.done = idx + 1
+                    self._upload_blobs(remote, blobs, task, pushed)
 
                     device_id = self.db.get_device_id()
                     task.phase = "提交增量变更"
@@ -1200,17 +1215,17 @@ class SyncManager:
                             for k in pulled:
                                 pulled[k] += extra[k]
                             # 冲突项不强制覆盖远端
-                            op_body, _, marked_ids, tomb_ids = self._collect_dirty_payload(selected_projects)
-                            if not any(op_body["upserts"].values()) and not op_body["tombstones"]:
-                                continue_push = False
-                            else:
-                                continue_push = True
-                        else:
-                            continue_push = True
+                            op_body, blobs, marked_ids, tomb_ids = self._collect_dirty_payload(selected_projects)
+                            self._upload_blobs(remote, blobs, task, pushed)
 
-                        if not continue_push:
-                            pass
-                        else:
+                        if any(op_body["upserts"].values()) or op_body["tombstones"]:
+                            for sha in {b["sha256"] for b in blobs}:
+                                if not remote.exists(_blob_key(sha)):
+                                    raise SyncError(f"远端缺少原件 {sha[:12]}，已保留待同步记录")
+                            if task.cancel.is_set():
+                                raise SyncError("同步已取消")
+                            if selected_projects != set(self._raw_config().get("selectedProjectUuids") or []):
+                                raise SyncError("同步项目范围已变更，请重新同步")
                             max_seq = max((op[0] for op in self._list_remote_ops(remote)), default=0)
                             next_seq = max_seq + 1
                             op_payload = {
@@ -1231,13 +1246,10 @@ class SyncManager:
                             pushed["opSeq"] = next_seq
 
                             with self.db.transaction() as conn:
-                                for table, id_list in marked_ids:
-                                    if not id_list:
-                                        continue
-                                    ph = ",".join("?" for _ in id_list)
-                                    conn.execute(
-                                        f"UPDATE {table} SET dirty = 0 WHERE id IN ({ph})",
-                                        tuple(id_list),
+                                for table, revisions in marked_ids:
+                                    conn.executemany(
+                                        f"UPDATE {table} SET dirty=0 WHERE id=? AND sync_rev=? AND uuid=?",
+                                        revisions,
                                     )
                                 if tomb_ids:
                                     tph = ",".join("?" for _ in tomb_ids)
@@ -1245,10 +1257,18 @@ class SyncManager:
                                         f"UPDATE sync_tombstones SET synced = 1 WHERE id IN ({tph})",
                                         tuple(tomb_ids),
                                     )
-                            self.db.set_meta("last_remote_seq", str(next_seq))
+                                self.db.set_meta("last_remote_seq", str(next_seq))
 
                             if next_seq % _COMPACT_EVERY_OPS == 0 and not selected_projects:
-                                snap, _ = snapshot_library(self.db, scope="library", include_trash=True)
+                                with self.db.transaction():
+                                    snap = None
+                                    if not self._dirty_count() and not self.db.query_one(
+                                        "SELECT 1 FROM sync_conflicts WHERE resolved_at IS NULL LIMIT 1"
+                                    ):
+                                        snap, files = snapshot_library(self.db, include_trash=True)
+                            else:
+                                snap = None
+                            if snap is not None and all(remote.exists(_blob_key(b["sha256"])) for b in files):
                                 snap_gz = gzip.compress(
                                     json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                                 )
@@ -1275,9 +1295,11 @@ class SyncManager:
                 task.status = "cancelled"
                 task.phase = "已取消"
             else:
-                task.status = "error"
                 task.error = getattr(exc, "reason", f"同步失败：{exc}")
                 task.detail = getattr(exc, "detail", str(exc))
+                task.status = "error"
+        finally:
+            self.db.library_operation.release()
 
     # ---------- 冲突列表与解决 ----------
 

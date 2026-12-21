@@ -649,18 +649,6 @@ def summarize_cex_file(
         base_reason=base_reason,
     )
     end_cycle = summary["endCycle"]
-    if base_cycle is None:
-        # Never fabricate a retention baseline when baseCycle is intentionally None
-        # (GITT, standalone/special activation, no discharge, forced jump, or pure rate <= 2 cycles).
-        summary = {
-            **summary,
-            "baseSqDischarge": None,
-            "baseQDischarge": None,
-            "retention": None,
-            "meanEfficiency": None,
-            "ceCount": 0,
-            "validBase": False,
-        }
     if cutoff and not cutoff_note and end_cycle != cutoff:
         if last_excluded and cutoff >= total:
             cutoff_note = f"排除在测末圈后不足 {cutoff} 圈（有效至 C{end_cycle or 0}）"

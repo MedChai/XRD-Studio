@@ -15,6 +15,7 @@ import type {
   ImportResult,
   MetaFilePathResult,
   PeakResult,
+  PipelineParams,
   PreviewResult,
   HighNiResult,
   MaterialProfile,
@@ -368,6 +369,104 @@ function mergeMockLabels(peaks: PeakResult[], ann: AnnotationContext | undefined
 
 let mockCurveCache: CurvePayload | null = null;
 
+function mockRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** 与真实引擎共用的语义是先在本谱工作网格上裁剪，再按剩余点数校验。 */
+function mockProcessedCurve(id: number, raw: unknown): CurvePayload | string {
+  if (!Number.isInteger(id) || id <= 0 || isTrashed("datasets", id) || isTrashed("samples", id)
+      || isTrashed("projects", 1)) return "数据集不存在";
+  if (!mockRecord(raw)) return "处理参数格式无效";
+  for (const key of ["crop", "background", "smoothing", "peaks", "normalization"]) {
+    const group = raw[key];
+    if (group === undefined) continue;
+    if (!mockRecord(group)) return "处理参数格式无效";
+    for (const [field, value] of Object.entries(group)) {
+      if (["mode", "sensitivity", "method"].includes(field)) continue;
+      if (value === null && ["x_min", "x_max", "prominence", "width"].includes(field)) continue;
+      if (field === "enabled" ? typeof value !== "boolean" : !Number.isFinite(value)) {
+        return `处理参数 ${key}.${field} 的值无效`;
+      }
+    }
+  }
+  const { crop, smoothing: sm, background: bg, peaks, normalization } = raw as Partial<PipelineParams>;
+  if (normalization?.mode !== undefined && !["raw", "max1", "max100"].includes(normalization.mode)) {
+    return "未知的归一化模式";
+  }
+  const curve = fakeLfpCurve(id);
+  if (crop?.enabled) {
+    const lo = crop.x_min ?? curve.x[0];
+    const hi = crop.x_max ?? curve.x[curve.x.length - 1];
+    let first = 0, end = curve.x.length;
+    // 使用生成网格的双精度坐标，避免显示用 Float32 舍入改变裁剪点数。
+    while (first < end && 10 + first * 0.02 < lo) first++;
+    while (end > first && 10 + (end - 1) * 0.02 > hi) end--;
+    if (lo >= hi || end - first < 4) return "裁剪区间内数据点不足 4 个";
+    curve.x = curve.x.slice(first, end);
+    curve.y = curve.y.slice(first, end);
+    curve.pointCount = curve.sourcePointCount = end - first;
+  }
+  if (sm?.method !== undefined && sm.method !== "savgol") return "未知的平滑方法";
+  if (sm?.enabled) {
+    const win = sm.window_length ?? 7, order = sm.polyorder ?? 2;
+    const odd = win % 2 === 0 ? win + 1 : win;
+    if (!Number.isInteger(win) || !Number.isInteger(order) || win < 3 || odd > 501
+        || order < 1 || order >= odd || odd > Math.floor(curve.x.length * 0.1)) {
+      return `平滑窗口或阶数无效，裁剪后共 ${curve.x.length} 点`;
+    }
+  }
+  if (bg?.method !== undefined && !["polynomial", "asls"].includes(bg.method)) return "未知的背景估计方法";
+  if (bg?.enabled) {
+    const { order = 3, smoothness = 1e5, asymmetry = 0.01, iterations = 10 } = bg;
+    if (bg.method === "polynomial") {
+      if (!Number.isInteger(order) || order < 1 || order > 8 || curve.x.length <= order + 1) {
+        return "多项式阶数无效或裁剪后数据点不足";
+      }
+    } else if (smoothness < 100 || smoothness > 1e10 || asymmetry < 0.0001 || asymmetry > 0.5
+        || !Number.isInteger(iterations) || iterations < 1 || iterations > 50) return "背景参数无效";
+    curve.background = fakeBackground(curve);
+  }
+  if (peaks && (peaks.min_distance_deg <= 0 || peaks.min_height_pct < 0 || peaks.min_height_pct > 100
+      || (peaks.width ?? 0) < 0 || (peaks.prominence ?? 0) < 0 || peaks.rel_height < 0
+      || !["low", "medium", "high"].includes(peaks.sensitivity ?? "medium"))) return "寻峰参数无效";
+  return curve;
+}
+
+function mockCommitPreprocessing(items: unknown) {
+  if (!Array.isArray(items) || !items.length) return fail("请选择要保存的谱图");
+  const allowed = {
+    background: { enabled: false, method: "asls", smoothness: 1e5, asymmetry: 0.01, order: 3 },
+    smoothing: { enabled: false, window_length: 7, polyorder: 2 },
+  };
+  const prepared = new Map<number, Record<string, unknown>>();
+  for (const item of items) {
+    if (!mockRecord(item) || Object.keys(item).length !== 2 || typeof item.dataset_id !== "number"
+        || !mockRecord(item.patch) || !Object.keys(item.patch).length || prepared.has(item.dataset_id)) {
+      return fail("对比保存请求格式无效");
+    }
+    const id = item.dataset_id;
+    const current = mockPipelines.get(id) ?? {};
+    const next = { ...current };
+    let changed = false;
+    for (const [group, fields] of Object.entries(item.patch)) {
+      if ((group !== "background" && group !== "smoothing") || !mockRecord(fields)
+          || !Object.keys(fields).length || Object.keys(fields).some((k) => !Object.prototype.hasOwnProperty.call(allowed[group], k))) {
+        return fail("对比保存仅支持背景扣除和平滑面板中的参数");
+      }
+      const previous = current[group] as Record<string, unknown> | undefined;
+      const base = { ...allowed[group], ...previous };
+      changed ||= Object.entries(fields).some(([k, v]) => Reflect.get(base, k) !== v);
+      next[group] = { ...previous, ...fields };
+    }
+    const checked = mockProcessedCurve(id, next);
+    if (typeof checked === "string") return fail(`数据集 ${id} 无法保存，${checked}`);
+    prepared.set(id, changed ? next : current);
+  }
+  for (const [id, pipeline] of prepared) saveMockPipeline(id, pipeline);
+  return ok({ items: Array.from(prepared, ([dataset_id, pipeline]) => ({ dataset_id, pipeline })) });
+}
+
 /** 开发期 mock 的回收站。让「删除 → 出现在回收站 → 恢复 → 消失」这条链
  * 在纯浏览器 `npm run dev` 下也能完整走通,否则回收站 UI 没法验证。 */
 const mockTrash: TrashItem[] = [];
@@ -415,19 +514,13 @@ async function mockCommand(
       return ok(mockCurveCache);
     }
     case "analysis.preview": {
-      if (!mockCurveCache) mockCurveCache = fakeLfpCurve();
-      const pipeline = (payload.pipeline ?? {}) as {
-        peaks?: { sensitivity?: string };
-        smoothing?: { enabled?: boolean };
-        background?: { enabled?: boolean };
-      };
+      const dsId = Number(payload.dataset_id ?? 1);
+      const pipeline = (payload.pipeline === undefined ? {} : payload.pipeline) as Partial<PipelineParams>;
+      const curve = mockProcessedCurve(dsId, pipeline);
+      if (typeof curve === "string") return fail(curve);
       const doAnnotate = payload.annotate === true;
       const restore = payload.restoreAnnotation === true;
-      const dsId = Number(payload.dataset_id ?? 1);
-      let peaks = fakePeaks(
-        mockCurveCache,
-        pipeline.peaks?.sensitivity ?? "medium",
-      );
+      let peaks = fakePeaks(curve, pipeline.peaks?.sensitivity ?? "medium");
       // 与引擎一致:compute_peak_metrics=false 时只给位置/强度,
       // FWHM/Area/边界为 null(拖动预览跳过度量)。
       if (payload.compute_peak_metrics === false) {
@@ -452,11 +545,6 @@ async function mockCommand(
       } else if (restore) {
         peaks = mergeMockLabels(peaks, mockAnnotations.get(dsId));
       }
-      const bgOn = !!pipeline.background?.enabled;
-      // 与引擎一致:只在 background.enabled 时返回 background 数组
-      const curve: CurvePayload = bgOn
-        ? { ...mockCurveCache, background: fakeBackground(mockCurveCache) }
-        : mockCurveCache;
       return ok({
         curve,
         peaks,
@@ -468,17 +556,19 @@ async function mockCommand(
     }
     case "analysis.state": {
       const dsId = Number(payload.dataset_id ?? 1);
-      if (!mockCurveCache) mockCurveCache = fakeLfpCurve(dsId);
+      const pipeline = (mockPipelines.get(dsId) ?? {}) as Partial<PipelineParams>;
+      const curve = mockProcessedCurve(dsId, pipeline);
+      if (typeof curve === "string") return fail(curve);
       const stored = mockAnnotations.get(dsId);
-      let peaks = fakePeaks(mockCurveCache, "medium");
+      let peaks = fakePeaks(curve, pipeline.peaks?.sensitivity ?? "medium");
       if (stored) peaks = mergeMockLabels(peaks, stored);
       return ok({
         analysisId: 1,
-        pipeline: mockPipelines.get(dsId) ?? {},
-        curve: mockCurveCache,
+        pipeline,
+        curve,
         peaks,
         peaksStored: mockStoredPeaks.has(dsId),
-        smoothingAffectsMetrics: false,
+        smoothingAffectsMetrics: !!pipeline.smoothing?.enabled,
         warnings: [],
         annotation: stored ?? null,
         pipelineHash: hashPipeline(mockPipelines.get(dsId) ?? {}),
@@ -560,10 +650,15 @@ async function mockCommand(
         annotation: saved,
       });
     }
+    case "analysis.commit_preprocessing":
+      return mockCommitPreprocessing(payload.items);
+    case "processing.commit":
     case "analysis.commit": {
-      const next = (payload.pipeline ?? {}) as Record<string, unknown>;
-      // 与引擎一致:参数变化的 commit 删 peaks 行(annotation 保留)
-      saveMockPipeline(Number(payload.dataset_id ?? 1), next);
+      const next = payload.pipeline as Record<string, unknown>;
+      const id = Number(payload.dataset_id);
+      const checked = mockProcessedCurve(id, next);
+      if (typeof checked === "string") return fail(checked);
+      saveMockPipeline(id, next);
       return ok({ analysisId: 1 });
     }
     case "profiles.list":
@@ -767,7 +862,11 @@ async function mockCommand(
         (x) => x.id === Number(payload.preset_id),
       );
       if (!preset) return fail("Preset 不存在");
-      const ids = (payload.dataset_ids as number[]) ?? [];
+      const ids = [...new Set((payload.dataset_ids as number[]) ?? [])];
+      for (const id of ids) {
+        const checked = mockProcessedCurve(id, preset.pipeline);
+        if (typeof checked === "string") return fail(`数据集 ${id} 无法应用预设，${checked}`);
+      }
       for (const id of ids) saveMockPipeline(id, preset.pipeline);
       return ok({ applied: ids.length });
     }
@@ -1284,7 +1383,7 @@ async function mockCommand(
         path: String(payload.path ?? "mock_backup.xrdpkg"),
         manifest: {
           formatVersion: 1,
-          appVersion: "0.6.0",
+          appVersion: "0.6.1",
           scope: "library",
           exportedAt: new Date().toISOString(),
           includeTrash: false,

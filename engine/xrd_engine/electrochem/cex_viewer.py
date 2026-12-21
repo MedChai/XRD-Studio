@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 import os
@@ -89,6 +90,7 @@ GITT_EXPORT_COLUMNS = [
     "D_Li_cm2_s", "log10_D", "D_Li_two_point_cm2_s",
     "IR_on_mV", "IR_off_mV", "R_IR_ohm", "overpotential_mV", "tail_drift_mV_h",
     "geometry_mode", "L_char_cm", "mass_mg", "mass_source", "method", "fit_skip_s", "algorithm",
+    "fit_id", "capacity_axis_unit", "capacity_axis_value",
 ]
 
 
@@ -477,6 +479,13 @@ class CexViewer:
                        WHERE id = ?""",
                     (verified.mass_mg, doc.digest, cell_id),
                 )
+                if old_digest != doc.digest:
+                    # Keep historical parameters/results intact, including the old source hash.
+                    conn.execute(
+                        """UPDATE ec_analyses SET is_active = 0, dirty = 1, sync_rev = sync_rev + 1
+                           WHERE cell_id = ? AND kind = 'gitt' AND is_active = 1""",
+                        (cell_id,),
+                    )
             else:
                 resolved_src = doc.source.resolve()
                 for wroot in conn.execute("SELECT id, path FROM ec_watch_roots").fetchall():
@@ -683,29 +692,86 @@ class CexViewer:
         )
         return int(row["id"]) if row is not None else None
 
+    @staticmethod
+    def _gitt_params(result: dict) -> dict:
+        return {
+            "settings": result["settings"],
+            "segments": [s["id"] for s in result["segments"]],
+            "stepSpans": [s["stepSpan"] for s in result["segments"]],
+            "massOverrideMg": result["massMg"] if result["massSource"] == "manual" else None,
+            "massMg": result["massMg"],
+            "massSource": result["massSource"],
+            "algorithm": result["algorithm"],
+            "sha256": result["sha256"],
+        }
+
+    @staticmethod
+    def _gitt_fit_id(result: dict) -> str:
+        # Bind the displayed pulses as well as the applied inputs to the export.
+        body = {k: v for k, v in result.items() if k != "fitId"}
+        return hashlib.sha256(json.dumps(body, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+    def _remember_gitt(self, doc: Document, result: dict, params: dict, key: str | None = None) -> None:
+        if key is None:
+            key = GittSettings.read(params["settings"]).stable_hash(params["massOverrideMg"], params["segments"])
+        self.gitt_cache[doc.digest, key] = result
+        self.gitt_cache.move_to_end((doc.digest, key))
+        if len(self.gitt_cache) > 32:
+            self.gitt_cache.popitem(last=False)
+        self.gitt_last[doc.id] = (params, result["fitId"], result)
+
     def _load_saved_gitt(self, doc: Document) -> dict | None:
         cell_id = self._linked_cell_id(doc)
         if cell_id is None:
             return None
         row = self.db.query_one(
-            """SELECT params_json, result_json, updated_at
-               FROM ec_analyses
-               WHERE cell_id = ? AND kind = 'gitt' AND is_active = 1
-               ORDER BY id DESC LIMIT 1""",
+            """SELECT params_json, params_hash, result_json, updated_at, is_active
+               FROM ec_analyses WHERE cell_id = ? AND kind = 'gitt'
+               ORDER BY is_active DESC, id DESC LIMIT 1""",
             (cell_id,),
         )
         if row is None:
             return None
         try:
-            params = json.loads(row["params_json"]) if row["params_json"] else {}
-            result = json.loads(row["result_json"]) if row["result_json"] else None
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(result, dict):
-            return None
+            params = json.loads(row["params_json"] or "{}")
+            if not isinstance(params, dict):
+                raise ValueError("GITT 参数格式无效")
+            settings = GittSettings.read(params.get("settings"))
+            override = self._parse_mass_override(params.get("massOverrideMg"))
+        except (ValueError, TypeError, OverflowError):
+            return {
+                "params": {"settings": GittSettings().to_dict()},
+                "result": None,
+                "staleReason": "旧版 GITT 参数无法读取，已恢复默认设置，请核对参数和拟合结果。",
+                "updatedAt": row["updated_at"],
+                "cellId": cell_id,
+            }
+        file_mass = doc.info.get("massMg")
+        expected_mass = override if override is not None else file_mass
+        expected_source = "manual" if override is not None else ("cex" if file_mass else "missing")
+        try:
+            result = json.loads(row["result_json"] or "null")
+            valid = (
+                row["is_active"] and isinstance(result, dict) and result.get("segments")
+                and params.get("sha256") == doc.digest and params.get("algorithm") == GITT_ALGORITHM
+                and params.get("massSource") == expected_source and params.get("massMg") == expected_mass
+                and params["settings"] == settings.to_dict() and params == self._gitt_params(result)
+                and row["params_hash"] == result.get("fitId") == self._gitt_fit_id(result)
+            )
+        except (ValueError, TypeError, KeyError):
+            valid = False
+        if not valid:
+            # Only return typed fit inputs. Legacy metadata must never fill a new snapshot.
+            segments = params.get("segments")
+            params = {
+                "settings": settings.to_dict(),
+                "massOverrideMg": override,
+                "segments": segments if isinstance(segments, list) and all(isinstance(s, str) for s in segments) else None,
+            }
         return {
             "params": params,
-            "result": result,
+            "result": result if valid else None,
+            "staleReason": None if valid else "已存 GITT 结果缺少有效指纹，或文件、质量、算法已变化。仅恢复参数，请复核重新拟合的结果。",
             "updatedAt": row["updated_at"],
             "cellId": cell_id,
         }
@@ -714,27 +780,20 @@ class CexViewer:
         params_text = json.dumps(params, ensure_ascii=False, allow_nan=False)
         result_text = json.dumps(result, ensure_ascii=False, allow_nan=False)
         with self.db.transaction() as conn:
-            existing = conn.execute(
-                """SELECT id FROM ec_analyses
+            conn.execute(
+                """UPDATE ec_analyses SET is_active = 0, dirty = 1, sync_rev = sync_rev + 1
                    WHERE cell_id = ? AND kind = 'gitt' AND is_active = 1
-                   ORDER BY id DESC LIMIT 1""",
-                (cell_id,),
-            ).fetchone()
-            if existing is not None:
-                conn.execute(
-                    """UPDATE ec_analyses
-                       SET params_json = ?, params_hash = ?, result_json = ?,
-                           updated_at = datetime('now'), dirty = 1, sync_rev = sync_rev + 1
-                       WHERE id = ?""",
-                    (params_text, params_hash, result_text, existing["id"]),
-                )
-            else:
-                conn.execute(
-                    """INSERT INTO ec_analyses
-                       (uuid, cell_id, kind, params_json, params_hash, result_json, is_active, dirty, sync_rev)
-                       VALUES (?, ?, 'gitt', ?, ?, ?, 1, 1, 1)""",
-                    (str(uuid4()), cell_id, params_text, params_hash, result_text),
-                )
+                     AND (params_hash <> ? OR params_json <> ? OR result_json <> ?)""",
+                (cell_id, params_hash, params_text, result_text),
+            )
+            conn.execute(
+                """INSERT INTO ec_analyses
+                   (uuid, cell_id, kind, params_json, params_hash, result_json, is_active, dirty, sync_rev)
+                   SELECT ?, ?, 'gitt', ?, ?, ?, 1, 1, 1 WHERE NOT EXISTS (
+                       SELECT 1 FROM ec_analyses WHERE cell_id = ? AND kind = 'gitt' AND is_active = 1
+                   )""",
+                (str(uuid4()), cell_id, params_text, params_hash, result_text, cell_id),
+            )
 
     @staticmethod
     def _parse_mass_override(raw) -> float | None:
@@ -835,16 +894,25 @@ class CexViewer:
 
     def gitt_detect(self, p: dict) -> dict:
         doc = self._document(p.get("id"))
-        settings = GittSettings.read(p.get("settings"))
+        saved = self._load_saved_gitt(doc)
+        settings = GittSettings.read(p.get("settings", saved["params"]["settings"] if saved else None))
         file = self._file(doc)
         hint = self._protocol_analysis(doc, file)
         result = detect_gitt(file, settings, protocol_hint=hint)
-        cell_id = self._linked_cell_id(doc)
+        if saved and saved["result"]:
+            fitted = saved["result"]
+            spans = {s["id"]: s["stepSpan"] for s in result["segments"]}
+            if (any(spans.get(s["id"]) != s["stepSpan"] for s in fitted["segments"])
+                    or (fitted["massSource"] != "manual" and fitted["massMg"] != file.mass_mg)):
+                saved.update(result=None, staleReason="GITT 工步范围或质量已变化，请复核重新拟合的结果。")
+            else:
+                self._remember_gitt(doc, fitted, saved["params"])
+                saved["result"] = {**fitted, "saved": True, "canSave": True}
         return {
             **result,
             "sha256": doc.digest,
-            "canSave": cell_id is not None,
-            "saved": self._load_saved_gitt(doc),
+            "canSave": saved is not None or self._linked_cell_id(doc) is not None,
+            "saved": saved,
         }
 
     def gitt_fit(self, p: dict) -> dict:
@@ -860,33 +928,25 @@ class CexViewer:
         params_hash = settings.stable_hash(mass_override, segment_ids)
         cache_key = (doc.digest, params_hash)
         fitted = self.gitt_cache.get(cache_key)
-        if fitted is not None:
-            self.gitt_cache.move_to_end(cache_key)
-        else:
+        if fitted is None or (mass_override is None and fitted["massMg"] != doc.info.get("massMg")):
             fitted = fit_gitt(
                 self._file(doc),
                 settings,
                 segment_ids=segment_ids,
                 mass_override_mg=mass_override,
             )
-            self.gitt_cache[cache_key] = fitted
-            if len(self.gitt_cache) > 32:
-                self.gitt_cache.popitem(last=False)
+            fitted = {**fitted, "sha256": doc.digest}
+            fitted["fitId"] = self._gitt_fit_id(fitted)
 
-        params_record = {
-            "settings": settings.to_dict(),
-            "segments": segment_ids,
-            "massOverrideMg": mass_override,
-        }
-        self.gitt_last[doc.id] = (params_record, params_hash, fitted)
+        params_record = self._gitt_params(fitted)
+        self._remember_gitt(doc, fitted, params_record, params_hash)
         cell_id = self._linked_cell_id(doc)
         saved = False
         if cell_id is not None and p.get("save", True) is not False:
-            self._save_gitt(cell_id, params_record, params_hash, fitted)
+            self._save_gitt(cell_id, params_record, fitted["fitId"], fitted)
             saved = True
         return {
             **fitted,
-            "sha256": doc.digest,
             "saved": saved,
             "canSave": cell_id is not None,
         }
@@ -915,14 +975,24 @@ class CexViewer:
             seg_ids = src.get("segments")
             if seg_ids is not None and (not isinstance(seg_ids, list) or not all(isinstance(x, str) for x in seg_ids)):
                 raise CexError("导出的 GITT 半周段参数无效")
-            fitted = fit_gitt(
-                self._file(doc),
-                settings,
-                segment_ids=list(dict.fromkeys(seg_ids)) if seg_ids else None,
-                mass_override_mg=mass_override,
+            last = self.gitt_last.get(doc.id)
+            fitted = last[2] if last and last[1] == src.get("fitId") else self.gitt_cache.get(
+                (doc.digest, settings.stable_hash(mass_override, seg_ids))
             )
+            if (not fitted or fitted["fitId"] != src.get("fitId")
+                    or fitted["sha256"] != doc.digest or src.get("sha256") != doc.digest
+                    or fitted["settings"] != settings.to_dict()
+                    or self._gitt_params(fitted)["massOverrideMg"] != mass_override
+                    or [s["id"] for s in fitted["segments"]] != seg_ids
+                    or (mass_override is None and fitted["massMg"] != doc.info.get("massMg"))):
+                raise CexError("GITT 拟合快照已失效或参数不一致，请重新拟合后再导出")
             label = str(src.get("displayName") or doc.info["name"])
             prepared.append((doc, label, fitted))
+
+        specific = all(f["massMg"] is not None and f["massMg"] > 0 for _, _, f in prepared)
+        unit = "mAh/g" if specific else "mAh"
+        if p.get("capacityUnit", unit) != unit:
+            raise CexError("GITT 容量轴单位与拟合结果不一致，请重新拟合后再导出")
 
         def rows():
             for doc, label, fitted in prepared:
@@ -944,6 +1014,7 @@ class CexViewer:
                             pulse["tailDriftMvH"],
                             settings.geometry_mode, fitted["lCharCm"], fitted["massMg"],
                             fitted["massSource"], settings.method, settings.fit_skip_s, GITT_ALGORITHM,
+                            fitted["fitId"], unit, pulse["cumSpecificCapacity" if specific else "cumCapacityMah"],
                         ]
 
         try:
@@ -1158,7 +1229,7 @@ class CexViewer:
                 _scalar_series(file, indices, CYCLE_COLUMNS[charge], "充电", 0, preview=preview),
                 _scalar_series(file, indices, CYCLE_COLUMNS[discharge], "放电", 0, preview=preview),
                 _scalar_series(file, indices, CYCLE_COLUMNS["efficiency"], "库仑效率", 1, preview=preview),
-                retention_series,
+                *([retention_series] if retention_info["baseCapacity"] is not None else []),
             ],
             "retention": retention_info,
         }
@@ -1256,12 +1327,11 @@ class CexViewer:
                 total, auto_base, auto_reason, source.get("baseCycle"), name=doc.info["name"],
             )
 
-            base_idx = base_cycle - 1 if base_cycle is not None else 0
-            x_offset = base_idx if align_from_base else 0
-
-            filtered_indices = [idx for idx in indices if (not align_from_base or idx >= base_idx)]
+            base_idx = base_cycle - 1 if base_cycle is not None else None
+            x_offset = base_idx if align_from_base and base_idx is not None else 0
+            filtered_indices = [idx for idx in indices if idx >= x_offset]
             if not filtered_indices:
-                filtered_indices = indices
+                base_reason = f"所选圈均早于正式基准 C{base_cycle}，对齐后无可绘制的循环。{base_reason}"
 
             summary = summarize_cycling_metrics(
                 file,
@@ -1279,7 +1349,8 @@ class CexViewer:
                 vals = np.fromiter(
                     (
                         (v / base_ret_cap * 100.0)
-                        if (valid_base and idx >= base_idx and (v := file.value(ret_col, idx)) is not None and v > 0)
+                        if (valid_base and base_idx is not None and idx >= base_idx
+                            and (v := file.value(ret_col, idx)) is not None and v > 0)
                         else np.nan
                         for idx in filtered_indices
                     ),
@@ -1660,18 +1731,22 @@ def resolve_base_cycle(
 
 def summarize_cycling_metrics(
     file: CexFile,
-    indices: list[int],
+    indices: list[int] | range,
     *,
     base_cycle: int | None,
     auto_base: int | None,
     base_reason: str,
+    discharge_key: str | None = None,
+    preview: bool = False,
 ) -> dict:
-    """Shared cycling summary logic for both cex.compare(cycling) and ec.overview_batch."""
+    """Measured first/last cycles exist independently of the formal cycling baseline."""
     total = file.counts["cycles"]
-    base_idx = base_cycle - 1 if base_cycle is not None else 0
+    base_idx = base_cycle - 1 if base_cycle is not None and 1 <= base_cycle <= total else None
     has_mass = file.mass_mg is not None and file.mass_mg > 0
-    ret_col = CYCLE_COLUMNS["sqDischarge" if has_mass else "qDischarge"]
-    base_ret_cap = file.value(ret_col, base_idx) if 0 <= base_idx < total else None
+    specific = discharge_key == "sqDischarge" if discharge_key else has_mass
+    base_sq = file.value(CYCLE_COLUMNS["sqDischarge"], base_idx) if has_mass and base_idx is not None else None
+    base_q = file.value(CYCLE_COLUMNS["qDischarge"], base_idx) if base_idx is not None else None
+    base_ret_cap = base_sq if specific else base_q
     valid_base = base_ret_cap is not None and base_ret_cap > 0
 
     end_cycle = None
@@ -1680,13 +1755,13 @@ def summarize_cycling_metrics(
     retention_val = None
     for idx in reversed(indices):
         q_val = file.value(CYCLE_COLUMNS["qDischarge"], idx)
-        sq_val = file.value(CYCLE_COLUMNS["sqDischarge"], idx)
-        val_for_ret = sq_val if has_mass else q_val
+        sq_val = file.value(CYCLE_COLUMNS["sqDischarge"], idx) if has_mass else None
+        val_for_ret = sq_val if specific else q_val
         if val_for_ret is not None and val_for_ret > 0:
             end_cycle = idx + 1
             end_q = q_val
             end_sq = sq_val
-            if valid_base and idx >= base_idx:
+            if valid_base and base_idx is not None and idx >= base_idx:
                 retention_val = val_for_ret / base_ret_cap * 100.0
             break
 
@@ -1695,10 +1770,8 @@ def summarize_cycling_metrics(
         if idx >= base_idx
         and (v := file.value(CYCLE_COLUMNS["efficiency"], idx)) is not None
         and 0 < v <= 200
-    ]
+    ] if base_idx is not None and not preview else []
     ice = file.value(CYCLE_COLUMNS["efficiency"], 0) if total > 0 else None
-    base_sq = file.value(CYCLE_COLUMNS["sqDischarge"], base_idx) if 0 <= base_idx < total else None
-    base_q = file.value(CYCLE_COLUMNS["qDischarge"], base_idx) if 0 <= base_idx < total else None
 
     return {
         "hasMass": has_mass,
@@ -1735,9 +1808,13 @@ def _cycle_retention(
 ) -> tuple[dict, dict]:
     column = CYCLE_COLUMNS[discharge_key]
     unit = "mAh/g" if kind == "specificCycles" else "mAh"
-    base_idx = base_cycle - 1 if base_cycle is not None else None
-    base_cap = file.value(column, base_idx) if base_idx is not None else None
-    valid_base = base_cap is not None and base_cap > 0
+    summary = summarize_cycling_metrics(
+        file, indices, base_cycle=base_cycle, auto_base=auto_base_cycle,
+        base_reason=reason, discharge_key=discharge_key, preview=preview,
+    )
+    base_idx = summary["baseIdx"]
+    base_cap = summary["baseRetCap"]
+    valid_base = summary["validBase"]
 
     def retention_at(idx: int) -> float | None:
         if not valid_base or base_idx is None or idx < base_idx:
@@ -1759,29 +1836,18 @@ def _cycle_retention(
             positions, values, "容量保持率", 1, dashed=True, filter_nan_for_downsample=True,
         )
 
-    end_cycle = None
-    end_cap = None
-    retention_value = None
-    if valid_base and base_idx is not None and indices.stop > indices.start:
-        lower = max(indices.start, base_idx)
-        for idx in range(indices.stop - 1, lower - 1, -1):
-            cap = file.value(column, idx)
-            if cap is not None and cap > 0:
-                end_cycle = idx + 1
-                end_cap = cap
-                retention_value = cap / base_cap * 100.0
-                break
-
     skipped = len(activation_cycles) if activation_cycles is not None else (max(0, base_cycle - 1) if base_cycle is not None else 0)
     info = {
         "autoBaseCycle": auto_base_cycle,
         "baseCycle": base_cycle,
         "isAuto": is_auto,
         "reason": reason,
-        "endCycle": end_cycle,
-        "baseCapacity": base_cap if valid_base else None,
-        "endCapacity": end_cap,
-        "value": retention_value,
+        "ice": summary["ice"],
+        "meanEfficiency": summary["meanEfficiency"],
+        "endCycle": summary["endCycle"],
+        "baseCapacity": base_cap,
+        "endCapacity": summary["endSqDischarge" if discharge_key == "sqDischarge" else "endQDischarge"],
+        "value": summary["retention"],
         "unit": unit,
         "skippedCycles": skipped,
     }

@@ -449,6 +449,7 @@ interface AnalysisState {
   smoothingAffectsMetrics: boolean;
   /** preview 状态机(§10.3):idle → previewing → committing */
   status: "idle" | "previewing" | "committing" | "unsaved";
+  editError: string | null;
   /** Undo/Redo 有界快照栈(§10.5),仅参数类操作 */
   undoStack: PipelineParams[];
   redoStack: PipelineParams[];
@@ -477,6 +478,7 @@ interface AnalysisState {
   _lastUndoAt: number;
 
   flushEdits: () => Promise<boolean>;
+  discardFailedEdit: () => Promise<void>;
   loadDataset: (datasetId: number) => Promise<void>;
   /** 清空当前曲线与峰(数据集被删除时用) */
   clearDataset: () => void;
@@ -534,31 +536,91 @@ function syncPlotDomain(curve: CurvePayload): void {
   }
 }
 
-// Each queued edit belongs to its dataset even while another spectrum is loading.
-const pendingEdits = new Map<number, PipelineParams>();
+// 草稿按谱隔离。失败后保留供用户修改，切谱、检测、导出等收尾入口均不能重试坏草稿。
+interface Draft {
+  pipeline: PipelineParams;
+  error?: string;
+  quickPreview?: Promise<void>;
+}
+const pendingEdits = new Map<number, Draft>();
 const saving = new Map<number, Promise<boolean>>();
+
+function showEditError(id: number, draft: Draft, message: string) {
+  if (pendingEdits.get(id) !== draft) return;
+  draft.error = message;
+  const state = useAnalysisStore.getState();
+  if (state.loadedDatasetId === id && state.pipeline === draft.pipeline) {
+    if (state._commitTimer != null) window.clearTimeout(state._commitTimer);
+    useAnalysisStore.setState({ status: "unsaved", editError: message, _commitTimer: null });
+  }
+  useUiStore.getState().showToast("error", message);
+}
+
+async function previewDraft(id: number, draft: Draft, full: boolean) {
+  try {
+    const r = await engineCommand<PreviewResult>("analysis.preview", {
+      dataset_id: id, pipeline: draft.pipeline, max_points: DISPLAY_MAX_POINTS,
+      annotate: false, restoreAnnotation: true, compute_peak_metrics: full,
+    });
+    if (pendingEdits.get(id) !== draft) return;
+    if (!r.ok) return showEditError(id, draft, r.error);
+    const state = useAnalysisStore.getState();
+    if (state.loadedDatasetId !== id || state.pipeline !== draft.pipeline) return;
+    useAnalysisStore.setState({
+      curve: r.data.curve,
+      peaks: r.data.peaks,
+      smoothingAffectsMetrics: r.data.smoothingAffectsMetrics,
+      annotationStale: isAnnotationStale(r.data.pipelineHash, state.annotation),
+    });
+    syncPlotDomain(r.data.curve);
+  } catch (error) {
+    showEditError(id, draft, String(error));
+  }
+}
+
+async function saveDraft(id: number, draft: Draft): Promise<boolean> {
+  const state = useAnalysisStore.getState();
+  if (state.loadedDatasetId === id && state.pipeline === draft.pipeline) {
+    if (state._previewTimer != null) window.clearTimeout(state._previewTimer);
+    if (state._commitTimer != null) window.clearTimeout(state._commitTimer);
+    useAnalysisStore.setState({ status: "committing", _previewTimer: null, _commitTimer: null });
+  }
+  // 立即切谱也必须等轻量预览完成，再补全 FWHM/Area 后才允许提交。
+  if (draft.quickPreview) await draft.quickPreview;
+  if (draft.error || pendingEdits.get(id) !== draft) return false;
+  await previewDraft(id, draft, true);
+  if (draft.error || pendingEdits.get(id) !== draft) return false;
+  try {
+    const r = await engineCommand("analysis.commit", { dataset_id: id, pipeline: draft.pipeline });
+    if (!r.ok) {
+      showEditError(id, draft, r.error);
+      return false;
+    }
+    if (pendingEdits.get(id) !== draft) return false;
+    pendingEdits.delete(id);
+    const current = useAnalysisStore.getState();
+    if (current.loadedDatasetId === id && current.pipeline === draft.pipeline) {
+      useAnalysisStore.setState({ status: "idle", editError: null });
+    }
+    return true;
+  } catch (error) {
+    showEditError(id, draft, String(error));
+    return false;
+  }
+}
 
 async function flushDatasetEdits(id: number | null): Promise<boolean> {
   if (id == null) return true;
+  const draft = pendingEdits.get(id);
+  if (!draft || draft.error) return !draft;
   const active = saving.get(id);
-  if (active && !await active) return false;
-  if (saving.has(id)) return flushDatasetEdits(id);
-  const pipeline = pendingEdits.get(id);
-  if (!pipeline) return true;
-  const write = engineCommand("analysis.commit", { dataset_id: id, pipeline })
-    .then((r) => {
-      if (!r.ok) {
-        useUiStore.getState().showToast("error", r.error);
-        return false;
-      }
-      if (pendingEdits.get(id) === pipeline) pendingEdits.delete(id);
-      return true;
-    })
-    .catch((error: unknown) => {
-      useUiStore.getState().showToast("error", String(error));
-      return false;
-    })
-    .finally(() => saving.delete(id));
+  if (active) {
+    const saved = await active;
+    if (!pendingEdits.has(id)) return saved;
+    if (pendingEdits.get(id) !== draft) return false;
+    return flushDatasetEdits(id);
+  }
+  const write = saveDraft(id, draft).finally(() => saving.delete(id));
   saving.set(id, write);
   return write;
 }
@@ -568,6 +630,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
   curve: null,
   peaks: [],
   smoothingAffectsMetrics: false,
+  editError: null,
   status: "idle",
   undoStack: [],
   redoStack: [],
@@ -584,6 +647,13 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
 
   flushEdits: () => flushDatasetEdits(get().loadedDatasetId),
 
+  discardFailedEdit: async () => {
+    const id = get().loadedDatasetId;
+    if (id == null || !get().editError) return;
+    pendingEdits.delete(id);
+    await get().loadDataset(id);
+  },
+
   loadDataset: async (datasetId) => {
     const previousId = get().loadedDatasetId;
     const previousSave = flushDatasetEdits(previousId);
@@ -597,6 +667,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
       _commitTimer: null,
       _previewTimer: null,
       loadedDatasetId: datasetId,
+      editError: null,
       _lastUndoAt: 0,
       curve: null,
       peaks: [],
@@ -611,11 +682,10 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
 
     await previousSave;
     if (seq !== get()._previewSeq) return;
-    if (!await flushDatasetEdits(datasetId)) {
-      if (seq === get()._previewSeq) set({ status: "unsaved" });
-      return;
-    }
+    // 重新打开失败的谱时仍从库恢复曲线与人工峰，并把坏草稿留在参数面板供修改。
+    if (saving.has(datasetId)) await saving.get(datasetId);
     if (seq !== get()._previewSeq) return;
+    const draft = pendingEdits.get(datasetId);
     // 先取原始曲线,让数据集切换在几十到几百毫秒内有可见反馈;
     // analysis.state 随后恢复该数据集自己的 pipeline 与正式峰结果。
     const r = await engineCommand<CurvePayload>("datasets.curve", {
@@ -624,7 +694,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     });
     if (seq !== get()._previewSeq) return;
     if (!r.ok) {
-      set({ status: "idle" });
+      set({ status: "unsaved", editError: r.error });
       useUiStore.getState().showToast("error", r.error);
       return;
     }
@@ -639,7 +709,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     });
     if (seq !== get()._previewSeq) return;
     if (!state.ok) {
-      set({ status: "idle" });
+      set({ status: "unsaved", editError: state.error });
       useUiStore.getState().showToast("error", state.error);
       return;
     }
@@ -647,16 +717,18 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     // 打开图只读库(annotation_json + peaks 表),零精修 —— 亚秒见标签。
     const annotation = state.data.annotation ?? null;
     const stale = isAnnotationStale(state.data.pipelineHash, annotation);
+    const savedPipeline = mergePipeline(state.data.pipeline);
     set({
-      pipeline: mergePipeline(state.data.pipeline),
+      pipeline: draft?.pipeline ?? savedPipeline,
       curve: state.data.curve,
       peaks: state.data.peaks,
       peaksDirty: !state.data.peaksStored,
       smoothingAffectsMetrics: state.data.smoothingAffectsMetrics,
       annotation,
       annotationStale: stale,
-      status: "idle",
-      undoStack: [],
+      status: draft ? "unsaved" : "idle",
+      editError: draft?.error ?? null,
+      undoStack: draft ? [savedPipeline] : [],
       redoStack: [],
     });
     syncPlotDomain(state.data.curve);
@@ -670,10 +742,12 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     // commit 定时器还会对已删 dataset 发保存请求。
     if (s._commitTimer) window.clearTimeout(s._commitTimer);
     if (s._previewTimer) window.clearTimeout(s._previewTimer);
+    if (s.loadedDatasetId != null) pendingEdits.delete(s.loadedDatasetId);
     set({
       curve: null,
       peaks: [],
       loadedDatasetId: null,
+      editError: null,
       peaksDirty: false,
       annotation: null,
       annotationStale: false,
@@ -698,7 +772,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     // 参数快照:await 期间用户可能切到别的数据集,不能把切走后的
     // get().pipeline(已经是新数据集的参数)commit 到旧数据集头上
     const pipeline = get().pipeline;
-    pendingEdits.set(dsId, pipeline);
+    if (get().editError) return;
     set({ detecting: true });
     try {
       // Detect Peaks 是「固化」动作:先把当前参数落库(commit),再让
@@ -745,7 +819,8 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     const s = get();
     const next = { ...clone(s.pipeline), ...patch };
     const dsId = s.loadedDatasetId;
-    if (dsId != null) pendingEdits.set(dsId, next);
+    const draft: Draft = { pipeline: next };
+    if (dsId != null) pendingEdits.set(dsId, draft);
     // Undo 帧合并(400ms):同一次拖动产生的连续 patch 只压一帧。
     // 首帧总是入栈(_lastUndoAt=0),之后窗口内的 patch 不再入栈 ——
     // 一次 Ctrl+Z 就能回到这次拖动开始前的状态。
@@ -753,6 +828,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     const coalesce = now - s._lastUndoAt < 400;
     set((st) => ({
       pipeline: next,
+      editError: null,
       // 无数据集时不置 previewing —— 后面没有通路会把它拉回 idle,
       // StatusBar 会永久卡在"计算中"(undo 栈仍记录,切换数据集前的
       // 参数编辑是合法操作,只是无处可算)
@@ -771,78 +847,16 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     if (s._previewTimer) window.clearTimeout(s._previewTimer);
     const seq = ++get()._previewSeq;
 
-    // 引擎类参数:节流发送,乱序丢弃。拖动中 compute_peak_metrics=false
-    // —— 跳过 FWHM/Area(它们是拖动延迟的主要来源之一),只保曲线跟手;
-    // commit 前的收尾 preview 再传 true 把度量补全。
-    if (dsId != null) {
-      const previewTimer = window.setTimeout(async () => {
-        if (seq !== get()._previewSeq) return; // cancel 语义
-        const r = await engineCommand<PreviewResult>("analysis.preview", {
-          dataset_id: dsId,
-          pipeline: get().pipeline,
-          max_points: DISPLAY_MAX_POINTS,
-          annotate: false,
-          // 标注不重算,但把 annotation_json 的 labels 快照按位置合回
-          // —— 拖滑块时图上的晶面标签不消失(查库合并,亚毫秒)。
-          restoreAnnotation: true,
-          compute_peak_metrics: false,
-        });
-        if (seq !== get()._previewSeq) return;
-        if (r.ok) {
-          set({
-            curve: r.data.curve,
-            peaks: r.data.peaks,
-            smoothingAffectsMetrics: r.data.smoothingAffectsMetrics,
-            annotationStale: isAnnotationStale(
-              r.data.pipelineHash,
-              get().annotation,
-            ),
-          });
-          syncPlotDomain(r.data.curve);
-        } else {
-          set({ status: "idle" });
-          useUiStore.getState().showToast("error", r.error);
-        }
-      }, 30);
-      set({ _previewTimer: previewTimer });
-    }
-
+    if (dsId == null) return;
     set({
-      _commitTimer: window.setTimeout(async () => {
-        if (dsId != null) {
-          set({ status: "committing" });
-          // 收尾 preview:把拖动中跳过的 FWHM/Area 补回来,再落库。
-          // 不补的话峰表会在拖动后一直显示 "—",直到下次「检测峰」。
-          const commitSeq = seq;
-          const fin = await engineCommand<PreviewResult>("analysis.preview", {
-            dataset_id: dsId,
-            pipeline: next,
-            max_points: DISPLAY_MAX_POINTS,
-            annotate: false,
-            restoreAnnotation: true,
-            compute_peak_metrics: true,
-          });
-          if (commitSeq === get()._previewSeq) {
-            if (fin.ok) {
-              set({
-                curve: fin.data.curve,
-                peaks: fin.data.peaks,
-                smoothingAffectsMetrics: fin.data.smoothingAffectsMetrics,
-              });
-            } else {
-              // 收尾失败不能静默:峰表会停在 compute_peak_metrics=false
-              // 的空 FWHM/Area,而状态显示"已保存"
-              useUiStore.getState().showToast("error", fin.error);
-            }
-          }
-          if (commitSeq !== get()._previewSeq) return;
-          const saved = await flushDatasetEdits(dsId);
-          // 只有这轮 seq 还没被新 patch 顶掉才收状态;否则新一轮 preview
-          // 在途,状态归它管 —— 无条件置 idle 会让"拖动中 commit"显示假"已保存"
-          if (commitSeq === get()._previewSeq) {
-            set({ status: saved ? "idle" : "unsaved" });
-          }
-        }
+      _previewTimer: window.setTimeout(() => {
+        if (seq !== get()._previewSeq || pendingEdits.get(dsId) !== draft) return;
+        draft.quickPreview = previewDraft(dsId, draft, false);
+        return draft.quickPreview;
+      }, 30),
+      _commitTimer: window.setTimeout(() => {
+        if (seq !== get()._previewSeq || pendingEdits.get(dsId) !== draft) return;
+        return flushDatasetEdits(dsId);
       }, 300),
     });
   },
@@ -851,13 +865,15 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     const s = get();
     const prev = s.undoStack[s.undoStack.length - 1];
     if (!prev) return;
-    if (s.loadedDatasetId != null) pendingEdits.set(s.loadedDatasetId, prev);
+    if (s.loadedDatasetId != null) pendingEdits.set(s.loadedDatasetId, { pipeline: prev });
     // 拖完 300ms 内按 Ctrl+Z:旧 commit/preview 定时器必须清掉,否则它们会用
     // get().pipeline 再跑一次(值可能已变对,但多一次写库与状态抖动)。
     if (s._commitTimer) window.clearTimeout(s._commitTimer);
     if (s._previewTimer) window.clearTimeout(s._previewTimer);
     set((st) => ({
       pipeline: prev,
+      editError: null,
+      _previewSeq: st._previewSeq + 1,
       undoStack: st.undoStack.slice(0, -1),
       redoStack: [...st.redoStack, st.pipeline],
       peaksDirty: true,
@@ -868,49 +884,20 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
       // undo 后立即再调参应开新帧,不与刚结束的拖动窗口合并
       _lastUndoAt: 0,
     }));
-    if (s.loadedDatasetId != null) {
-      // Undo 复用 preview→commit 通路(§10.5),不走旁门。
-      // **必须同样递增 _previewSeq**:否则「拖滑块后立刻 Ctrl+Z」时,
-      // 先前排队的那次 preview 会在本次之后返回并覆盖 curve/peaks,
-      // 把曲线退回旧参数的结果。
-      const seq = ++get()._previewSeq;
-      void engineCommand<PreviewResult>("analysis.preview", {
-        dataset_id: s.loadedDatasetId,
-        pipeline: prev,
-        max_points: DISPLAY_MAX_POINTS,
-        annotate: false,
-        restoreAnnotation: true,
-      }).then((r) => {
-        if (seq !== get()._previewSeq) return;
-        if (!r.ok) {
-          set({ status: "idle" });
-          useUiStore.getState().showToast("error", r.error);
-          return;
-        }
-        set({
-          curve: r.data.curve,
-          peaks: r.data.peaks,
-          smoothingAffectsMetrics: r.data.smoothingAffectsMetrics,
-          annotationStale: isAnnotationStale(r.data.pipelineHash, get().annotation),
-          status: "committing",
-        });
-        syncPlotDomain(r.data.curve);
-        return flushDatasetEdits(s.loadedDatasetId).then((ok) => {
-          if (seq === get()._previewSeq) set({ status: ok ? "idle" : "unsaved" });
-        });
-      });
-    }
+    if (s.loadedDatasetId != null) void flushDatasetEdits(s.loadedDatasetId);
   },
 
   redo: () => {
     const s = get();
     const nxt = s.redoStack[s.redoStack.length - 1];
     if (!nxt) return;
-    if (s.loadedDatasetId != null) pendingEdits.set(s.loadedDatasetId, nxt);
+    if (s.loadedDatasetId != null) pendingEdits.set(s.loadedDatasetId, { pipeline: nxt });
     if (s._commitTimer) window.clearTimeout(s._commitTimer);
     if (s._previewTimer) window.clearTimeout(s._previewTimer);
     set((st) => ({
       pipeline: nxt,
+      editError: null,
+      _previewSeq: st._previewSeq + 1,
       redoStack: st.redoStack.slice(0, -1),
       undoStack: [...st.undoStack, st.pipeline],
       peaksDirty: true,
@@ -919,34 +906,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
       _previewTimer: null,
       _lastUndoAt: 0,
     }));
-    if (s.loadedDatasetId != null) {
-      const seq = ++get()._previewSeq;
-      void engineCommand<PreviewResult>("analysis.preview", {
-        dataset_id: s.loadedDatasetId,
-        pipeline: nxt,
-        max_points: DISPLAY_MAX_POINTS,
-        annotate: false,
-        restoreAnnotation: true,
-      }).then((r) => {
-        if (seq !== get()._previewSeq) return;
-        if (!r.ok) {
-          set({ status: "idle" });
-          useUiStore.getState().showToast("error", r.error);
-          return;
-        }
-        set({
-          curve: r.data.curve,
-          peaks: r.data.peaks,
-          smoothingAffectsMetrics: r.data.smoothingAffectsMetrics,
-          annotationStale: isAnnotationStale(r.data.pipelineHash, get().annotation),
-          status: "committing",
-        });
-        syncPlotDomain(r.data.curve);
-        return flushDatasetEdits(s.loadedDatasetId).then((ok) => {
-          if (seq === get()._previewSeq) set({ status: ok ? "idle" : "unsaved" });
-        });
-      });
-    }
+    if (s.loadedDatasetId != null) void flushDatasetEdits(s.loadedDatasetId);
   },
 }));
 

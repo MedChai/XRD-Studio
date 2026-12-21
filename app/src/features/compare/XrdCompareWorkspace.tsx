@@ -24,6 +24,8 @@ import type { PipelineParams } from "../../types/engine";
 import { XrdCompareChart } from "./XrdCompareChart";
 import {
   MAX_COMPARE_CURVES,
+  comparePipeline,
+  preprocessingTargets,
   useXrdCompareStore,
   type CompareNormalizeMode,
   type CompareProcessingMode,
@@ -58,6 +60,10 @@ export function XrdCompareWorkspace() {
   const processingMode = useXrdCompareStore((s) => s.processingMode);
   const setProcessingMode = useXrdCompareStore((s) => s.setProcessingMode);
   const unifiedPipeline = useXrdCompareStore((s) => s.unifiedPipeline);
+  const unifiedFields = useXrdCompareStore((s) => s.unifiedFields);
+  const settings = { processingMode, unifiedPipeline, unifiedFields };
+  const targetCount = preprocessingTargets(items, settings).length;
+  const hiddenCount = items.filter((item) => !item.visible).length;
   const editingDatasetId = useXrdCompareStore((s) => s.editingDatasetId);
   const setEditingDatasetId = useXrdCompareStore((s) => s.setEditingDatasetId);
   const patchUnifiedPipeline = useXrdCompareStore((s) => s.patchUnifiedPipeline);
@@ -312,8 +318,8 @@ export function XrdCompareWorkspace() {
                       {item.error && <span className="truncate text-[var(--danger)]" title={item.error}>失败</span>}
                       {!item.loading && !item.error && (
                         <span className="truncate text-[var(--text-tertiary)]">
-                          {(processingMode === "unified" ? unifiedPipeline : item.pipeline).background.enabled ? "已扣背景" : "未扣背景"}
-                          {(processingMode === "unified" ? unifiedPipeline : item.pipeline).smoothing.enabled ? " · 平滑" : ""}
+                          {comparePipeline(item, settings).background.enabled ? "已扣背景" : "未扣背景"}
+                          {comparePipeline(item, settings).smoothing.enabled ? " · 平滑" : ""}
                         </span>
                       )}
                       {processingMode === "individual" && (
@@ -510,6 +516,23 @@ export function XrdCompareWorkspace() {
             ]}
           />
 
+          {processingMode === "unified" && (
+            <div className="flex flex-wrap gap-2 text-[11px] text-[var(--text-secondary)]">
+              <span>统一预览和保存</span>
+              {(["background", "smoothing"] as const).map((field) => (
+                <label key={field} className="inline-flex items-center gap-1">
+                  <input
+                    type="checkbox"
+                    checked={unifiedFields[field]}
+                    onChange={(e) => patchUnifiedPipeline({}, { [field]: e.target.checked })}
+                  />
+                  {field === "background" ? "背景" : "平滑"}
+                </label>
+              ))}
+              <span>调整参数会自动勾选该项，未勾选项沿用各谱设置。</span>
+            </div>
+          )}
+
           {processingMode === "individual" && items.length > 0 && (
             <div className="flex items-center gap-1.5">
               <select
@@ -527,11 +550,12 @@ export function XrdCompareWorkspace() {
               {editingItem && items.length > 1 && (
                 <button
                   type="button"
-                  title="把当前这条曲线的参数复制到全部对比曲线"
+                  title="将当前背景和平滑设置复制到可见且预览成功的曲线"
+                  disabled={editingItem.loading || !!editingItem.error}
                   onClick={() => copyItemPipelineToAll(editingItem.datasetId)}
                   className="inline-flex h-7 shrink-0 items-center gap-1 rounded border border-[var(--divider)] px-2 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
                 >
-                  <Copy size={11} /> 套用全部
+                  <Copy size={11} /> 套用可见谱
                 </button>
               )}
             </div>
@@ -655,14 +679,22 @@ export function XrdCompareWorkspace() {
             )}
           </div>
 
+          <p className="text-[11px] text-[var(--text-secondary)]">
+            仅保存预览成功且有更改的可见谱图，跳过隐藏的 {hiddenCount} 条和报错项。各谱保留自己的裁剪范围和寻峰参数。
+          </p>
+          {targetCount > 0 && (
+            <p className="text-[11px] text-[var(--warning)]">
+              保存将清除这 {targetCount} 条谱图已有的峰、手动积分边界和结构结果，需重新分析。
+            </p>
+          )}
           <Button
             kind="secondary"
             className="w-full justify-center"
-            disabled={items.length === 0 || committing}
+            disabled={!targetCount || committing || items.some((it) => it.visible && it.loading)}
             onClick={() => void commitAllPipelines()}
           >
             <Save size={12} />
-            {committing ? "正在保存…" : "将当前前处理参数保存到各数据集"}
+            {committing ? "正在保存…" : `保存 ${targetCount} 条谱图的前处理`}
           </Button>
         </section>
 

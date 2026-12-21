@@ -36,6 +36,7 @@ background 时,只比 background 会命中一个用旧 crop 算出来的背景�
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, dataclass
 
@@ -118,17 +119,34 @@ def clear_stage_cache() -> None:
     _STAGE_CACHE.clear()
 
 
+def _grid_digest(curve: Curve) -> bytes:
+    # Curve 保证 x/y 为等长 float64。包括内部网格和全部强度，不能用总和代替。
+    digest = hashlib.blake2b(digest_size=32)
+    for values in (curve.x, curve.y):
+        digest.update(np.ascontiguousarray(values).view(np.uint8))
+    return digest.digest()
+
+
+class CachedCurve(Curve):
+    """加载时冻结实际工作网格并只算一次摘要，拖滑块时直接复用。"""
+
+    def __init__(self, curve: Curve, file_hash: str, columns: tuple[int, int]):
+        super().__init__(
+            np.frombuffer(curve.x.tobytes(), dtype=np.float64),
+            np.frombuffer(curve.y.tobytes(), dtype=np.float64),
+            curve.x_axis_type, curve.wavelength,
+        )
+        self._grid = (self.x, self.y)
+        self.identity = ("grid-v1", file_hash, columns, _grid_digest(self))
+
+
 def _fingerprint(curve: Curve) -> tuple:
-    """曲线指纹。**不能只用 id**:曲线对象没有 id,而且数据集删除后
-    id 可能复用,只按 id 会拿到上一条曲线的中间结果。"""
-    y = curve.y
-    return (
-        int(y.size),
-        round(float(curve.x[0]), 6) if y.size else 0.0,
-        round(float(curve.x[-1]), 6) if y.size else 0.0,
-        round(float(y.sum()), 3),
-        curve.x_axis_type,
-    )
+    if isinstance(curve, CachedCurve) and curve.x is curve._grid[0] and curve.y is curve._grid[1]:
+        identity = curve.identity
+    else:
+        # 调用者可以原地修改内存谱，仅在本次管线求值中共享摘要。
+        identity = _grid_digest(curve)
+    return curve.x_axis_type, curve.wavelength, identity
 
 
 def _cache_get(key: tuple):
@@ -152,7 +170,7 @@ def run_pipeline(
     拖动参数滑块时只需要看曲线形状,跳过这步能明显降低延迟(§9.2)。
     """
     warnings: list[str] = []
-    fp = _fingerprint(curve)
+    fp = _fingerprint(curve) if params.background.enabled or params.smoothing.enabled else None
 
     # --- 1. Crop ---
     working = curve
@@ -293,14 +311,43 @@ def validate_params(curve: Curve, params: PipelineParams) -> ValidationReport:
     比直接跑一遍 pipeline 便宜得多,适合滑块拖动过程中调用。
     """
     report = ValidationReport()
-    x = curve.x
-
+    # dataclass 不校验传入的 JSON 类型，避免字符串开关、非有限数等静默生效。
+    for group, fields in params.to_snapshot().items():
+        for key, value in fields.items():
+            if key in ("method", "mode", "sensitivity"):
+                continue
+            if key == "enabled":
+                valid = isinstance(value, bool)
+            elif key in ("window_length", "polyorder", "iterations", "order"):
+                valid = type(value) is int
+            elif value is None:
+                valid = key in ("x_min", "x_max", "prominence", "width")
+            else:
+                valid = type(value) in (int, float) and np.isfinite(value)
+            if not valid:
+                report.add_error(f"处理参数 {group}.{key} 的值无效")
+    if not report.ok:
+        return report
+    if params.background.method not in ("asls", "polynomial"):
+        report.add_error("未知的背景估计方法")
+    if params.smoothing.method != "savgol":
+        report.add_error("未知的平滑方法")
+    if params.normalization.mode not in ("raw", "max1", "max100"):
+        report.add_error("未知的归一化模式")
+    if params.peaks.sensitivity not in ("low", "medium", "high"):
+        report.add_error("未知的灵敏度档位")
+    if params.peaks.rel_height < 0 or any(
+        v is not None and v < 0 for v in (params.peaks.width, params.peaks.prominence)
+    ):
+        report.add_error("峰宽、显著性和相对高度不能为负数")
+    point_count = curve.point_count
     if params.crop.enabled:
-        lo = params.crop.x_min if params.crop.x_min is not None else float(x.min())
-        hi = params.crop.x_max if params.crop.x_max is not None else float(x.max())
-        if lo >= hi:
-            report.add_error(f"裁剪区间无效:{lo:g}° 不小于 {hi:g}°")
-        elif int(((x >= lo) & (x <= hi)).sum()) < 4:
+        try:
+            point_count = apply_crop(curve, params.crop.x_min, params.crop.x_max).point_count
+        except PipelineError as exc:
+            report.add_error(exc.reason)
+            return report
+        if point_count < 4:
             report.add_error("裁剪区间内数据点不足 4 个")
 
     if params.smoothing.enabled:
@@ -310,7 +357,7 @@ def validate_params(curve: Curve, params: PipelineParams) -> ValidationReport:
             validate_savgol_params(
                 params.smoothing.window_length,
                 params.smoothing.polyorder,
-                int(x.size),
+                point_count,
             )
         except SmoothingError as exc:
             report.add_error(str(exc))
@@ -332,8 +379,8 @@ def validate_params(curve: Curve, params: PipelineParams) -> ValidationReport:
                 report.add_error(
                     f"asymmetry 应在 {ASYMMETRY_MIN:g} – {ASYMMETRY_MAX:g} 之间"
                 )
-        elif params.background.order >= x.size:
-            report.add_error("多项式阶数不能大于数据点数")
+        elif params.background.method == "polynomial" and point_count <= params.background.order + 1:
+            report.add_error(f"数据点({point_count})不足以拟合 {params.background.order} 阶多项式")
 
     if params.peaks.min_distance_deg <= 0:
         report.add_error("最小峰间距必须为正数")

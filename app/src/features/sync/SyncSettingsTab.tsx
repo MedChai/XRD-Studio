@@ -244,6 +244,10 @@ export function SyncSettingsTab() {
           {projects.some((p) => p.uuid) && (
             <div className="flex flex-col gap-1 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-2">
               <div className="text-[11px] text-[var(--text-tertiary)]">{t.sync.scopeLabel}</div>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                {selectedProjects.length ? `已选 ${selectedProjects.length} 个项目` : "当前同步全部项目"}，
+                上传和接收均含永久删除。范围外的删除记录会保留到项目纳入同步时。无法确认项目的旧删除记录已隔离。
+              </p>
               <div className="flex max-h-20 flex-wrap gap-x-3 gap-y-1 overflow-y-auto">
                 {projects.map((p) =>
                   p.uuid ? (
@@ -272,7 +276,7 @@ export function SyncSettingsTab() {
             {testing ? t.sync.testing : t.sync.testConn}
           </Button>
         )}
-        <Button kind="primary" disabled={saving || testing} onClick={() => void saveConfig()}>
+        <Button kind="primary" disabled={syncing || saving || testing} onClick={() => void saveConfig()}>
           {saving ? t.sync.saving : t.sync.saveConfig}
         </Button>
         {protocol !== "none" && (

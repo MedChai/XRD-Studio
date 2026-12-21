@@ -9,6 +9,7 @@ import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from 
 import { parseAxisRange } from "../../plot/axisBounds";
 import { keepOpen, refreshSources } from "../tabs";
 import { SplitGittChart } from "./SplitGittChart";
+import { gittAxes, gittConfigKey, gittExportSnapshot, gittFigureMetadata, type XAxisKind } from "./gittConsistency";
 import {
   DEFAULT_GITT_PRESETS,
   DEFAULT_GITT_SETTINGS,
@@ -41,7 +42,6 @@ import { errorText, type CexDocument } from "./model";
 
 type GittTab = "diffusion" | "resistance" | "pulse" | "table";
 type PlotLayout = "split" | "overlay";
-type XAxisKind = "voltage" | "capacity" | "soc";
 type DiffYScale = "log" | "linear" | "log10";
 type ResistMetric = "rir" | "overpotential" | "drift" | "qocv";
 
@@ -63,12 +63,6 @@ function parsePositive(text: string | undefined): number | null {
   if (!text?.trim()) return null;
   const val = Number(text);
   return Number.isFinite(val) && val > 0 ? val : null;
-}
-
-function pulseXValue(pulse: GittPulse, xKind: XAxisKind): number | null {
-  if (xKind === "voltage") return pulse.eOcvV ?? pulse.e0V;
-  if (xKind === "soc") return pulse.socPct;
-  return pulse.cumSpecificCapacity ?? pulse.cumCapacityMah;
 }
 
 function overlaySeriesTitle(docName: string, seg: GittFittedSegment, multiDoc: boolean): string {
@@ -121,9 +115,10 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
   const [chartMode, setChartMode] = useState<EcChartMode>("lineAndPoints");
   const [showQocv, setShowQocv] = useState(false);
   const [showFiltered, setShowFiltered] = useState(false);
-  const [axisDrafts, setAxisDrafts] = useState<Record<XAxisKind, { min: string; max: string }>>({
+  const [axisDrafts, setAxisDrafts] = useState<Record<XAxisKind | "specificCapacity", { min: string; max: string }>>({
     voltage: { min: "", max: "" },
     capacity: { min: "", max: "" },
+    specificCapacity: { min: "", max: "" },
     soc: { min: "", max: "" },
   });
 
@@ -149,7 +144,11 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     setMassOverrides((prev) => keepOpen(prev, open));
     setActivePulse((prev) => prev && open.has(prev.docId) ? prev : null);
   }, [byId]);
-  const liveRuns = refreshSources(runs, byId);
+  const refreshed = refreshSources(runs, byId);
+  const liveRuns = refreshed === runs ? runs : refreshed.filter(({ doc }) => {
+    const previous = runs.find((r) => r.doc.id === doc.id)?.doc;
+    return previous?.sha256 === doc.sha256 && previous?.massMg === doc.massMg;
+  });
   if (liveRuns !== runs) {
     setRuns(liveRuns);
     if (liveRuns.length !== runs.length) setAppliedKey(liveRuns.length ? "stale" : "");
@@ -195,13 +194,12 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
               if (savedParams?.massOverrideMg != null) {
                 setMassOverrides((prev) => ({ ...prev, [doc.id]: String(savedParams.massOverrideMg) }));
               }
+              if (!detected.saved.result) continue;
               setRuns([{ doc, result: detected.saved.result }]);
-              setAppliedKey(JSON.stringify({
-                settings: merged,
-                docs: [[doc.id, doc.massMg]],
-                segments: { [doc.id]: initialSegs },
-                masses: { [doc.id]: savedParams?.massOverrideMg != null ? String(savedParams.massOverrideMg) : "" },
-              }));
+              setAppliedKey(gittConfigKey(
+                merged, [doc], { [doc.id]: initialSegs },
+                { [doc.id]: String(savedParams.massOverrideMg ?? "") },
+              ));
             }
           } catch (err) {
             if (cancelled) return;
@@ -217,20 +215,22 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     };
   }, [activeDocs, detections, detectErrors, primary.id]);
 
-  const currentConfigKey = useMemo(() => JSON.stringify({
-    settings,
-    docs: activeDocs.map((d) => [d.id, d.massMg]),
-    segments: Object.fromEntries(activeDocs.map((d) => [d.id, selectedSegments[d.id] ?? []])),
-    masses: Object.fromEntries(activeDocs.map((d) => [d.id, massOverrides[d.id] ?? ""])),
-  }), [settings, activeDocs, selectedSegments, massOverrides]);
+  const currentConfigKey = useMemo(
+    () => gittConfigKey(settings, activeDocs, selectedSegments, massOverrides),
+    [settings, activeDocs, selectedSegments, massOverrides],
+  );
 
-  const stale = runs.length > 0 && appliedKey !== "" && appliedKey !== currentConfigKey;
+  const invalidGeometry = settings.geometryMode === "area" && (
+    parsePositive(areaDraft) == null || (settings.diameterMm != null && parsePositive(diameterDraft) == null)
+  );
+  const stale = runs.length > 0 && (invalidGeometry || appliedKey !== currentConfigKey);
+  const exportSnapshot = useMemo(() => gittExportSnapshot(runs, stale, busy), [runs, stale, busy]);
 
-  const canRun = useMemo(() => activeDocs.some((d) => {
+  const canRun = useMemo(() => !invalidGeometry && activeDocs.some((d) => {
     const det = detections[d.id];
     const segs = selectedSegments[d.id] ?? [];
     return det?.detected && segs.length > 0;
-  }), [activeDocs, detections, selectedSegments]);
+  }), [invalidGeometry, activeDocs, detections, selectedSegments]);
 
   const runFit = useCallback(async (save = true) => {
     if (!canRun) return;
@@ -289,22 +289,22 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     const det = detections[primary.id];
     const segs = selectedSegments[primary.id];
     if (!det || !det.detected || !segs?.length) return;
-    if (det.saved || autoRanRef.current === primary.id || runs.length > 0) return;
+    if (!canRun || det.saved?.result || autoRanRef.current === primary.id || runs.length > 0) return;
     autoRanRef.current = primary.id;
     void runFit(true);
-  }, [detections, selectedSegments, primary.id, runs.length, runFit]);
+  }, [detections, selectedSegments, primary.id, runs.length, runFit, canRun]);
 
-  const pulseDoc = activePulse && byId.get(activePulse.docId);
-  const pulseMass = pulseDoc && parsePositive(massOverrides[pulseDoc.id]);
+  const pulseFit = runs.find((run) => run.doc.id === activePulse?.docId)?.result;
   useEffect(() => {
     const req = ++pulseReqRef.current;
-    if (!activePulse || !pulseDoc) {
-      setPulseDetail(null);
+    setPulseDetail(null);
+    if (!activePulse || !pulseFit) {
       setPulseLoading(false);
       return;
     }
     setPulseLoading(true);
-    void fetchGittPulseDetail(activePulse.docId, activePulse.step, settings, pulseMass ?? null)
+    const pulseMass = pulseFit.massSource === "manual" ? pulseFit.massMg : null;
+    void fetchGittPulseDetail(activePulse.docId, activePulse.step, pulseFit.settings, pulseMass)
       .then((detail) => {
         if (req === pulseReqRef.current) setPulseDetail(detail);
       })
@@ -317,7 +317,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       .finally(() => {
         if (req === pulseReqRef.current) setPulseLoading(false);
       });
-  }, [activePulse, pulseDoc, settings, pulseMass, notify]);
+  }, [activePulse, pulseFit, notify]);
 
   const presets = detections[primary.id]?.presets ?? DEFAULT_GITT_PRESETS;
   const primaryMass = parsePositive(massOverrides[primary.id]) ?? primary.massMg;
@@ -341,21 +341,12 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
   );
 
   const multiDoc = runs.length > 1;
-  const hasSpecificCap = useMemo(
-    () => allSegments.some((s) => s.segment.pulses.some((p) => p.cumSpecificCapacity != null)),
-    [allSegments],
-  );
-  const xAxisLabel = xKind === "voltage"
-    ? "平衡电位 (V)"
-    : xKind === "soc"
-      ? "荷电状态 (%)"
-      : hasSpecificCap
-        ? "比容量 (mAh/g)"
-        : "容量 (mAh)";
-
+  const axes = useMemo(() => gittAxes(runs), [runs]);
+  const xAxisLabel = axes.label(xKind);
+  const diffDraft = axisDrafts[axes.key(xKind)];
   const diffAxisParsed = useMemo(
-    () => parseAxisRange(axisDrafts[xKind].min, axisDrafts[xKind].max),
-    [axisDrafts, xKind],
+    () => parseAxisRange(diffDraft.min, diffDraft.max),
+    [diffDraft],
   );
 
   // Auto scale exponent for linear D_Li+ (×10^n) mode (like journal figures: D_Li+ (10⁻¹² cm²/s))
@@ -368,13 +359,13 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       for (const p of item.segment.pulses) {
         if (p.dLi != null && (p.valid || showFiltered)) {
           allVals.push(p.dLi);
-          const x = pulseXValue(p, xKind);
+          const x = axes.value(p, xKind);
           if (x != null && x >= loX && x <= hiX) inRangeVals.push(p.dLi);
         }
       }
     }
     return autoScaleExponent(inRangeVals.length ? inRangeVals : allVals);
-  }, [visibleSegments, showFiltered, xKind, diffAxisParsed.range]);
+  }, [axes, visibleSegments, showFiltered, xKind, diffAxisParsed.range]);
 
   const linearFactor = 10 ** linearExp;
   const diffYAxisLabel = diffYScale === "log"
@@ -426,7 +417,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       const qocvSteps: (number | null)[] = [];
 
       for (const p of item.segment.pulses) {
-        const x = pulseXValue(p, xKind);
+        const x = axes.value(p, xKind);
         if (x == null) continue;
         const yVal = pulseDiffY(p);
         lookup.set(`${baseName}:${p.step}`, {
@@ -494,7 +485,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       }
     });
     return { diffusionSeries: series, pulseLookup: lookup };
-  }, [visibleSegments, multiDoc, xKind, pulseDiffY, showFiltered, showQocv]);
+  }, [axes, visibleSegments, multiDoc, xKind, pulseDiffY, showFiltered, showQocv]);
 
   // Split diffusion series (Left = Charge, Right = Discharge)
   const { splitDiffCharge, splitDiffDischarge, splitPulseLookup } = useMemo(() => {
@@ -513,7 +504,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       const filteredSteps: (number | null)[] = [];
 
       for (const p of item.segment.pulses) {
-        const x = pulseXValue(p, xKind);
+        const x = axes.value(p, xKind);
         if (x == null) continue;
         const yVal = pulseDiffY(p);
         lookup.set(`${side}:${info.title}:${p.step}`, {
@@ -564,21 +555,16 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       }
     }
     return { splitDiffCharge: charge, splitDiffDischarge: discharge, splitPulseLookup: lookup };
-  }, [allSegments, splitColorMap, xKind, pulseDiffY, showFiltered]);
+  }, [axes, allSegments, splitColorMap, xKind, pulseDiffY, showFiltered]);
 
   // Resistance / Polarization series (both overlay and split)
   const resistXKind: XAxisKind = resistMetric === "qocv" && xKind === "voltage" ? "capacity" : xKind;
-  const resistXLabel = resistXKind === "voltage"
-    ? "平衡电位 (V)"
-    : resistXKind === "soc"
-      ? "荷电状态 (%)"
-      : hasSpecificCap
-        ? "比容量 (mAh/g)"
-        : "容量 (mAh)";
+  const resistXLabel = axes.label(resistXKind);
 
   const activeXKind: XAxisKind = tab === "resistance" ? resistXKind : xKind;
   const activeXLabel = tab === "resistance" ? resistXLabel : xAxisLabel;
-  const currentAxisDraft = axisDrafts[activeXKind];
+  const activeAxisKey = axes.key(activeXKind);
+  const currentAxisDraft = axisDrafts[activeAxisKey];
   const { range: xRange, invalid: xRangeError } = useMemo(
     () => parseAxisRange(currentAxisDraft.min, currentAxisDraft.max),
     [currentAxisDraft.min, currentAxisDraft.max],
@@ -587,16 +573,16 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
   const setAxisDraft = useCallback((field: "min" | "max", value: string) => {
     setAxisDrafts((current) => ({
       ...current,
-      [activeXKind]: { ...current[activeXKind], [field]: value },
+      [activeAxisKey]: { ...current[activeAxisKey], [field]: value },
     }));
-  }, [activeXKind]);
+  }, [activeAxisKey]);
 
   const resetAxisDraft = useCallback(() => {
     setAxisDrafts((current) => ({
       ...current,
-      [activeXKind]: { min: "", max: "" },
+      [activeAxisKey]: { min: "", max: "" },
     }));
-  }, [activeXKind]);
+  }, [activeAxisKey]);
 
   const activeXExtent = useMemo<[number, number] | null>(() => {
     let min = Infinity;
@@ -605,14 +591,14 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     for (const item of segs) {
       for (const p of item.segment.pulses) {
         if (tab === "diffusion" && !p.valid && !showFiltered) continue;
-        const x = pulseXValue(p, activeXKind);
+        const x = axes.value(p, activeXKind);
         if (x == null || !Number.isFinite(x)) continue;
         min = Math.min(min, x);
         max = Math.max(max, x);
       }
     }
     return Number.isFinite(min) && Number.isFinite(max) ? [min, max] : null;
-  }, [allSegments, visibleSegments, plotLayout, tab, showFiltered, activeXKind]);
+  }, [axes, allSegments, visibleSegments, plotLayout, tab, showFiltered, activeXKind]);
 
   const { resistanceSeries, splitResistCharge, splitResistDischarge, resistYLabel } = useMemo(() => {
     const labelMap: Record<ResistMetric, string> = {
@@ -637,7 +623,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       const pts: [number, number | null][] = [];
       const steps: (number | null)[] = [];
       for (const p of item.segment.pulses) {
-        const x = pulseXValue(p, resistXKind);
+        const x = axes.value(p, resistXKind);
         const y = metricVal(p);
         if (x == null || y == null) continue;
         pts.push([x, y]);
@@ -662,7 +648,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       const pts: [number, number | null][] = [];
       const steps: (number | null)[] = [];
       for (const p of item.segment.pulses) {
-        const x = pulseXValue(p, resistXKind);
+        const x = axes.value(p, resistXKind);
         const y = metricVal(p);
         if (x == null || y == null) continue;
         pts.push([x, y]);
@@ -685,7 +671,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       splitResistDischarge: discharge,
       resistYLabel: labelMap[resistMetric],
     };
-  }, [visibleSegments, allSegments, splitColorMap, multiDoc, resistXKind, resistMetric]);
+  }, [axes, visibleSegments, allSegments, splitColorMap, multiDoc, resistXKind, resistMetric]);
 
   const activeSegmentPulses = useMemo(() => {
     if (!activePulse) return [];
@@ -747,24 +733,12 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
   );
 
   const figureMetadata = useMemo(() => ({
-    kind: "cex_gitt",
-    algorithm: runs[0]?.result.algorithm ?? "cex-gitt-1",
+    ...gittFigureMetadata(runs, tab === "pulse" ? null : activeXKind),
     layout: plotLayout,
     diffYScale,
     ...(diffYScale === "linear" ? { linearExponent: linearExp } : {}),
-    ...(xRange ? { xRange } : {}),
-    settings,
-    sources: runs.map((r) => ({
-      name: r.doc.name,
-      filename: r.doc.filename,
-      sha256: r.result.sha256,
-      protocolStyle: r.result.protocolStyle,
-      massMg: r.result.massMg,
-      massSource: r.result.massSource,
-      lCharCm: r.result.lCharCm,
-      segments: r.result.segments.map((s) => s.id),
-    })),
-  }), [runs, plotLayout, diffYScale, linearExp, xRange, settings]);
+    ...(xRange && tab !== "pulse" ? { xRange } : {}),
+  }), [runs, tab, activeXKind, plotLayout, diffYScale, linearExp, xRange]);
 
   const allTableRows = useMemo(() => allSegments.flatMap((item) => item.segment.pulses.map((p) => ({
     docId: item.doc.id,
@@ -775,32 +749,26 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
   }))), [allSegments]);
 
   const exportCsv = useCallback(async () => {
-    if (!runs.length) return;
+    if (!exportSnapshot || exporting) return;
     setExporting(true);
     try {
       const browserColumns = [
         "sample", "segment", "direction", "step", "pulse_index", "valid", "E_ocv_V",
         "cum_specific_capacity_mAh_g", "soc_pct", "dEs_mV", "dEt_mV", "R2", "D_Li_cm2_s",
         "log10_D", "R_IR_ohm", "overpotential_mV", "issues",
+        "cum_capacity_mAh", "capacity_axis_unit", "capacity_axis_value",
       ];
       const browserData = allTableRows.map((row) => [
         row.docName, row.segmentLabel, row.pulse.direction, row.pulse.step, row.pulse.pulseIndex,
         row.pulse.valid ? 1 : 0, row.pulse.eOcvV, row.pulse.cumSpecificCapacity, row.pulse.socPct,
         row.pulse.dEsMv, row.pulse.dEtMv, row.pulse.r2, row.pulse.dLi, row.pulse.log10D,
         row.pulse.rIrOhm, row.pulse.overpotentialMv, row.pulse.issues.join(";"),
+        row.pulse.cumCapacityMah, axes.capacityUnit, axes.capacity(row.pulse),
       ]);
       const baseName = runs.length === 1 ? `${runs[0].doc.name}-GITT` : "CEX-GITT-对比";
       const res = await exportCexGittTable(
         baseName,
-        {
-          settings,
-          sources: runs.map((r) => ({
-            id: r.doc.id,
-            displayName: r.doc.name,
-            segments: r.result.segments.map((s) => s.id),
-            massOverrideMg: parsePositive(massOverrides[r.doc.id]),
-          })),
-        },
+        exportSnapshot,
         { columns: browserColumns, rows: browserData },
       );
       if (!res.cancelled) {
@@ -811,11 +779,11 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     } finally {
       setExporting(false);
     }
-  }, [runs, allTableRows, settings, massOverrides, notify]);
+  }, [runs, allTableRows, axes, exportSnapshot, exporting, notify]);
 
   const copyTable = useCallback(async () => {
-    if (!allTableRows.length) return;
-    const header = ["样品", "GITT圈/段", "工步", "脉冲#", "有效", "E_ocv(V)", "比容量(mAh/g)", "SOC(%)", "ΔEs(mV)", "ΔEt(mV)", "R²", "D_Li+(cm²/s)", "R_IR(Ω)", "过电位(mV)", "说明"];
+    if (!allTableRows.length || !exportSnapshot) return;
+    const header = ["样品", "GITT圈/段", "工步", "脉冲#", "有效", "E_ocv(V)", axes.label("capacity"), "SOC(%)", "ΔEs(mV)", "ΔEt(mV)", "R²", "D_Li+(cm²/s)", "R_IR(Ω)", "过电位(mV)", "说明"];
     const lines = [
       header.join("\t"),
       ...allTableRows.map((r) => [
@@ -825,7 +793,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
         r.pulse.pulseIndex,
         r.pulse.valid ? "是" : "否",
         formatNum(r.pulse.eOcvV, 4),
-        formatNum(r.pulse.cumSpecificCapacity, 2),
+        formatNum(axes.capacity(r.pulse), 2),
         formatNum(r.pulse.socPct, 1),
         formatNum(r.pulse.dEsMv, 2),
         formatNum(r.pulse.dEtMv, 2),
@@ -842,7 +810,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     } catch (err) {
       notify("error", errorText(err));
     }
-  }, [allTableRows, notify]);
+  }, [allTableRows, axes, exportSnapshot, notify]);
 
   const waveformSeries = useMemo<EcSeries[]>(() => {
     if (!pulseDetail) return [];
@@ -921,7 +889,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
             ? `${activeXExtent[0].toFixed(2)}–${activeXExtent[1].toFixed(2)} V`
             : activeXKind === "soc"
               ? `${activeXExtent[0].toFixed(0)}–${activeXExtent[1].toFixed(0)}%`
-              : `${activeXExtent[0].toFixed(1)}–${activeXExtent[1].toFixed(1)} ${hasSpecificCap ? "mAh/g" : "mAh"}`}
+              : `${activeXExtent[0].toFixed(1)}–${activeXExtent[1].toFixed(1)} ${axes.capacityUnit}`}
         </span>
       )}
     </div>
@@ -953,9 +921,11 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
           </Button>
         </div>
 
-        {stale && (
+        {(stale || busy || invalidGeometry) && (
           <div className="rounded-[var(--radius-input)] border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
-            参数或选圈已变更，请点击「重新拟合」刷新结果。
+            {invalidGeometry ? "请填写有效的电极面积或直径。" : busy
+              ? "拟合中，请等待拟合完成后再导出。"
+              : "参数或选圈已变更，请点击「重新拟合」后再导出。"}
           </div>
         )}
 
@@ -990,6 +960,9 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                   )}
                 </label>
 
+                {checked && doc.id === primary.id && det?.saved?.staleReason && (
+                  <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300">{det.saved.staleReason}</p>
+                )}
                 {checked && detErr && (
                   <p className="mt-1.5 text-[11px] text-red-600 dark:text-red-400">{detErr}</p>
                 )}
@@ -1431,7 +1404,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                 onChange={(e) => setXKind(e.target.value as XAxisKind)}
               >
                 <option value="voltage">横轴：平衡电位 (V)</option>
-                <option value="capacity">横轴：{hasSpecificCap ? "比容量 (mAh/g)" : "容量 (mAh)"}</option>
+                <option value="capacity">横轴：{axes.label("capacity")}</option>
                 <option value="soc">横轴：SOC (%)</option>
               </select>
 
@@ -1503,7 +1476,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
           )}
 
           <div className="ml-auto flex items-center gap-1.5">
-            <Button kind="ghost" disabled={!runs.length || exporting} onClick={() => void exportCsv()}>
+            <Button kind="ghost" disabled={!exportSnapshot || exporting} onClick={() => void exportCsv()}>
               <Download size={13} /> 导出 CSV
             </Button>
           </div>
@@ -1562,7 +1535,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                       inverseDischargeX={xKind === "voltage" && inverseDischargeX}
                       xRange={xRange}
                       onRecord={handleSplitPointClick}
-                      exportName={`${primary.name}-GITT-D-split`}
+                      exportName={exportSnapshot ? `${primary.name}-GITT-D-split` : undefined}
                       figureMetadata={figureMetadata}
                     />
                   ) : (
@@ -1582,7 +1555,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                     y2Name={showQocv ? "平衡电位 (V)" : undefined}
                     xRange={xRange}
                     onRecord={handleOverlayPointClick}
-                    exportName={`${primary.name}-GITT-D`}
+                    exportName={exportSnapshot ? `${primary.name}-GITT-D` : undefined}
                     figureMetadata={figureMetadata}
                   />
                 ) : (
@@ -1619,7 +1592,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                       inverseDischargeX={resistXKind === "voltage" && inverseDischargeX}
                       xRange={xRange}
                       onRecord={handleSplitPointClick}
-                      exportName={`${primary.name}-GITT-${resistMetric}-split`}
+                      exportName={exportSnapshot ? `${primary.name}-GITT-${resistMetric}-split` : undefined}
                       figureMetadata={figureMetadata}
                     />
                   ) : (
@@ -1636,7 +1609,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                     y1Name={resistYLabel}
                     xRange={xRange}
                     onRecord={handleOverlayPointClick}
-                    exportName={`${primary.name}-GITT-${resistMetric}`}
+                    exportName={exportSnapshot ? `${primary.name}-GITT-${resistMetric}` : undefined}
                     figureMetadata={figureMetadata}
                   />
                 ) : (
@@ -1734,7 +1707,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                         xName="相对时间 (s)"
                         y1Name="电压 (V)"
                         selectedRange={pulseDetail ? [0, pulseDetail.metrics.tauSec] : undefined}
-                        exportName={activePulse ? `${activePulse.docName}-step${activePulse.step}-Et` : undefined}
+                        exportName={exportSnapshot && activePulse ? `${activePulse.docName}-step${activePulse.step}-Et` : undefined}
                         figureMetadata={figureMetadata}
                       />
                     ) : null}
@@ -1755,7 +1728,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                         xName="时间平方根 (s^0.5)"
                         y1Name="电压 (V)"
                         selectedRange={pulseDetail?.sqrtPlot.fitRangeSqrtS}
-                        exportName={activePulse ? `${activePulse.docName}-step${activePulse.step}-Esqrt` : undefined}
+                        exportName={exportSnapshot && activePulse ? `${activePulse.docName}-step${activePulse.step}-Esqrt` : undefined}
                         figureMetadata={figureMetadata}
                       />
                     ) : null}
@@ -1767,7 +1740,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
             <div className="flex h-full min-h-0 flex-col">
               <div className="flex items-center justify-between pb-1.5 text-[11px] text-[var(--text-secondary)]">
                 <span>共 {allTableRows.length} 个脉冲（点击任意行进入单脉冲波形诊断）</span>
-                <Button kind="ghost" className="h-6 px-2 text-[11px]" onClick={() => void copyTable()}>
+                <Button kind="ghost" className="h-6 px-2 text-[11px]" disabled={!exportSnapshot} onClick={() => void copyTable()}>
                   复制表格
                 </Button>
               </div>
@@ -1780,7 +1753,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                       <th className="px-2 py-1.5">工步</th>
                       <th className="px-2 py-1.5">状态</th>
                       <th className="px-2 py-1.5">E_ocv (V)</th>
-                      <th className="px-2 py-1.5">比容量 (mAh/g)</th>
+                      <th className="px-2 py-1.5">{axes.label("capacity")}</th>
                       <th className="px-2 py-1.5">ΔEs (mV)</th>
                       <th className="px-2 py-1.5">ΔEt (mV)</th>
                       <th className="px-2 py-1.5">R²</th>
@@ -1820,7 +1793,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                             )}
                           </td>
                           <td className="px-2 py-1">{formatNum(p.eOcvV, 4)}</td>
-                          <td className="px-2 py-1">{formatNum(p.cumSpecificCapacity, 2)}</td>
+                          <td className="px-2 py-1">{formatNum(axes.capacity(p), 2)}</td>
                           <td className="px-2 py-1">{formatNum(p.dEsMv, 2)}</td>
                           <td className="px-2 py-1">{formatNum(p.dEtMv, 2)}</td>
                           <td className="px-2 py-1">{formatNum(p.r2, 4)}</td>

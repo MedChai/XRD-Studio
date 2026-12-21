@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from collections.abc import Callable
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +17,7 @@ from typing import Any
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, is_zipfile
 
-from ..database.db import Database
+from ..database.db import SCHEMA_VERSION, Database
 from ..services.data_store import DataStore, sha256_of_file
 from .serialization import analysis_content_hash, parse_ts, snapshot_library
 
@@ -59,6 +61,115 @@ class TransferTask:
             "detail": self.detail,
             "result": self.result,
         }
+
+
+# 按外键依赖排序。切换时逆序删除、正序写入，本机监听表和配置不参与替换。
+_RESTORE_TABLES = (
+    "projects", "samples", "batches", "datasets", "analysis_presets", "material_profiles",
+    "analyses", "peaks", "domain_results", "ec_cells", "ec_cycles", "ec_analyses", "chi_datasets",
+)
+_TOP_LEVEL = tuple(t for t in _RESTORE_TABLES if t not in ("peaks", "domain_results", "ec_cycles"))
+
+
+def _counts(payload: dict) -> dict[str, int]:
+    aliases = {"analysis_presets": "presets", "material_profiles": "profiles"}
+    return {aliases.get(t, t): len(payload[t]) for t in _TOP_LEVEL}
+
+
+def _validate_index(payload: dict, manifest: dict) -> set[str]:
+    ids = {}
+    for table in _TOP_LEVEL:
+        rows = payload.get(table)
+        if not isinstance(rows, list):
+            raise TransferError(f"归档包缺少有效的 {table} 数据表")
+        ids[table] = {row.get("uuid") for row in rows}
+        if len(ids[table]) != len(rows) or not all(ids[table]):
+            raise TransferError(f"归档包 {table} 的 UUID 缺失或重复")
+    counts = _counts(payload)
+    if any(counts.get(k) != v for k, v in manifest.get("counts", {}).items()):
+        raise TransferError("归档包清单与实际记录数量不符")
+    for table, key, parent in (
+        ("samples", "project_uuid", "projects"), ("analysis_presets", "project_uuid", "projects"),
+        ("material_profiles", "project_uuid", "projects"), ("batches", "sample_uuid", "samples"),
+        ("datasets", "sample_uuid", "samples"), ("analyses", "dataset_uuid", "datasets"),
+        ("ec_cells", "sample_uuid", "samples"), ("ec_analyses", "cell_uuid", "ec_cells"),
+        ("chi_datasets", "sample_uuid", "samples"),
+    ):
+        if any(row.get(key) not in ids[parent] for row in payload[table]):
+            raise TransferError(f"归档包 {table} 缺少对应的 {parent} 记录")
+    batch_samples = {b["uuid"]: b["sample_uuid"] for b in payload["batches"]}
+    for row in payload["datasets"]:
+        if row.get("batch_uuid") and batch_samples.get(row["batch_uuid"]) != row["sample_uuid"]:
+            raise TransferError("归档包中的批次与实验不匹配")
+    for rec in payload["analyses"]:
+        if rec.get("preset_uuid") and rec["preset_uuid"] not in ids["analysis_presets"]:
+            raise TransferError("归档包缺少分析预设")
+        if any(r.get("profile_uuid") and r["profile_uuid"] not in ids["material_profiles"]
+               for r in rec.get("domain_results", [])):
+            raise TransferError("归档包缺少分析使用的材料档案")
+    if any(p.get("reference_dataset_uuid") and p["reference_dataset_uuid"] not in ids["datasets"]
+           for p in payload["material_profiles"]):
+        raise TransferError("归档包缺少材料档案引用的谱图")
+    refs = {r.get("file_hash") for r in payload["datasets"] + payload["ec_cells"]}
+    refs.update(r.get("sha256") for r in payload["chi_datasets"])
+    if any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha) for sha in refs):
+        raise TransferError("归档包中的原件摘要无效")
+    return refs
+
+
+def _read_package(path: Path, dest: Path | None = None, task: TransferTask | None = None) -> tuple[dict, dict]:
+    """预检和实际解包使用同一套校验，绝不把 ZIP 自带路径用作解压路径。"""
+    try:
+        with ZipFile(path) as zf:
+            names = set(zf.namelist())
+            if len(names) != len(zf.infolist()) or not {"manifest.json", "data.json"} <= names:
+                raise TransferError("归档包索引缺失或包含重名文件")
+            manifest = json.loads(zf.read("manifest.json"))
+            if manifest.get("format_version") != PACKAGE_FORMAT_VERSION:
+                raise TransferError("当前软件不支持该归档包格式，请检查版本")
+            raw = zf.read("data.json")
+            if hashlib.sha256(raw).hexdigest() != manifest.get("data_sha256"):
+                raise TransferError("归档包索引校验失败，文件内容可能已损坏")
+            # 格式 v1 的历史导出包和自动备份包把业务库版本固定写为 14。
+            if not 14 <= manifest.get("schema_version", 0) <= SCHEMA_VERSION:
+                raise TransferError("归档包业务库版本不兼容，请检查软件版本")
+            if manifest.get("scope") not in ("library", "project", "sample"):
+                raise TransferError("归档包导出范围无效")
+            payload = json.loads(raw)
+            refs = _validate_index(payload, manifest)
+            blobs = manifest.get("blobs")
+            if not isinstance(blobs, dict) or refs != set(blobs):
+                raise TransferError("归档包清单缺少原件或与数据引用不符")
+            if {n for n in names if n.startswith("blobs/")} != {f"blobs/{sha}" for sha in refs}:
+                raise TransferError("归档包缺少原件或包含未登记文件")
+            if task:
+                task.total = len(refs) + 2
+            if dest and sum(zf.getinfo(f"blobs/{s}").file_size for s in refs) > shutil.disk_usage(dest).free:
+                raise TransferError("磁盘空间不足，无法解压归档包")
+            for sha, meta in blobs.items():
+                member = zf.getinfo(f"blobs/{sha}")
+                if meta.get("sha256") != sha or meta.get("size") != member.file_size:
+                    raise TransferError(f"原件 {sha[:12]} 的摘要或大小与清单不符")
+                with zf.open(member) as src:
+                    if dest:
+                        file = dest / sha
+                        with file.open("xb") as out:
+                            shutil.copyfileobj(src, out, 1 << 20)
+                        digest = sha256_of_file(file)
+                    else:
+                        digest = hashlib.file_digest(src, "sha256").hexdigest()
+                if digest != sha:
+                    raise TransferError(f"原件 {sha[:12]} 校验失败，归档包可能已损坏")
+                if task:
+                    task.bytes_processed += member.file_size
+                    task.done += 1
+                    if task.cancel.is_set():
+                        raise TransferError("导入已取消")
+            return manifest, payload
+    except TransferError:
+        raise
+    except Exception as exc:
+        raise TransferError("归档包校验失败，请检查文件是否完整", str(exc)) from exc
 
 
 def _remap_payload_uuids(payload: dict[str, Any], *, project_name_suffix: str = "") -> dict[str, Any]:
@@ -179,9 +290,10 @@ class TransferManager:
         include_trash = bool(params.get("include_trash", False))
 
         # 先同步校验范围是否有效，避免起线程才发现空项目
-        payload, blobs = snapshot_library(
-            self.db, scope=scope, target_ids=target_ids, include_trash=include_trash
-        )
+        with self.db.transaction():
+            payload, blobs = snapshot_library(
+                self.db, scope=scope, target_ids=target_ids, include_trash=include_trash
+            )
         if scope != "library" and not payload["projects"]:
             raise TransferError("所选对象不存在或已在回收站中")
 
@@ -204,12 +316,12 @@ class TransferManager:
         payload: dict[str, Any],
         blobs: list[dict[str, str]],
     ) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
         staging = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
         missing_files: list[str] = []
         blob_manifest: dict[str, dict[str, Any]] = {}
         try:
-            with ZipFile(staging, "w", compression=ZIP_DEFLATED) as zf:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with ZipFile(staging, "x", compression=ZIP_DEFLATED) as zf:
                 task.phase = "写入原始数据文件"
                 for idx, blob in enumerate(blobs):
                     if task.cancel.is_set():
@@ -217,9 +329,9 @@ class TransferManager:
                         return
                     src = self.store.abs_path(blob["stored_path"])
                     sha = blob["sha256"]
-                    if not src.is_file():
+                    if not src.is_file() or not sha or sha256_of_file(src) != sha:
                         missing_files.append(blob["filename"])
-                    else:
+                    elif sha not in blob_manifest:
                         ext = Path(blob["filename"]).suffix.lower()
                         comp = ZIP_STORED if ext in _ALREADY_COMPRESSED_SUFFIXES else ZIP_DEFLATED
                         zf.write(src, f"blobs/{sha}", compress_type=comp)
@@ -233,28 +345,22 @@ class TransferManager:
                         }
                     task.done = idx + 1
 
+                if missing_files:
+                    task.result = {"missingFiles": missing_files}
+                    raise TransferError(f"有 {len(missing_files)} 个原件缺失或损坏，未写入归档包")
                 task.phase = "写入结构索引"
                 data_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 zf.writestr("data.json", data_bytes, compress_type=ZIP_DEFLATED)
                 manifest = {
                     "format_version": PACKAGE_FORMAT_VERSION,
-                    "schema_version": 14,
+                    "schema_version": SCHEMA_VERSION,
                     "app_version": self.app_version,
                     "scope": scope,
                     "include_trash": include_trash,
                     "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),
                     "data_sha256": hashlib.sha256(data_bytes).hexdigest(),
                     "blobs": blob_manifest,
-                    "counts": {
-                        "projects": len(payload["projects"]),
-                        "samples": len(payload["samples"]),
-                        "batches": len(payload["batches"]),
-                        "datasets": len(payload["datasets"]),
-                        "ec_cells": len(payload["ec_cells"]),
-                        "chi_datasets": len(payload["chi_datasets"]),
-                        "presets": len(payload["analysis_presets"]),
-                        "profiles": len(payload["material_profiles"]),
-                    },
+                    "counts": _counts(payload),
                 }
                 zf.writestr(
                     "manifest.json",
@@ -263,6 +369,11 @@ class TransferManager:
                 )
                 task.done = task.total
 
+            task.phase = "校验归档包"
+            _read_package(staging)
+            if task.cancel.is_set():
+                task.status = "cancelled"
+                return
             staging.replace(target)
             task.result = {
                 "path": str(target),
@@ -273,9 +384,10 @@ class TransferManager:
             task.phase = "完成"
             task.status = "done"
         except Exception as exc:
-            task.status = "error"
             task.error = getattr(exc, "reason", f"导出归档包失败：{exc}")
             task.detail = str(exc)
+            task.phase = "导出失败"
+            task.status = "error"
         finally:
             staging.unlink(missing_ok=True)
 
@@ -284,23 +396,7 @@ class TransferManager:
         path = Path(str(path_str or "").strip()).expanduser()
         if not path.is_file() or not is_zipfile(path):
             raise TransferError("请选择有效的 .xrdpkg 归档包文件")
-        try:
-            with ZipFile(path, "r") as zf:
-                names = set(zf.namelist())
-                if "manifest.json" not in names or "data.json" not in names:
-                    raise TransferError("归档包缺少 manifest.json 或 data.json，文件可能已损坏")
-                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-                fmt = int(manifest.get("format_version") or 0)
-                if fmt < 1 or fmt > PACKAGE_FORMAT_VERSION:
-                    raise TransferError(f"当前软件版本不支持该归档包格式（v{fmt}），请升级软件后再试")
-                data_raw = zf.read("data.json")
-                if manifest.get("data_sha256") and hashlib.sha256(data_raw).hexdigest() != manifest["data_sha256"]:
-                    raise TransferError("归档包校验失败，文件内容可能已损坏")
-                payload = json.loads(data_raw.decode("utf-8"))
-        except TransferError:
-            raise
-        except Exception as exc:
-            raise TransferError("无法读取归档包", str(exc)) from exc
+        manifest, payload = _read_package(path)
 
         existing_proj_uuids = {
             r["uuid"]: r["name"]
@@ -351,12 +447,13 @@ class TransferManager:
         return {
             "path": str(path),
             "manifest": {
-                "formatVersion": fmt,
+                "formatVersion": manifest["format_version"],
+                "schemaVersion": manifest["schema_version"],
                 "appVersion": manifest.get("app_version", ""),
                 "scope": manifest.get("scope", "library"),
                 "exportedAt": manifest.get("exported_at", ""),
                 "includeTrash": bool(manifest.get("include_trash", False)),
-                "counts": manifest.get("counts", {}),
+                "counts": _counts(payload),
                 "blobBytes": total_blob_bytes,
             },
             "projects": [{"uuid": p["uuid"], "name": p["name"]} for p in payload.get("projects", [])],
@@ -396,39 +493,95 @@ class TransferManager:
         ).start()
         return {"taskId": task.id}
 
-    def _backup_before_restore(self) -> Path:
-        backup_dir = self.store.root / "backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
+    def _backup_before_restore(self, task: TransferTask, payload: dict, blobs: list) -> None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_path = backup_dir / f"pre_restore_{ts}.xrdpkg"
-        payload, blobs = snapshot_library(self.db, scope="library", include_trash=True)
-        with ZipFile(backup_path, "w", compression=ZIP_DEFLATED) as zf:
-            blob_meta = {}
-            for blob in blobs:
-                src = self.store.abs_path(blob["stored_path"])
-                if src.is_file():
-                    zf.write(src, f"blobs/{blob['sha256']}", compress_type=ZIP_STORED)
-                    blob_meta[blob["sha256"]] = {"sha256": blob["sha256"], "size": src.stat().st_size}
-            data_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            zf.writestr("data.json", data_bytes)
-            zf.writestr(
-                "manifest.json",
-                json.dumps(
-                    {
-                        "format_version": PACKAGE_FORMAT_VERSION,
-                        "schema_version": 14,
-                        "app_version": self.app_version,
-                        "scope": "library",
-                        "include_trash": True,
-                        "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                        "data_sha256": hashlib.sha256(data_bytes).hexdigest(),
-                        "blobs": blob_meta,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-            )
-        return backup_path
+        backup = self.store.root / "backups" / f"pre_restore_{ts}_{uuid4().hex[:8]}.xrdpkg"
+        export = TransferTask(kind="export", cancel=task.cancel, total=len(blobs) + 1)
+        self._run_export(export, backup, "library", True, payload, blobs)
+        if export.status != "done":
+            task.result.update(export.result)
+            raise TransferError(f"当前库自动备份未完成，已停止恢复。{export.error}")
+        task.result["backupPath"] = str(backup)
+
+    def _restore(self, task: TransferTask, tmp: Path, payload: dict) -> dict:
+        task.phase = "备份当前数据"
+        with self.db.transaction() as conn:
+            version = conn.execute("PRAGMA data_version").fetchone()[0]
+            previous, old_blobs = snapshot_library(self.db, include_trash=True)
+            sequences = {r[0]: r[1] for r in conn.execute("SELECT name, seq FROM sqlite_sequence")
+                         if r[0] in _RESTORE_TABLES}
+        self._backup_before_restore(task, previous, old_blobs)
+        # 进程若恰在提交前中断，磁盘可能已有未被引用的新目录。重试时跳过这些编号。
+        for folder in (self.store.root / "projects").iterdir():
+            if match := re.match(r"^(\d{1,18})-", folder.name):
+                sequences["projects"] = max(sequences.get("projects", 0), int(match[1]))
+        task.done += 1
+        task.phase = "在临时库中验证恢复"
+        staged = DataStore(tmp / "stage")
+        with closing(Database(staged.db_path)) as db:
+            with db.transaction() as conn:
+                # 从旧库高水位继续分配，避免复用旧 ID、项目路径及仍在途的操作目标。
+                conn.executemany("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)", sequences.items())
+                summary = apply_serialized_payload(
+                    db, staged, payload, blob_resolver=lambda sha: tmp / sha, mark_dirty=True,
+                    duplicate_policy="restore",
+                )
+            restored, files = snapshot_library(db, include_trash=True)
+            if (restored != payload or db.query_all("PRAGMA foreign_key_check")
+                    or db.query_one("PRAGMA integrity_check")[0] != "ok"):
+                raise TransferError("临时库的记录或关联与归档包不一致，已停止恢复")
+            for blob in files:
+                if sha256_of_file(staged.abs_path(blob["stored_path"])) != blob["sha256"]:
+                    raise TransferError(f"临时库原件校验失败：{blob['filename']}")
+            if task.cancel.is_set():
+                raise TransferError("恢复已取消")
+            task.phase = "切换项目库"
+            self._switch_library(db, staged, version, task)
+
+        # 提交后才允许清理旧副本。清理失败只会留下冗余副本，不能逆向删除新库。
+        for blob in old_blobs:
+            with suppress(OSError):
+                self.store.remove_stored(blob["stored_path"])
+        return summary
+
+    def _switch_library(self, db: Database, staged: DataStore, version: int, task: TransferTask) -> None:
+        # 同卷移动到全新的目录，再原子提交 SQLite。进程中断时，提交前旧路径全部有效，
+        # 提交后新路径全部有效。无需替换正在被其他线程读写的 WAL 数据库文件。
+        moved: list[Path] = []
+        try:
+            with self.db.transaction() as conn:
+                if conn.execute("PRAGMA data_version").fetchone()[0] != version:
+                    raise TransferError("备份期间本地库已变更，请重新执行恢复")
+                for folder in (staged.root / "projects").iterdir():
+                    target = self.store.root / "projects" / folder.name
+                    if target.exists():
+                        raise TransferError("恢复目录已存在，已停止恢复以保护原件")
+                    folder.rename(target)
+                    moved.append(target)
+                for table in reversed(_RESTORE_TABLES):
+                    # 早期独立打开、尚未归档的 CHI 不属于项目树。
+                    where = " WHERE sample_id IS NOT NULL" if table == "chi_datasets" else ""
+                    conn.execute(f"DELETE FROM {table}{where}")
+                conn.execute("DELETE FROM sync_tombstones")
+                conn.execute("DELETE FROM sync_conflicts")
+                conn.execute("DELETE FROM sync_meta WHERE key IN ('need_replay', 'last_sync_at')")
+                # 保留设备、配置和已消费远端游标，避免下次同步重放旧删除。
+                for table in _RESTORE_TABLES:
+                    rows = db.query_all(f"SELECT * FROM {table}")
+                    if rows:
+                        columns = ",".join(rows[0].keys())
+                        marks = ",".join("?" for _ in rows[0])
+                        conn.executemany(f"INSERT INTO {table} ({columns}) VALUES ({marks})", rows)
+                if conn.execute("PRAGMA foreign_key_check").fetchone():
+                    raise TransferError("恢复数据的关联校验失败")
+                if task.cancel.is_set():
+                    raise TransferError("恢复已取消")
+                if self._on_mutated:
+                    self._on_mutated()
+        except BaseException:
+            for folder in moved:
+                shutil.rmtree(folder, ignore_errors=True)
+            raise
 
     def _run_import(
         self,
@@ -438,79 +591,57 @@ class TransferManager:
         duplicate_policy: str,
         target_project_id: int | None,
     ) -> None:
-        backup_path: Path | None = None
-        created_stored: list[str] = []
-        try:
-            with TemporaryDirectory(prefix=".xrd-import-", dir=self.store.root / "cache") as tmp:
-                tmp_dir = Path(tmp)
-                with ZipFile(path, "r") as zf:
-                    payload = json.loads(zf.read("data.json").decode("utf-8"))
-                    blob_members = [n for n in zf.namelist() if n.startswith("blobs/") and not n.endswith("/")]
-                    task.total = max(len(blob_members) + 2, 1)
-                    task.phase = "解压原始数据文件"
-                    blob_paths: dict[str, Path] = {}
-                    for idx, member in enumerate(blob_members):
-                        if task.cancel.is_set():
-                            task.status = "cancelled"
-                            return
-                        sha = member.split("/", 1)[1]
-                        dest = tmp_dir / sha
-                        with zf.open(member, "r") as src, dest.open("wb") as out:
-                            shutil.copyfileobj(src, out, 1 << 20)
-                        if sha256_of_file(dest) != sha:
-                            raise TransferError(f"文件 {sha[:12]} 校验失败，归档包可能已损坏")
-                        blob_paths[sha] = dest
-                        task.bytes_processed += dest.stat().st_size
-                        task.done = idx + 1
-
-                if mode == "restore":
-                    task.phase = "备份当前数据"
-                    backup_path = self._backup_before_restore()
-                    self._wipe_library_for_restore()
-                elif mode == "as_new":
-                    existing_names = {
-                        r["name"] for r in self.db.query_all("SELECT name FROM projects WHERE deleted_at IS NULL")
-                    }
-                    need_suffix = any(p["name"] in existing_names for p in payload.get("projects", []))
-                    payload = _remap_payload_uuids(
-                        payload, project_name_suffix=" (导入)" if need_suffix else ""
-                    )
-
-                task.phase = "写入数据库与项目库"
-                summary = apply_serialized_payload(
-                    self.db,
-                    self.store,
-                    payload,
-                    blob_resolver=lambda sha: blob_paths.get(sha),
-                    mark_dirty=True,
-                    duplicate_policy=duplicate_policy,
-                    match_project_by_name=(mode == "merge"),
-                    target_project_id=target_project_id,
-                    created_stored_out=created_stored,
-                )
-                task.done = task.total
-                if self._on_mutated:
-                    self._on_mutated()
-                task.result = {
-                    **summary,
-                    "mode": mode,
-                    "backupPath": str(backup_path) if backup_path else None,
-                }
-                task.phase = "完成"
-                task.status = "done"
-        except Exception as exc:
-            for rel in created_stored:
-                self.store.remove_stored(rel)
+        if not self.db.library_operation.acquire(blocking=False):
+            task.error = "正在同步或导入数据，请等待完成后再试"
             task.status = "error"
+            return
+        task.result = {"mode": mode, "backupPath": None}
+        try:
+            with TemporaryDirectory(prefix=".xrd-import-", dir=self.store.root / "cache",
+                                    ignore_cleanup_errors=True) as tmp:
+                tmp_dir = Path(tmp)
+                task.phase = "解压并校验原件"
+                manifest, payload = _read_package(path, tmp_dir, task)
+                if mode == "restore":
+                    if manifest["scope"] != "library":
+                        raise TransferError("只有整库备份包才能执行「整库替换恢复」")
+                    summary = self._restore(task, tmp_dir, payload)
+                else:
+                    if mode == "as_new":
+                        names = {r["name"] for r in self.db.query_all("SELECT name FROM projects WHERE deleted_at IS NULL")}
+                        need_suffix = any(p["name"] in names for p in payload["projects"])
+                        payload = _remap_payload_uuids(payload, project_name_suffix=" (导入)" if need_suffix else "")
+                    task.phase = "写入数据库与项目库"
+                    created: list[str] = []
+                    replaced: list[str] = []
+                    try:
+                        with self.db.transaction():
+                            summary = apply_serialized_payload(
+                                self.db, self.store, payload, blob_resolver=lambda sha: tmp_dir / sha,
+                                mark_dirty=True, duplicate_policy=duplicate_policy,
+                                match_project_by_name=(mode == "merge"), target_project_id=target_project_id,
+                                created_stored_out=created, replaced_stored_out=replaced,
+                            )
+                            if self._on_mutated:
+                                self._on_mutated()
+                    except Exception:
+                        for rel in created:
+                            self.store.remove_stored(rel)
+                        raise
+                    for rel in replaced:
+                        with suppress(OSError):
+                            self.store.remove_stored(rel)
+            task.done = task.total
+            task.result.update(summary)
+            task.phase = "完成"
+            task.status = "done"
+        except Exception as exc:
             task.error = getattr(exc, "reason", f"导入归档包失败：{exc}")
             task.detail = str(exc)
-
-    def _wipe_library_for_restore(self) -> None:
-        """整库恢复前清空当前项目树与存储目录（已先备份至 backups/）。"""
-        for pid in [r["id"] for r in self.db.query_all("SELECT id FROM projects")]:
-            paths = self.db.purge_project(pid, record_tombstone=True)
-            for rel in paths:
-                self.store.remove_stored(rel)
+            task.phase = "已取消" if task.cancel.is_set() else "导入失败"
+            task.status = "cancelled" if task.cancel.is_set() else "error"
+        finally:
+            self.db.library_operation.release()
 
 
 def _should_apply_incoming(
@@ -545,6 +676,7 @@ def apply_serialized_payload(
     match_project_by_name: bool = False,
     target_project_id: int | None = None,
     created_stored_out: list[str] | None = None,
+    replaced_stored_out: list[str] | None = None,
     strict_lww: bool = False,
 ) -> dict[str, int]:
     """将序列化后的库数据落入本地 SQLite 与 DataStore（导入与同步共用）。"""
@@ -906,7 +1038,7 @@ def apply_serialized_payload(
             preset_id = pr["id"] if pr else None
 
         existing = db.query_one("SELECT * FROM analyses WHERE uuid = ?", (a["uuid"],))
-        if existing is None and int(a.get("is_active", 1)) == 1:
+        if duplicate_policy != "restore" and existing is None and int(a.get("is_active", 1)) == 1:
             existing = db.query_one(
                 "SELECT * FROM analyses WHERE dataset_id = ? AND is_active = 1", (did,)
             )
@@ -1044,11 +1176,8 @@ def apply_serialized_payload(
                         samp_folder = db.sample_storage_folder(sid)
                         replaced_stored, _ = store.import_sample_cex(blob_path, proj_folder, samp_folder, c["name"])
                         created_stored.append(replaced_stored)
-                        old_stored = row["stored_path"]
                         new_stored = replaced_stored
                         new_hash = c["file_hash"]
-                        if old_stored and old_stored != new_stored:
-                            store.remove_stored(old_stored)
                 db.execute(
                     """UPDATE ec_cells SET sample_id=?, name=?, stored_path=?, file_hash=?,
                               active_mass_mg=?, meta_json=?, updated_at=?, deleted_at=?,
@@ -1060,6 +1189,11 @@ def apply_serialized_payload(
                         c.get("deleted_at"), dirty_val, int(c.get("sync_rev", 0)), row["id"],
                     ),
                 )
+                if row["stored_path"] and row["stored_path"] != new_stored:
+                    if replaced_stored_out is not None:
+                        replaced_stored_out.append(row["stored_path"])
+                    else:
+                        store.remove_stored(row["stored_path"])
                 counts["updated"] += 1
         else:
             blob_path = _local_blob_by_hash(c["file_hash"])
@@ -1214,9 +1348,10 @@ def apply_serialized_payload(
                     fit_json, updated_at, deleted_at, dirty, sync_rev)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    h["uuid"], sid, h["kind"], h["name"], h.get("source_path") or filename,
+                    h["uuid"], sid, h["kind"], h["name"],
+                    filename if h.get("source_path") is None else h["source_path"],
                     stored, h["sha256"], int(h["point_count"]), h.get("fit_json"),
-                    h.get("updated_at") or datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+                    h.get("updated_at", datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")),
                     h.get("deleted_at"), dirty_val, int(h.get("sync_rev", 0)),
                 ),
             )

@@ -374,6 +374,11 @@ Inspector 参数预设区、峰表双击左界/右界。
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
   v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
   `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **0.6.1 P0 安全与一致性修复（基于 v0.6.0，业务库维持 `SCHEMA_VERSION = 16`）**:
+  - 同步与整库恢复（`G01–G04`）:`db.py` 新增 `library_operation` 互斥锁与 `sync_tombstones.project_uuid` 幂等列扩展（旧记录保持 `NULL` 隔离）；`transfer.py` / `engine_sync.py` / `serialization.py` 实现缺失原件导出阻断、损坏包预检、整库恢复原子暂存与失败回滚、按项目范围双向过滤删除墓碑及 Blob 上传完成前禁发 `ops/`；`TransferDialog.tsx` 与 `SyncSettingsTab.tsx` 补齐恢复前草稿刷盘、恢复后状态清理与范围删除提示。
+  - XRD 核心缓存与防误写（`X01–X03`）:`pipeline.py` 引入 `CachedCurve` 与基于网格内容摘要/`x_axis_type`/`wavelength` 的指纹，补全 `validate_params` 类型/非有限数/裁剪后点数/多项式阶数校验；`stores/index.ts`、`StatusBar.tsx`、`xrdCompareStore.ts`、`XrdCompareWorkspace.tsx` 实现预览失败全阶段阻断刷库及叠加对比按字段原子批量合并。
+  - 电化学循环对比与 GITT（`A01–A04`）:`cex_viewer.py` 与 `overview.py` 统一无正式循环/空交集不伪造保持率与均效口径；质量写回失效旧 GITT 拟合且已存快照强制重验；新增 `app/src/features/echem/cex/gittConsistency.ts`，统一 `CexGittView.tsx` 导出快照、坐标轴、手动质量保留与混合质量单位回退（比容量轴缺失不回退到 `mAh`）。
+  - 回归测试增量:`engine/tests/test_p0_sync_transfer.py`、`engine/tests/test_p0_xrd.py`、`engine/tests/test_p0_echem.py`、`app/tests/p0-xrd-safety.test.cjs`、`app/tests/p0-gitt-consistency.test.cjs`。
 - **0.6.0 电化学总览、统一协议与缓存架构**:
   - 新增后端模块（`engine/xrd_engine/electrochem/`）:`ec_cache.py`（本机独立 `ec_cache.db`，含 `ec_file_index` 文件索引表与 `ec_tier1_cache` 内容 SHA-256 分层摘要缓存表 + `ec_cex_display` 独立展示缓存）、`cex_pool.py`（`spawn`-safe 只读多进程冷解析池，前台 `cex.open` 走 `pool.foreground()` 优先抢占）、`cex_protocol.py`（LAND Format 55 原始程序解析 + 活化圈 / 倍率阶段 / GITT 边界与脉冲质量统一识别，被 `cex.procedure` / `cex_viewer.py` / `cex_gitt.py` / `overview.py` 共享）、`overview.py`（文件夹级性能总览分页扫描、批量汇总、后台预热与 xlsx/csv 流式防公式注入导出）。
   - 新增命令:`ec.overview_list`、`ec.overview_batch`、`ec.overview_prewarm`、`ec.overview_export`、`cex.procedure`。

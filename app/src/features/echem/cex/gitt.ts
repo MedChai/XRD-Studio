@@ -127,6 +127,7 @@ export interface GittFittedSegment {
 }
 
 export interface GittFitResult {
+  fitId?: string;
   algorithm: string;
   sha256: string;
   protocolStyle: string;
@@ -148,7 +149,8 @@ export interface GittSavedRecord {
     segments?: string[] | null;
     massOverrideMg?: number | null;
   };
-  result: GittFitResult;
+  result: GittFitResult | null;
+  staleReason?: string | null;
   updatedAt: string | null;
   cellId: number;
 }
