@@ -94,6 +94,9 @@ def _replace_prefix(value: str, old_prefix: str, new_prefix: str) -> str:
     return new_prefix + value[len(old_prefix):]
 
 
+_MULTI_SLASH_RE = re.compile(r"/+")
+
+
 def _subtree_sql(column: str, prefix: str) -> tuple[str, tuple[str, str, str]]:
     return f"({column} = ? OR ({column} >= ? AND {column} < ?))", (prefix, prefix + "/", prefix + "0")
 
@@ -108,6 +111,139 @@ def _scope_sql(key: str, subtree: bool) -> tuple[str, tuple]:
     if not key:
         return "key IS NOT NULL", ()
     return "(key = ? OR (key >= ? AND key < ?))", (key, key + "/", key + "0")
+
+
+def normalize_scope_path(raw: object) -> str:
+    """Normalize a relative watch path key: backslash -> slash, collapse slashes, strip edges."""
+    if not isinstance(raw, str):
+        raise FolderWatchError("目录范围参数无效")
+    cleaned = _MULTI_SLASH_RE.sub("/", raw.replace("\\", "/")).strip("/")
+    if not cleaned:
+        return ""
+    return path_key(cleaned)
+
+
+def parse_scope_params(
+    p: dict,
+    *,
+    fallback_field: str = "scopeKey",
+    alt_fallback_field: str | None = None,
+) -> tuple[list[str] | None, list[str] | None, str]:
+    """Parse optional scopeKeys / directKeys arrays and legacy single scope key from payload."""
+    raw_scope_keys = p.get("scopeKeys")
+    if raw_scope_keys is None:
+        scope_keys: list[str] | None = None
+    elif isinstance(raw_scope_keys, list) and all(isinstance(k, str) for k in raw_scope_keys):
+        scope_keys = raw_scope_keys
+    else:
+        raise FolderWatchError("目录范围参数无效")
+
+    raw_direct_keys = p.get("directKeys")
+    if raw_direct_keys is None:
+        direct_keys: list[str] | None = None
+    elif isinstance(raw_direct_keys, list) and all(isinstance(k, str) for k in raw_direct_keys):
+        direct_keys = raw_direct_keys
+    else:
+        raise FolderWatchError("目录范围参数无效")
+
+    if fallback_field in p:
+        raw_fallback = p.get(fallback_field)
+    elif alt_fallback_field is not None and alt_fallback_field in p:
+        raw_fallback = p.get(alt_fallback_field)
+    else:
+        raw_fallback = ""
+    if raw_fallback is None:
+        fallback_key = ""
+    elif isinstance(raw_fallback, str):
+        fallback_key = raw_fallback
+    else:
+        raise FolderWatchError("目录范围参数无效")
+
+    return scope_keys, direct_keys, fallback_key
+
+
+def normalize_scope_selection(
+    scope_keys: list[str] | None,
+    direct_keys: list[str] | None,
+    fallback_key: str = "",
+) -> tuple[bool, list[str], list[str]]:
+    """Normalize multi-folder scope selection with ancestor deduplication.
+
+    Returns (is_legacy, normalized_scope_keys, normalized_direct_keys).
+    When both scope_keys and direct_keys are None, is_legacy is True and callers
+    should fall back to _scope_sql(fallback_key, subtree=True).
+    """
+    del fallback_key  # Retained in signature for callers' convenience.
+    if scope_keys is None and direct_keys is None:
+        return True, [], []
+
+    scope_set = {normalize_scope_path(k) for k in (scope_keys or ())}
+    direct_set = {normalize_scope_path(k) for k in (direct_keys or ())}
+
+    if "" in scope_set:
+        return False, [""], []
+
+    kept_scopes: list[str] = []
+    for k in sorted(scope_set, key=lambda s: (len(s), s)):
+        if not any(k.startswith(ancestor + "/") for ancestor in kept_scopes):
+            kept_scopes.append(k)
+
+    kept_directs = sorted(
+        dk for dk in direct_set
+        if not any(dk == ancestor or dk.startswith(ancestor + "/") for ancestor in kept_scopes)
+    )
+    return False, sorted(kept_scopes), kept_directs
+
+
+def multi_scope_sql(
+    scope_keys: list[str] | None,
+    direct_keys: list[str] | None,
+    *,
+    fallback_key: str = "",
+    key_col: str = "key",
+    parent_col: str | None = "parent",
+) -> tuple[str, tuple]:
+    """Build SQL WHERE predicate for multi-scope (subtree + direct) filtering.
+
+    - Legacy fallback when both scope_keys and direct_keys are None.
+    - Empty explicit selection returns ("1 = 0", ()).
+    - Full-root match when "" is in scope_keys.
+    - Uses parent_col = ? when available (e.g. ec_watch_files), or derives direct
+      membership from key_col (e.g. ec_watch_history) without LIKE wildcard issues.
+    - Always wraps compound OR predicates in parentheses for safe AND chaining.
+    """
+    is_legacy, norm_scopes, norm_directs = normalize_scope_selection(
+        scope_keys, direct_keys, fallback_key,
+    )
+    if is_legacy:
+        if key_col == "key":
+            return _scope_sql(fallback_key, subtree=True)
+        if not fallback_key:
+            return f"{key_col} IS NOT NULL", ()
+        return _subtree_sql(key_col, fallback_key)
+
+    if norm_scopes == [""]:
+        return f"{key_col} IS NOT NULL", ()
+    if not norm_scopes and not norm_directs:
+        return "1 = 0", ()
+
+    clauses: list[str] = []
+    args: list[object] = []
+    for sk in norm_scopes:
+        sub_sql, sub_args = _subtree_sql(key_col, sk)
+        clauses.append(sub_sql)
+        args.extend(sub_args)
+    for dk in norm_directs:
+        if parent_col is not None:
+            clauses.append(f"{parent_col} = ?")
+            args.append(dk)
+        elif dk == "":
+            clauses.append(f"instr({key_col}, '/') = 0")
+        else:
+            clauses.append(f"({key_col} >= ? AND {key_col} < ? AND instr(substr({key_col}, ?), '/') = 0)")
+            args.extend((dk + "/", dk + "0", len(dk) + 2))
+
+    return f"({key_col} IS NOT NULL AND ({' OR '.join(clauses)}))", tuple(args)
 
 
 def _covered(key: str, gaps: dict[str, Gap]) -> bool:

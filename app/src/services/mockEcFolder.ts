@@ -7,11 +7,15 @@ import type {
   OverviewBatchItem,
   OverviewCacheSource,
   OverviewChangeKind,
+  OverviewFolderCounts,
+  OverviewFolderNode,
+  OverviewFoldersResponse,
   OverviewKind,
   OverviewOptions,
   OverviewTerminalStatus,
   RateStage,
 } from "../features/echem/overview/model";
+import { matchesScopeFilter, normalizeMultiScope } from "../features/echem/overview/scopeTree";
 import type { EngineResponse } from "../types/engine";
 import type {
   CellAnnotation,
@@ -90,8 +94,11 @@ const demo: DemoFile[] = [
   { id: 6, key: "伏安/CV02.txt", kind: "CV", change: "new", changeKind: "updated", introduced: 1, size: 21500, mtimeNs: nsDaysAgo(5), firstSeenAt: isoDaysAgo(5), startTime: localDateTimeDaysAgo(5), digest: "demo-cv-02", cacheHint: "disk" },
   { id: 7, key: "阻抗/B02.txt", kind: "EIS", change: "new", changeKind: "new", introduced: 2, size: 9600, mtimeNs: nsDaysAgo(1), firstSeenAt: isoDaysAgo(1), startTime: localDateTimeDaysAgo(1), digest: "demo-eis-b02", cacheHint: "memory" },
   { id: 8, key: "阻抗/B03_无拟合.txt", kind: "EIS", change: "new", changeKind: "seen", introduced: 1, size: 8400, mtimeNs: nsDaysAgo(25), firstSeenAt: null, startTime: localDateTimeDaysAgo(25), digest: "demo-eis-b03", cacheHint: "none" },
+  // Item 22 多层目录演示：混合目录（含直属文件 + 子目录）、3 级子目录、空目录
+  { id: 20, key: "循环/子批次A/A09_混合直属.cex", kind: "cex", change: "new", changeKind: "new", introduced: 1, size: 302000, mtimeNs: nsDaysAgo(1.2), firstSeenAt: isoDaysAgo(1.2), startTime: localDateTimeDaysAgo(2), digest: "demo-cex-a09-mixed", cacheHint: "disk", programType: "cycling", terminalStatus: "completed", channel: "015", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
+  { id: 21, key: "循环/子批次A/复测/A10_三级子目录.cex", kind: "cex", change: "new", changeKind: "new", introduced: 1, size: 298000, mtimeNs: nsDaysAgo(0.8), firstSeenAt: isoDaysAgo(0.8), startTime: localDateTimeDaysAgo(1), digest: "demo-cex-a10-nested", cacheHint: "memory", programType: "cycling", terminalStatus: "completed", channel: "016", plannedRateC: 1.0, plannedRateLabel: "1C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
 ];
-const branches: string[] = ["循环", "伏安", "阻抗"];
+const branches: string[] = ["循环", "循环/子批次A", "循环/子批次A/复测", "循环/空目录", "伏安", "阻抗"];
 
 interface MockCopyRecord {
   sourcePath: string;
@@ -156,12 +163,17 @@ function listing(scope: string) {
   const { path, version, seenRevision } = active.root;
   const copies = active.copies ?? [];
   const norm = (value: string) => value.replace(/\\/g, "/").toLowerCase();
-  const entries = scope
-    ? demo.filter((file) => {
-        const parent = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
-        return parent === scope && file.introduced <= Math.max(1, version);
-      })
-    : branches.map((branch) => ({ key: branch, kind: "folder" as const }));
+  const childFolders = branches
+    .filter((branch) => {
+      const parent = branch.includes("/") ? branch.slice(0, branch.lastIndexOf("/")) : "";
+      return parent === scope;
+    })
+    .map((branch) => ({ key: branch, kind: "folder" as const }));
+  const childFiles = demo.filter((file) => {
+    const parent = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
+    return parent === scope && file.introduced <= Math.max(1, version);
+  });
+  const entries = [...childFolders, ...childFiles];
   return {
     version,
     seenRevision,
@@ -476,9 +488,13 @@ interface MockReplicateStore {
   groupPrefs: Record<string, GroupPref>;
 }
 
+export const MOCK_DEFAULT_EXCLUDED_DIGESTS: readonly string[] = [
+  "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f05",
+];
+
 function defaultMockReplicateStore(): MockReplicateStore {
   const now = new Date().toISOString();
-  const badDigest = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f05";
+  const badDigest = MOCK_DEFAULT_EXCLUDED_DIGESTS[0];
   return {
     nextGroupId: 1,
     annotationsByDigest: {
@@ -493,6 +509,8 @@ function defaultMockReplicateStore(): MockReplicateStore {
         excludeHistory: [{ action: "exclude", reason: "首圈短路，充进去放不出电", at: now }],
         note: "浏览器演示预置异常电池",
         canonicalRelPath: null,
+        lastRootKey: active?.root.path.toLowerCase() ?? "",
+        lastKind: "cex",
         lastRelPath: "循环/AM10-10_0.5C_异常短路.cex",
         lastFileName: "AM10-10_0.5C_异常短路.cex",
         updatedAt: now,
@@ -534,19 +552,108 @@ function findDigestGroupId(rep: MockReplicateStore, digest: string): number | nu
   return g ? g.id : null;
 }
 
+function inferMockKind(digest: string, fileName?: string): OverviewKind | undefined {
+  const found = demo.find((f) => f.digest === digest);
+  if (found) return found.kind;
+  const lower = (fileName ?? "").toLowerCase();
+  if (lower.endsWith(".cex")) return "cex";
+  if (lower.includes("cv")) return "CV";
+  if (lower.includes("eis") || lower.includes("imp")) return "EIS";
+  return undefined;
+}
+
+function emptyCounts(): OverviewFolderCounts {
+  return { total: 0, cex: 0, cv: 0, eis: 0 };
+}
+
+function addCount(target: OverviewFolderCounts, kind: OverviewKind) {
+  target.total += 1;
+  if (kind === "cex") target.cex += 1;
+  else if (kind === "CV") target.cv += 1;
+  else if (kind === "EIS") target.eis += 1;
+}
+
+function buildMockFoldersResponse(): OverviewFoldersResponse {
+  const version = active?.root.version ?? 1;
+  const rootPath = active?.root.path ?? "";
+  const rootName = rootPath.split(/[\\/]/).filter(Boolean).pop() ?? (rootPath || "总文件夹");
+  const folderSet = new Set<string>(branches);
+  const directByFolder = new Map<string, OverviewFolderCounts>();
+  const subtreeByFolder = new Map<string, OverviewFolderCounts>();
+  const rootDirectCounts = emptyCounts();
+  const totalCounts = emptyCounts();
+
+  const ensureDir = (dir: string) => {
+    if (!dir) return;
+    folderSet.add(dir);
+    if (!directByFolder.has(dir)) directByFolder.set(dir, emptyCounts());
+    if (!subtreeByFolder.has(dir)) subtreeByFolder.set(dir, emptyCounts());
+    const idx = dir.lastIndexOf("/");
+    if (idx > 0) ensureDir(dir.slice(0, idx));
+  };
+
+  for (const b of branches) ensureDir(b);
+  for (const file of demo) {
+    if (file.introduced > Math.max(1, version)) continue;
+    addCount(totalCounts, file.kind);
+    const dir = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
+    if (!dir) {
+      addCount(rootDirectCounts, file.kind);
+    } else {
+      ensureDir(dir);
+      addCount(directByFolder.get(dir)!, file.kind);
+      let cursor = dir;
+      while (cursor) {
+        addCount(subtreeByFolder.get(cursor)!, file.kind);
+        const slash = cursor.lastIndexOf("/");
+        cursor = slash > 0 ? cursor.slice(0, slash) : "";
+      }
+    }
+  }
+
+  const folders: OverviewFolderNode[] = [...folderSet]
+    .sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }))
+    .map((dir) => {
+      const slash = dir.lastIndexOf("/");
+      const parent = slash > 0 ? dir.slice(0, slash) : "";
+      const name = slash > 0 ? dir.slice(slash + 1) : dir;
+      const depth = dir.split("/").length;
+      return {
+        key: dir,
+        name,
+        parent,
+        depth,
+        directCounts: directByFolder.get(dir) ?? emptyCounts(),
+        subtreeCounts: subtreeByFolder.get(dir) ?? emptyCounts(),
+      };
+    });
+
+  return {
+    rootId: active?.root.id ?? 0,
+    rootName,
+    version,
+    rootDirectCounts,
+    totalCounts,
+    folders,
+  };
+}
+
 function handleMockReplicate(cmd: string, payload: Record<string, unknown>): EngineResponse<unknown> | undefined {
   switch (cmd) {
     case "ec.replicate_meta_load": {
       const rep = loadMockRep();
       const rootId = payload.rootId == null ? null : Number(payload.rootId);
       const scope = String(payload.scopeKey ?? "");
+      const scopeKeys = Array.isArray(payload.scopeKeys) ? (payload.scopeKeys as string[]) : undefined;
+      const directKeys = Array.isArray(payload.directKeys) ? (payload.directKeys as string[]) : undefined;
       if (rootId != null && (!active || active.root.id !== rootId)) {
         return fail("跟踪文件夹不存在");
       }
       const resolvedByFileId: Record<number, ResolvedCellMeta> = {};
       if (rootId != null) {
         for (const file of demo) {
-          if (scope && file.key !== scope && !file.key.startsWith(`${scope}/`)) continue;
+          const folderPath = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
+          if (!matchesScopeFilter(folderPath, { scopeKey: scope, scopeKeys, directKeys })) continue;
           resolvedByFileId[file.id] = {
             fileId: file.id,
             digest: file.digest,
@@ -622,6 +729,10 @@ function handleMockReplicate(cmd: string, payload: Record<string, unknown>): Eng
         }
         if (item.relativePath !== undefined) next.lastRelPath = item.relativePath;
         if (item.fileName !== undefined) next.lastFileName = item.fileName;
+        if (active?.root.path) next.lastRootKey = active.root.path.toLowerCase();
+        if (!next.lastKind) {
+          next.lastKind = inferMockKind(digest, next.lastFileName);
+        }
         if (Object.prototype.hasOwnProperty.call(item, "starred") && typeof item.starred === "boolean") {
           next.starred = item.starred;
           next.starredAt = item.starred ? now : null;
@@ -970,15 +1081,28 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
       store();
       return ok(state());
     }
+    case "ec.overview_folders": {
+      if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹不存在");
+      return ok(buildMockFoldersResponse());
+    }
     case "ec.overview_list": {
       if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹不存在");
       const scope = String(payload.key ?? "");
+      const rawScopeKeys = Array.isArray(payload.scopeKeys) ? (payload.scopeKeys as string[]) : undefined;
+      const rawDirectKeys = Array.isArray(payload.directKeys) ? (payload.directKeys as string[]) : undefined;
+      const hasMulti = (rawScopeKeys && rawScopeKeys.length > 0) || (rawDirectKeys && rawDirectKeys.length > 0);
+      const normMulti = hasMulti ? normalizeMultiScope(rawScopeKeys, rawDirectKeys) : undefined;
       const cursor = Number(payload.cursor ?? 0);
       const limit = Math.min(500, Math.max(1, Number(payload.limit ?? 200)));
-      const matched = demo.filter((file) => (
-        file.introduced <= Math.max(1, active!.root.version)
-        && (!scope || file.key === scope || file.key.startsWith(`${scope}/`))
-      ));
+      const matched = demo.filter((file) => {
+        if (file.introduced > Math.max(1, active!.root.version)) return false;
+        const folderPath = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
+        return matchesScopeFilter(folderPath, {
+          scopeKey: scope,
+          scopeKeys: normMulti?.scopeKeys,
+          directKeys: normMulti?.directKeys,
+        });
+      });
       const slice = matched.slice(cursor, cursor + limit);
       const items = slice.map((file) => {
         const folderPath = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
@@ -1002,6 +1126,7 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
         version: active.root.version,
         rootId: active.root.id,
         scopeKey: scope,
+        ...(normMulti ? { scopeKeys: normMulti.scopeKeys, directKeys: normMulti.directKeys } : {}),
         total: matched.length,
         items,
         next: cursor + items.length < matched.length ? cursor + items.length : null,

@@ -17,7 +17,12 @@ from ..database.db import Database
 from .cex_protocol import analyze_protocol_from_data
 from .ec_cache import Tier1CexAdapter, light_cycles_from_tier1, rate_rows_from_tier1, schema_version
 from .folder_scan import path_key
-from .folder_watch import FolderWatchError, _scope_sql
+from .folder_watch import (
+    FolderWatchError,
+    multi_scope_sql,
+    normalize_scope_selection,
+    parse_scope_params,
+)
 from .overview import (
     _terminal,
     compute_cell_health,
@@ -869,6 +874,9 @@ class HubStore:
         root_path: str = "",
         scope_key: str = "",
         file_ids: list[int] | None = None,
+        *,
+        scope_keys: list[str] | None = None,
+        direct_keys: list[str] | None = None,
     ) -> tuple[dict[str, dict], dict[str, dict], list[Any]]:
         """Resolve ec_watch_files against hub_ec_links & hub_inbox_ignores using 3-tier chain.
 
@@ -902,7 +910,12 @@ class HubStore:
         if root_id is None:
             return {}, {}, []
 
-        scope_sql, scope_args = _scope_sql(scope_key, subtree=True)
+        scope_sql, scope_args = multi_scope_sql(
+            scope_keys, direct_keys, fallback_key=scope_key, key_col="key", parent_col="parent",
+        )
+        hist_scope_sql, hist_scope_args = multi_scope_sql(
+            scope_keys, direct_keys, fallback_key=scope_key, key_col="key", parent_col=None,
+        )
         if file_ids:
             scope_sql = f"id IN ({','.join('?' for _ in file_ids)})"
             scope_args = tuple(file_ids)
@@ -916,13 +929,13 @@ class HubStore:
         if file_ids:
             if not file_rows:
                 return {}, {}, []
-            scope_sql = f"key IN ({','.join('?' for _ in file_rows)})"
-            scope_args = tuple(row["key"] for row in file_rows)
+            hist_scope_sql = f"key IN ({','.join('?' for _ in file_rows)})"
+            hist_scope_args = tuple(row["key"] for row in file_rows)
         history_rows = self.db.query_all(
             f"""SELECT key, digest FROM ec_watch_history
-                WHERE root_id = ? AND {scope_sql}
+                WHERE root_id = ? AND {hist_scope_sql}
                 ORDER BY until_version DESC, since_version DESC""",
-            (root_id, *scope_args),
+            (root_id, *hist_scope_args),
         )
         history_by_key: dict[str, list[str]] = {}
         for h in history_rows:
@@ -2101,6 +2114,85 @@ class HubStore:
                     conn.execute("RELEASE hub_undo")
         return {"ok": not failed, "succeededCount": len(ops) - len(failed), "failed": failed}
 
+    def _resolve_excluded_by_file_id(
+        self,
+        root_id: int | None,
+        root_key: str,
+        file_rows: list[Any],
+        scope_key: str,
+        *,
+        scope_keys: list[str] | None = None,
+        direct_keys: list[str] | None = None,
+    ) -> set[int]:
+        """Resolve file IDs marked excluded=1 in ec_cell_annotations (3-tier chain matching ec_replicates)."""
+        if root_id is None or not file_rows:
+            return set()
+        has_ann = self.db.query_one(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ec_cell_annotations'"
+        )
+        if has_ann is None:
+            return set()
+        ann_rows = self.db.query_all(
+            "SELECT digest, excluded, last_root_key, last_rel_key FROM ec_cell_annotations ORDER BY updated_at DESC, digest ASC"
+        )
+        if not any(bool(r["excluded"]) for r in ann_rows):
+            return set()
+
+        ann_excluded_by_digest: dict[str, bool] = {}
+        ann_by_rel: dict[tuple[str, str], bool] = {}
+        for row in ann_rows:
+            d = (row["digest"] or "").strip().lower()
+            is_ex = bool(row["excluded"])
+            if d:
+                ann_excluded_by_digest[d] = is_ex
+            rk = row["last_root_key"] or ""
+            relk = row["last_rel_key"] or ""
+            if rk and relk and (rk, relk) not in ann_by_rel:
+                ann_by_rel[(rk, relk)] = is_ex
+
+        hist_scope_sql, hist_scope_args = multi_scope_sql(
+            scope_keys, direct_keys, fallback_key=scope_key, key_col="key", parent_col=None,
+        )
+        history_rows = self.db.query_all(
+            f"""SELECT key, digest FROM ec_watch_history
+                WHERE root_id = ? AND {hist_scope_sql}
+                ORDER BY until_version DESC, since_version DESC""",
+            (root_id, *hist_scope_args),
+        )
+        history_by_key: dict[str, list[str]] = {}
+        for h in history_rows:
+            hk = h["key"]
+            hd = (h["digest"] or "").strip().lower()
+            if not hd:
+                continue
+            bucket = history_by_key.setdefault(hk, [])
+            if hd not in bucket:
+                bucket.append(hd)
+
+        excluded_fids: set[int] = set()
+        for frow in file_rows:
+            fid = int(frow["id"])
+            digest = (frow["digest"] or "").strip().lower()
+            file_key = frow["key"] or _norm_rel_path(frow["path"])[1]
+            # Tier 1: exact SHA-256 (an explicit excluded=0 row stops fallback to older history/rel_path).
+            if digest in ann_excluded_by_digest:
+                if ann_excluded_by_digest[digest]:
+                    excluded_fids.add(fid)
+                continue
+            # Tier 2: ec_watch_history evolution chain.
+            hist_match = next(
+                (old_d for old_d in history_by_key.get(file_key, ()) if old_d in ann_excluded_by_digest),
+                None,
+            )
+            if hist_match is not None:
+                if ann_excluded_by_digest[hist_match]:
+                    excluded_fids.add(fid)
+                continue
+            # Tier 3: relative path fallback within the same root.
+            if ann_by_rel.get((root_key, file_key), False):
+                excluded_fids.add(fid)
+        return excluded_fids
+
     def _compute_ec_ledger(
         self,
         root_id: int | None,
@@ -2108,9 +2200,19 @@ class HubStore:
         root_path: str,
         scope_key: str,
         ignore_by_key: dict[str, dict] | None = None,
+        *,
+        scope_keys: list[str] | None = None,
+        direct_keys: list[str] | None = None,
     ) -> tuple[list[dict], dict[str, list[str]], dict[str, int]]:
         """Shared EC inbox & unlinked_count ledger computation (100% single source of truth)."""
-        resolved_ec_by_fid, _, file_rows = self._resolve_ec_bindings(root_id, root_key, root_path, scope_key)
+        resolved_ec_by_fid, _, file_rows = self._resolve_ec_bindings(
+            root_id, root_key, root_path, scope_key,
+            scope_keys=scope_keys, direct_keys=direct_keys,
+        )
+        excluded_fids = self._resolve_excluded_by_file_id(
+            root_id, root_key, file_rows, scope_key,
+            scope_keys=scope_keys, direct_keys=direct_keys,
+        )
 
         root_p = Path(root_path) if root_path else None
         by_digest: dict[str, list[Any]] = {}
@@ -2121,7 +2223,7 @@ class HubStore:
             by_digest.setdefault(d, []).append(frow)
 
         ec_items: list[dict] = []
-        ec_pending = ec_linked = ec_ignored = 0
+        ec_pending = ec_linked = ec_ignored = ec_excluded_unlinked = 0
         ec_physical_pending = 0
         for digest, group in by_digest.items():
             # Pick representative row (prefer shortest path, then stable alpha order).
@@ -2135,6 +2237,7 @@ class HubStore:
             res = resolved_ec_by_fid.get(str(fid))
             linked_sample_id = res["sampleId"] if (res and res.get("sampleId") is not None) else None
             is_ignored = bool(res and res.get("ignored"))
+            is_excluded = fid in excluded_fids
             matched_d = res["matchedDigest"] if res else digest
             ignore_info = (
                 (ignore_by_key.get(f"ec:{matched_d}") or ignore_by_key.get(f"ec:{digest}"))
@@ -2148,6 +2251,11 @@ class HubStore:
             elif is_ignored:
                 state = "ignored"
                 ec_ignored += 1
+            elif is_excluded:
+                # Manually excluded unlinked cells stay in ec_cell_annotations (trash bin),
+                # never auto-written to hub_inbox_ignores, and stop counting as pending.
+                state = "excluded"
+                ec_excluded_unlinked += 1
             else:
                 state = "pending"
                 ec_pending += 1
@@ -2182,7 +2290,8 @@ class HubStore:
 
         ec_items.sort(key=lambda x: ((x["folderPath"] or "").lower(), (x["fileName"] or "").lower()))
 
-        snapshot_dup_keys = detect_snapshot_duplicates(ec_items)
+        active_ec_items = [it for it in ec_items if it["state"] != "excluded"]
+        snapshot_dup_keys = detect_snapshot_duplicates(active_ec_items)
         snap_dup_set = set(snapshot_dup_keys)
 
         no_discharge_keys: list[str] = []
@@ -2219,6 +2328,7 @@ class HubStore:
             "ecPending": ec_pending,
             "ecLinked": ec_linked,
             "ecIgnored": ec_ignored,
+            "ecExcludedUnlinked": ec_excluded_unlinked,
             "ecNoDischargePending": len(no_discharge_keys),
             "ecDeadPending": len(dead_cell_keys),
             "ecSnapshotDupPending": snap_dup_healthy_pending,
@@ -2230,7 +2340,9 @@ class HubStore:
     def inbox_load(self, p: dict) -> dict:
         self.ensure_migrated_from_legacy_groups()
         root_id, root_key, root_path = self._resolve_root(p.get("rootId"))
-        scope_key = _norm_scope_key(p.get("scopeKey", ""))
+        scope_keys, direct_keys, raw_scope_key = parse_scope_params(p, fallback_field="scopeKey")
+        scope_key = _norm_scope_key(raw_scope_key)
+        is_legacy, norm_scopes, norm_directs = normalize_scope_selection(scope_keys, direct_keys, scope_key)
 
         root_version = 0
         if root_id is not None:
@@ -2241,9 +2353,10 @@ class HubStore:
         ignore_by_key = {r["item_key"]: _ignore_dict(r) for r in ignore_rows}
 
         ec_items, prescreen, ledger = self._compute_ec_ledger(
-            root_id, root_key, root_path, scope_key, ignore_by_key=ignore_by_key
+            root_id, root_key, root_path, scope_key, ignore_by_key=ignore_by_key,
+            scope_keys=scope_keys, direct_keys=direct_keys,
         )
-        ec_clusters = build_ec_clusters(ec_items)
+        ec_clusters = build_ec_clusters([it for it in ec_items if it["state"] != "excluded"])
 
         # XRD inbox items
         xrd_link_rows = self.db.query_all("SELECT dataset_id, sample_id FROM hub_xrd_links")
@@ -2293,7 +2406,7 @@ class HubStore:
                 "ignoreInfo": ign if state == "ignored" else None,
             })
 
-        return {
+        out = {
             "rootId": root_id,
             "rootPath": root_path,
             "rootVersion": root_version,
@@ -2304,17 +2417,27 @@ class HubStore:
             "prescreen": prescreen,
             "counts": {
                 **ledger,
+                "excludedUnlinkedEcCount": ledger["ecExcludedUnlinked"],
                 "xrdPending": xrd_pending,
                 "xrdLinked": xrd_linked,
                 "xrdIgnored": xrd_ignored,
             },
         }
+        if not is_legacy:
+            out["scopeKeys"] = norm_scopes
+            out["directKeys"] = norm_directs
+        return out
 
     def unlinked_count(self, p: dict) -> dict:
         root_id, root_key, root_path = self._resolve_root(p.get("rootId"))
-        scope_key = _norm_scope_key(p.get("scopeKey", ""))
+        scope_keys, direct_keys, raw_scope_key = parse_scope_params(p, fallback_field="scopeKey")
+        scope_key = _norm_scope_key(raw_scope_key)
+        is_legacy, norm_scopes, norm_directs = normalize_scope_selection(scope_keys, direct_keys, scope_key)
 
-        _, _, ledger = self._compute_ec_ledger(root_id, root_key, root_path, scope_key)
+        _, _, ledger = self._compute_ec_ledger(
+            root_id, root_key, root_path, scope_key,
+            scope_keys=scope_keys, direct_keys=direct_keys,
+        )
 
         pending_xrd_row = self.db.query_one(
             """SELECT COUNT(*) FROM datasets d
@@ -2327,7 +2450,7 @@ class HubStore:
         pending_xrd = int(pending_xrd_row[0]) if pending_xrd_row else 0
 
         strict_valid = ledger["ecValidPending"]
-        return {
+        out = {
             "rootId": root_id,
             "rootPath": root_path,
             "physicalPendingEcCount": ledger["ecPhysicalPending"],
@@ -2341,4 +2464,9 @@ class HubStore:
             "validPendingEcCount": strict_valid,
             "pendingXrdCount": pending_xrd,
             "ignoredEcCount": ledger["ecIgnored"],
+            "excludedUnlinkedEcCount": ledger["ecExcludedUnlinked"],
         }
+        if not is_legacy:
+            out["scopeKeys"] = norm_scopes
+            out["directKeys"] = norm_directs
+        return out

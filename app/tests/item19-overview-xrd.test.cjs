@@ -18,6 +18,9 @@ function loadTs(relative, imports = {}, globals = {}) {
   run(
     (name) => {
       if (Object.prototype.hasOwnProperty.call(imports, name)) return imports[name];
+      if (name === "./scopeTree" || name === "../echem/overview/scopeTree") {
+        return loadTs("features/echem/overview/scopeTree.ts");
+      }
       if (name.endsWith("package.json")) return { version: "0.0.0-test" };
       return require(name);
     },

@@ -48,9 +48,54 @@ export interface CellAnnotation {
   excludeHistory: ExcludeHistoryEntry[];
   note: string;
   canonicalRelPath: string | null;
+  lastRootKey?: string;
   lastRelPath: string;
   lastFileName: string;
+  lastKind?: "cex" | "CV" | "EIS";
   updatedAt: string;
+}
+
+/** 结合三级匹配链与指纹映射判断任意类型行（cex / CV / EIS）是否已移入剔除站。 */
+export function resolveRowAnnotation(
+  row: Pick<OverviewRow, "fileId" | "digest">,
+  meta: Pick<ReplicateMetaPayload, "resolvedByFileId" | "annotationsByDigest"> | null | undefined,
+): CellAnnotation | null {
+  if (!meta) return null;
+  const resolved = meta.resolvedByFileId?.[row.fileId];
+  if (resolved) {
+    if (resolved.annotation) return resolved.annotation;
+    if (resolved.matchedDigest && meta.annotationsByDigest?.[resolved.matchedDigest]) {
+      return meta.annotationsByDigest[resolved.matchedDigest];
+    }
+  }
+  if (row.digest && meta.annotationsByDigest?.[row.digest]) {
+    return meta.annotationsByDigest[row.digest];
+  }
+  return null;
+}
+
+export function isRowExcluded(
+  row: Pick<OverviewRow, "fileId" | "digest">,
+  meta: Pick<ReplicateMetaPayload, "resolvedByFileId" | "annotationsByDigest"> | null | undefined,
+): boolean {
+  return resolveRowAnnotation(row, meta)?.excluded === true;
+}
+
+/** 推断剔除记录的文件类型（优先 `lastKind`，其次匹配当前行，再按文件名/路径后缀兜底）。 */
+export function inferAnnotationKind(
+  ann: Pick<CellAnnotation, "lastKind" | "lastFileName" | "lastRelPath" | "digest">,
+  rowByDigest?: ReadonlyMap<string, Pick<OverviewRow, "kind">>,
+): "cex" | "CV" | "EIS" {
+  if (ann.lastKind === "cex" || ann.lastKind === "CV" || ann.lastKind === "EIS") {
+    return ann.lastKind;
+  }
+  const matched = rowByDigest?.get(ann.digest);
+  if (matched) return matched.kind;
+  const text = `${ann.lastFileName ?? ""} ${ann.lastRelPath ?? ""}`.toLowerCase();
+  if (text.includes(".cex")) return "cex";
+  if (/\beis\b|\bimp\b|阻抗/.test(text)) return "EIS";
+  if (/\bcv\b|伏安/.test(text)) return "CV";
+  return "cex";
 }
 
 /** 经后端三级匹配链解析后，直接按 fileId 索引的命中结果 */
@@ -306,6 +351,9 @@ export interface ReplicateBucket {
   validCount: number;
   /** 已剔除数 */
   excludedCount: number;
+  /** 本样品组内已剔除的 fileId 与指纹列表（便于点击「剔 Y」跳转到剔除站定位） */
+  excludedFileIds: number[];
+  excludedDigests: string[];
   /** 同 SHA-256 重复副本数 */
   duplicateCount: number;
   /** 同通道同启动时间旧快照副本数 */
@@ -351,6 +399,8 @@ export interface NonCyclingSampleSummary {
 
 export interface ReplicateStatsResult {
   buckets: ReplicateBucket[];
+  /** 仅含全剔除倍率桶的成员记录（不进主列表/不塞回活跃桶，仅用于 3-Sheet 明细导出保持可追溯） */
+  excludedOnlyMembers: { bucket: ReplicateBucket; member: ReplicateMemberInfo }[];
   byFileId: Map<number, ReplicateMemberInfo>;
   byBucketId: Map<string, ReplicateBucket>;
   rateIndex: Map<number, string>;
@@ -779,7 +829,6 @@ export function computeReplicateStats(
 ): ReplicateStatsResult {
   const isolateProgram = ctx.isolateProgramInReplicate !== false;
   const splitByRate = ctx.splitByRate !== false;
-  const includeExcluded = ctx.includeExcluded === true;
   const collapseSnapshotDups = ctx.collapseSnapshotDups !== false;
   const programTypeFilter = ctx.programTypeFilter ?? "all";
   const tableRate = ctx.tableRate ?? "";
@@ -1042,6 +1091,7 @@ export function computeReplicateStats(
   });
 
   const buckets: ReplicateBucket[] = [];
+  const excludedOnlyMembers: { bucket: ReplicateBucket; member: ReplicateMemberInfo }[] = [];
   const byBucketId = new Map<string, ReplicateBucket>();
   const nonCyclingSamples: NonCyclingSampleSummary[] = [];
 
@@ -1195,20 +1245,14 @@ export function computeReplicateStats(
         continue;
       }
 
-      // 人工剔除
+      // 人工剔除：Item 22 彻底从统计分母、主列表与误差棒图中移除（不再支持对照计入分母）
       const isExcluded = info.annotation?.excluded === true;
       if (isExcluded) {
-        if (includeExcluded) {
-          info.status = "valid_excluded";
-          info.includedInDenominator = true;
-          info.excludedFromDenomReason = "";
-        } else {
-          info.status = "excluded";
-          info.includedInDenominator = false;
-          info.excludedFromDenomReason = info.annotation?.excludeReason
-            ? `已剔除：${info.annotation.excludeReason}`
-            : "已人工剔除";
-        }
+        info.status = "excluded";
+        info.includedInDenominator = false;
+        info.excludedFromDenomReason = info.annotation?.excludeReason
+          ? `已移入剔除站：${info.annotation.excludeReason}`
+          : "已移入剔除站";
       } else {
         info.status = "valid";
         info.includedInDenominator = true;
@@ -1254,9 +1298,15 @@ export function computeReplicateStats(
 
     // 关键防线 3：彻底隐藏 n=0 占位空桶！
     const nonEmptyRateKeys = [...canonicalByRate.entries()]
-      .filter(([, members]) => members.some((m) => m.status === "valid" || m.status === "valid_excluded"))
+      .filter(([, members]) => members.some((m) => m.status === "valid"))
       .map(([rateKey]) => rateKey)
       .sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }));
+
+    // 收集全剔除倍率桶里的已剔除记录，仅用于导出可追溯与组头「剔 Y」计数，不再强行塞回首个活跃桶
+    const emptyRateMembers: ReplicateMemberInfo[] = [];
+    for (const [rk, members] of canonicalByRate.entries()) {
+      if (!nonEmptyRateKeys.includes(rk)) emptyRateMembers.push(...members);
+    }
 
     if (nonEmptyRateKeys.length === 0) {
       // 若该样品不含有效循环数据但含倍率/GITT/纯活化等非循环表征，收纳入下方折叠条
@@ -1282,23 +1332,21 @@ export function computeReplicateStats(
       continue;
     }
 
-    // 若组内某些倍率桶仅剩全部被剔除的文件（n=0），把这些被剔除成员挂回首个活跃桶展开明细，避免用户找不到恢复入口
-    const emptyRateMembers: ReplicateMemberInfo[] = [];
-    for (const [rk, members] of canonicalByRate.entries()) {
-      if (!nonEmptyRateKeys.includes(rk)) emptyRateMembers.push(...members);
-    }
-
     nonEmptyRateKeys.forEach((rateKey, rateIdx) => {
       const rateMembers = canonicalByRate.get(rateKey) ?? [];
       const attachExtras = rateIdx === 0;
       const bucketMembers = attachExtras
-        ? [...rateMembers, ...emptyRateMembers, ...nonRateMembers]
+        ? [...rateMembers, ...nonRateMembers]
         : [...rateMembers];
 
-      const activeMembers = rateMembers.filter((m) => m.status === "valid" || m.status === "valid_excluded");
-      const validMembers = rateMembers.filter((m) => m.status === "valid");
-      const excludedCount = rateMembers.filter((m) => m.status === "excluded" || m.status === "valid_excluded").length
-        + (attachExtras ? emptyRateMembers.filter((m) => m.status === "excluded").length : 0);
+      const activeMembers = rateMembers.filter((m) => m.status === "valid");
+      const validMembers = activeMembers;
+      const excludedHere = rateMembers.filter((m) => m.status === "excluded");
+      const excludedFromEmptyBuckets = attachExtras ? emptyRateMembers.filter((m) => m.status === "excluded") : [];
+      const allExcludedForBucket = [...excludedHere, ...excludedFromEmptyBuckets];
+      const excludedCount = allExcludedForBucket.length;
+      const excludedFileIds = allExcludedForBucket.map((m) => m.row.fileId);
+      const excludedDigests = [...new Set(allExcludedForBucket.map((m) => m.digest).filter(Boolean))];
       const unreachedCutoffCount = activeMembers.filter((m) => m.unreachedCutoff).length;
       const duplicateCount = attachExtras ? groupDupCount : 0;
       const snapshotDupCount = attachExtras ? groupSnapshotDupCount : 0;
@@ -1351,6 +1399,8 @@ export function computeReplicateStats(
         n: activeMembers.length,
         validCount: validMembers.length,
         excludedCount,
+        excludedFileIds,
+        excludedDigests,
         duplicateCount,
         snapshotDupCount,
         noDischargeCount,
@@ -1372,6 +1422,11 @@ export function computeReplicateStats(
       };
       buckets.push(bucket);
       byBucketId.set(bucketId, bucket);
+      if (excludedFromEmptyBuckets.length > 0) {
+        for (const em of excludedFromEmptyBuckets) {
+          excludedOnlyMembers.push({ bucket, member: em });
+        }
+      }
 
       totalExcluded += excludedCount;
       totalUnreachedCutoff += unreachedCutoffCount;
@@ -1380,6 +1435,7 @@ export function computeReplicateStats(
 
   return {
     buckets,
+    excludedOnlyMembers,
     byFileId,
     byBucketId,
     rateIndex,
@@ -1540,7 +1596,7 @@ export function buildReplicateExportPayload(
       ? "仅常规循环(cycling)"
       : "不隔离程序类型";
   const cutoffLabel = meta.options.cutoffCycle != null ? `C${meta.options.cutoffCycle}` : "不限(各取末圈)";
-  const includeExcludedLabel = meta.includeExcluded ? "是" : "否";
+  const includeExcludedLabel = "否（已全部移入剔除站）";
   const bucketModeLabel = (meta.rateBucketMode ?? result.rateBucketMode) === "measured_ma_g"
     ? "实测电流 (mA/g)"
     : "原生计划 C 倍率（缺省回退实测电流）";
@@ -1594,46 +1650,52 @@ export function buildReplicateExportPayload(
   });
 
   const detailRows: CellScalar[][] = [];
+  const pushDetailRow = (b: ReplicateBucket, m: ReplicateMemberInfo) => {
+    const s = isCexSummary(m.row) ? m.row.summary : null;
+    const reachedLabel = meta.options.cutoffCycle == null
+      ? "-"
+      : s == null
+        ? "-"
+        : m.unreachedCutoff
+          ? "否"
+          : "是";
+    detailRows.push([
+      b.groupName,
+      groupSourceLabel(b),
+      m.row.fileName,
+      m.row.relativePath,
+      m.digest,
+      matchSourceLabel(m.matchSource),
+      m.status === "snapshot_dup" ? "同电池旧快照" : (m.isCanonical ? "主计入副本" : "重复副本"),
+      m.status === "snapshot_dup" ? m.snapshotKeeperName : m.canonicalRelPath,
+      s?.programTypeLabel || m.programType,
+      m.rateBucket,
+      s ? s.totalCycles : null,
+      s ? s.baseCycle : null,
+      s ? s.endCycle : null,
+      reachedLabel,
+      m.annotation?.starred ? "是" : "否",
+      m.annotation?.excluded ? "是" : "否",
+      m.annotation?.excludeReason ?? "",
+      m.annotation?.note ?? "",
+      statusLabel(m.status),
+      m.includedInDenominator ? "是" : "否",
+      m.excludedFromDenomReason,
+      safeScalar(readCexMetric(m.row, "firstSqDischarge")),
+      safeScalar(readCexMetric(m.row, "ice")),
+      safeScalar(readCexMetric(m.row, "endSqDischarge")),
+      safeScalar(readCexMetric(m.row, "retention")),
+      safeScalar(readCexMetric(m.row, "meanEfficiency")),
+      safeScalar(readCexMetric(m.row, "voltageDecayMv")),
+    ]);
+  };
   for (const b of result.buckets) {
     for (const m of b.members) {
-      const s = isCexSummary(m.row) ? m.row.summary : null;
-      const reachedLabel = meta.options.cutoffCycle == null
-        ? "-"
-        : s == null
-          ? "-"
-          : m.unreachedCutoff
-            ? "否"
-            : "是";
-      detailRows.push([
-        b.groupName,
-        groupSourceLabel(b),
-        m.row.fileName,
-        m.row.relativePath,
-        m.digest,
-        matchSourceLabel(m.matchSource),
-        m.status === "snapshot_dup" ? "同电池旧快照" : (m.isCanonical ? "主计入副本" : "重复副本"),
-        m.status === "snapshot_dup" ? m.snapshotKeeperName : m.canonicalRelPath,
-        s?.programTypeLabel || m.programType,
-        m.rateBucket,
-        s ? s.totalCycles : null,
-        s ? s.baseCycle : null,
-        s ? s.endCycle : null,
-        reachedLabel,
-        m.annotation?.starred ? "是" : "否",
-        m.annotation?.excluded ? "是" : "否",
-        m.annotation?.excludeReason ?? "",
-        m.annotation?.note ?? "",
-        statusLabel(m.status),
-        m.includedInDenominator ? "是" : "否",
-        m.excludedFromDenomReason,
-        safeScalar(readCexMetric(m.row, "firstSqDischarge")),
-        safeScalar(readCexMetric(m.row, "ice")),
-        safeScalar(readCexMetric(m.row, "endSqDischarge")),
-        safeScalar(readCexMetric(m.row, "retention")),
-        safeScalar(readCexMetric(m.row, "meanEfficiency")),
-        safeScalar(readCexMetric(m.row, "voltageDecayMv")),
-      ]);
+      pushDetailRow(b, m);
     }
+  }
+  for (const extra of result.excludedOnlyMembers ?? []) {
+    pushDetailRow(extra.bucket, extra.member);
   }
 
   const metaSheet: ReplicateExportSheet = {
@@ -1654,7 +1716,7 @@ export function buildReplicateExportPayload(
       ["循环起始圈规则", meta.options.baseCycle != null ? `手动第 ${meta.options.baseCycle} 圈` : "自动跳过活化"],
       ["SD 计算方式", "样本标准差；少于 2 颗电池时不计算"],
       ["代表样推荐核心指标", "首放比容量 / 末圈比容量 / 保持率（标准化到组中位数偏差最小）"],
-      ["含已剔除电池对照", includeExcludedLabel],
+      ["含已剔除电池对照", "否（汇总与图表均不包含已剔除文件，明细表保留记录以便追溯）"],
       ["汇总组数", result.buckets.length],
       ["明细文件总数", detailRows.length],
       ["已剔除总数", result.totalExcluded],

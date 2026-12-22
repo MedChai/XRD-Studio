@@ -1,8 +1,10 @@
 import * as Popover from "@radix-ui/react-popover";
-import { ChevronDown, ListChecks, RefreshCw, Search, X } from "lucide-react";
+import { ChevronDown, Folder, ListChecks, RefreshCw, Search, X } from "lucide-react";
 import { useRef, type ReactNode } from "react";
 import { CapsuleButton, CapsuleDivider, CapsuleIsland, CapsuleSegment } from "../../../components/CapsuleIsland";
 import { FloatingCapsuleDock } from "../../../components/FloatingCapsuleDock";
+import { formatScopeDetailList, formatScopeLabel, hasExplicitMultiScope } from "../../echem/overview/scopeTree";
+import type { HubInboxState } from "../../../types/hub";
 import { HUB_COPY, hubText as t } from "../copy";
 import { useHubStore } from "../store";
 import { OverviewFloatPopover, type OverviewProps } from "./OverviewFloatPopover";
@@ -31,8 +33,18 @@ export function InboxToolbar({ navigation, query, changeQuery, ...overview }: Pr
   const view = useHubStore(s => s.inboxViewMode);
   const counts = useHubStore(s => s.inbox?.counts);
   const loading = useHubStore(s => s.inboxLoading || s.loading);
-  const { setInboxViewMode, setInboxPool, setInboxState, selectAllVisible, invertVisibleSelection, clearSelection, loadInbox } = useHubStore.getState();
+  const inboxScopeKey = useHubStore(s => s.inboxScopeKey);
+  const inboxScopeKeys = useHubStore(s => s.inboxScopeKeys);
+  const inboxDirectKeys = useHubStore(s => s.inboxDirectKeys);
+  const { setInboxViewMode, setInboxPool, setInboxState, selectAllVisible, invertVisibleSelection, clearSelection, clearInboxScope, loadInbox } = useHubStore.getState();
   const ec = pool === "ec";
+  const hasScopedFilter = ec && (Boolean(inboxScopeKey) || hasExplicitMultiScope({ scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys }));
+  const scopedLabel = hasScopedFilter
+    ? formatScopeLabel({ scopeKey: inboxScopeKey, scopeName: "", scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys })
+    : "";
+  const scopedTitle = hasScopedFilter
+    ? `当前限定范围：\n${formatScopeDetailList({ scopeKey: inboxScopeKey, scopeName: "", scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys }).join("\n")}`
+    : "";
   const search = useRef<HTMLInputElement>(null);
   const placeholder = ec ? HUB_COPY.inbox.searchPlaceholder : t.xrdSearch;
   const actions = <>
@@ -47,12 +59,21 @@ export function InboxToolbar({ navigation, query, changeQuery, ...overview }: Pr
       <CapsuleIsland size="sm" className="hub-pill hub-pool tabular">
         <Choice label={t.pool} value={pool} labels={{ ec: t.ecPool, xrd: t.xrdPool }} change={setInboxPool}/>
         <CapsuleDivider/>
-        <Choice label={t.status} value={state} labels={{
+        <Choice<Exclude<HubInboxState, "excluded">> label={t.status} value={state === "excluded" ? "pending" : state} labels={{
           pending: `${HUB_COPY.inbox.states.pending} ${(ec ? counts?.ecPending : counts?.xrdPending) ?? 0}`,
           ignored: `${t.ignored} ${(ec ? counts?.ecIgnored : counts?.xrdIgnored) ?? 0}`,
           linked: `${HUB_COPY.inbox.states.linked} ${(ec ? counts?.ecLinked : counts?.xrdLinked) ?? 0}`,
         }} change={setInboxState}/>
       </CapsuleIsland>
+      {hasScopedFilter && (
+        <CapsuleIsland size="sm" className="hub-pill gap-1 pl-2.5 pr-1 text-[11px]" data-hub-scope-chip="true" title={scopedTitle}>
+          <Folder size={12} className="shrink-0 text-[var(--accent)]" />
+          <span className="max-w-[180px] truncate">限定范围：{scopedLabel}</span>
+          <CapsuleButton circle className="h-5 w-5" title="清除目录范围限定，查看整个总文件夹" aria-label="清除限定范围" onClick={() => clearInboxScope()}>
+            <X size={11} />
+          </CapsuleButton>
+        </CapsuleIsland>
+      )}
     </div>
     <div className="hub-pills hub-tools">
       {ec && <CapsuleIsland size="sm" className="hub-pill hub-view"><CapsuleSegment>

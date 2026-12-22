@@ -13,7 +13,13 @@ from uuid import uuid4
 from ..database.db import Database
 from .cex_viewer import _csv_value
 from .folder_scan import path_key
-from .folder_watch import FolderWatchError, _replace_prefix, _scope_sql
+from .folder_watch import (
+    FolderWatchError,
+    _replace_prefix,
+    multi_scope_sql,
+    normalize_scope_selection,
+    parse_scope_params,
+)
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -126,7 +132,7 @@ def _parse_history(raw: str | None) -> list[dict]:
     return out
 
 
-def _annotation_dict(row) -> dict:
+def _annotation_dict(row, *, last_kind: str | None = None) -> dict:
     return {
         "digest": row["digest"],
         "starred": bool(row["starred"]),
@@ -138,8 +144,10 @@ def _annotation_dict(row) -> dict:
         "excludeHistory": _parse_history(row["exclude_history_json"]),
         "note": row["note"] or "",
         "canonicalRelPath": row["canonical_rel_key"],
+        "lastRootKey": row["last_root_key"] or "",
         "lastRelPath": row["last_rel_path"] or "",
         "lastFileName": row["last_file_name"] or "",
+        "lastKind": last_kind,
         "updatedAt": row["updated_at"] or "",
     }
 
@@ -424,18 +432,74 @@ class ReplicateStore:
             raise FolderWatchError("跟踪文件夹不存在")
         return int(row["id"]), str(row["path_key"])
 
+    def _infer_annotation_kinds(self, ann_rows, *, preferred_root_id: int | None = None) -> dict[str, str | None]:
+        """Infer optional file kind ('cex'/'CV'/'EIS') for annotation entries."""
+        if not ann_rows:
+            return {}
+        kind_by_digest_live: dict[str, str] = {}
+        kind_by_digest_any: dict[str, str] = {}
+        kind_by_rel: dict[tuple[str, str], str] = {}
+        wf_rows = self.db.query_all(
+            """SELECT f.digest, f.kind, f.key, f.root_id, r.path_key AS root_key
+               FROM ec_watch_files f
+               JOIN ec_watch_roots r ON r.id = f.root_id
+               WHERE f.kind IN ('cex', 'CV', 'EIS')
+               ORDER BY (f.root_id = ?) DESC, (f.key IS NOT NULL) DESC, f.id DESC""",
+            (preferred_root_id if preferred_root_id is not None else -1,),
+        )
+        for w in wf_rows:
+            d = (w["digest"] or "").strip().lower()
+            k = str(w["kind"])
+            if d:
+                kind_by_digest_any.setdefault(d, k)
+                if w["key"] is not None:
+                    kind_by_digest_live.setdefault(d, k)
+            if w["key"] is not None and w["root_key"]:
+                kind_by_rel.setdefault((str(w["root_key"]), str(w["key"])), k)
+
+        hub_kind_by_digest: dict[str, str] = {}
+        has_hub_links = self.db.query_one(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hub_ec_links'"
+        )
+        if has_hub_links is not None:
+            for hr in self.db.query_all("SELECT digest, kind FROM hub_ec_links WHERE kind IN ('cex', 'CV', 'EIS')"):
+                d = (hr["digest"] or "").strip().lower()
+                if d:
+                    hub_kind_by_digest[d] = str(hr["kind"])
+
+        result: dict[str, str | None] = {}
+        for row in ann_rows:
+            d = row["digest"].lower()
+            r_key = row["last_root_key"] or ""
+            rel_key = row["last_rel_key"] or ""
+            inferred = (
+                kind_by_digest_live.get(d)
+                or (kind_by_rel.get((r_key, rel_key)) if r_key and rel_key else None)
+                or kind_by_digest_any.get(d)
+                or hub_kind_by_digest.get(d)
+            )
+            if inferred is None:
+                fname = (row["last_file_name"] or row["last_rel_path"] or "").lower()
+                if fname.endswith(".cex"):
+                    inferred = "cex"
+            result[d] = inferred
+        return result
+
     def load_meta(self, p: dict) -> dict:
         root_id, root_key = self._resolve_root(p.get("rootId"), required=False)
-        scope_key = _norm_scope_key(p.get("scopeKey", ""))
+        scope_keys, direct_keys, raw_scope_key = parse_scope_params(p, fallback_field="scopeKey")
+        scope_key = _norm_scope_key(raw_scope_key)
+        is_legacy, norm_scopes, norm_directs = normalize_scope_selection(scope_keys, direct_keys, scope_key)
 
         ann_rows = self.db.query_all(
             "SELECT * FROM ec_cell_annotations ORDER BY updated_at DESC, digest ASC"
         )
+        kinds_by_digest = self._infer_annotation_kinds(ann_rows, preferred_root_id=root_id)
         annotations_by_digest: dict[str, dict] = {}
         ann_by_rel: dict[tuple[str, str], str] = {}
         for row in ann_rows:
             digest = row["digest"].lower()
-            annotations_by_digest[digest] = _annotation_dict(row)
+            annotations_by_digest[digest] = _annotation_dict(row, last_kind=kinds_by_digest.get(digest))
             r_key = row["last_root_key"] or ""
             rel_key = row["last_rel_key"] or ""
             if r_key and rel_key and (r_key, rel_key) not in ann_by_rel:
@@ -470,7 +534,12 @@ class ReplicateStore:
 
         resolved_by_file_id: dict[str, dict] = {}
         if root_id is not None:
-            scope_sql, scope_args = _scope_sql(scope_key, subtree=True)
+            scope_sql, scope_args = multi_scope_sql(
+                scope_keys, direct_keys, fallback_key=scope_key, key_col="key", parent_col="parent",
+            )
+            hist_scope_sql, hist_scope_args = multi_scope_sql(
+                scope_keys, direct_keys, fallback_key=scope_key, key_col="key", parent_col=None,
+            )
             placeholders = ",".join("?" for _ in _SUPPORTED_KINDS)
             file_rows = self.db.query_all(
                 f"""SELECT id, key, path, digest FROM ec_watch_files
@@ -479,9 +548,9 @@ class ReplicateStore:
             )
             history_rows = self.db.query_all(
                 f"""SELECT key, digest FROM ec_watch_history
-                    WHERE root_id = ? AND {scope_sql}
+                    WHERE root_id = ? AND {hist_scope_sql}
                     ORDER BY until_version DESC, since_version DESC""",
-                (root_id, *scope_args),
+                (root_id, *hist_scope_args),
             )
             history_by_key: dict[str, list[str]] = {}
             for hrow in history_rows:
@@ -545,7 +614,7 @@ class ReplicateStore:
                         "customGroupId": mem_rel[1] if mem_rel else None,
                     }
 
-        return {
+        out = {
             "rootId": root_id,
             "rootKey": root_key,
             "annotationsByDigest": annotations_by_digest,
@@ -553,6 +622,10 @@ class ReplicateStore:
             "groups": groups,
             "groupPrefs": group_prefs,
         }
+        if not is_legacy:
+            out["scopeKeys"] = norm_scopes
+            out["directKeys"] = norm_directs
+        return out
 
     def annotate(self, p: dict) -> dict:
         root_id, root_key = self._resolve_root(p.get("rootId"), required=False)
@@ -565,7 +638,7 @@ class ReplicateStore:
             return {"updated": []}
 
         now = _now_iso()
-        updated: list[dict] = []
+        updated_rows: list = []
         with self.db.transaction() as conn:
             for item in items:
                 if not isinstance(item, dict):
@@ -782,8 +855,10 @@ class ReplicateStore:
                     "SELECT * FROM ec_cell_annotations WHERE digest = ?",
                     (digest,),
                 ).fetchone()
-                updated.append(_annotation_dict(row))
+                updated_rows.append(row)
 
+        kinds = self._infer_annotation_kinds(updated_rows, preferred_root_id=root_id)
+        updated = [_annotation_dict(row, last_kind=kinds.get(row["digest"].lower())) for row in updated_rows]
         return {"updated": updated}
 
     def save_group(self, p: dict) -> dict:

@@ -175,6 +175,8 @@ export function hubInboxRestore(params: {
 export function hubInboxLoad(params: {
   rootId?: number | null;
   scopeKey?: string;
+  scopeKeys?: string[];
+  directKeys?: string[];
 }): Promise<EngineResponse<HubInboxPayload>> {
   return engineCommand<HubInboxPayload>("hub.inbox_load", params);
 }
@@ -182,6 +184,8 @@ export function hubInboxLoad(params: {
 export function hubUnlinkedCount(params: {
   rootId?: number | null;
   scopeKey?: string;
+  scopeKeys?: string[];
+  directKeys?: string[];
 }): Promise<EngineResponse<HubUnlinkedCountPayload>> {
   return engineCommand<HubUnlinkedCountPayload>("hub.unlinked_count", params);
 }

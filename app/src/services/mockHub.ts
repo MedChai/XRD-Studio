@@ -1,6 +1,7 @@
 /** 浏览器开发模式 & 单测使用的总样品库 Mock（localStorage: xrd-mock-hub-v1）。 */
 
-import { mockEcFolder } from "./mockEcFolder";
+import { MOCK_DEFAULT_EXCLUDED_DIGESTS, mockEcFolder } from "./mockEcFolder";
+import { matchesScopeFilter, normalizeMultiScope } from "../features/echem/overview/scopeTree";
 import type { EngineResponse } from "../types/engine";
 import type {
   HubBatchCreateGroupInput,
@@ -763,12 +764,46 @@ function buildLoadPayload(state: StoredHubState, rootId: number | null): HubLoad
   };
 }
 
-function buildInboxPayload(state: StoredHubState, rootId: number | null): HubInboxPayload {
+function readMockExcludedDigests(): Set<string> {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem("xrd-mock-ec-replicates") : null;
+    if (!raw) {
+      // 尚未写入本地存储前，与 mockEcFolder 默认预置剔除项保持一致，避免首次剔除计数跳变
+      return new Set(MOCK_DEFAULT_EXCLUDED_DIGESTS ?? []);
+    }
+    const parsed = JSON.parse(raw) as { annotationsByDigest?: Record<string, { excluded?: boolean }> };
+    const out = new Set<string>();
+    const map = parsed?.annotationsByDigest;
+    if (map && typeof map === "object") {
+      for (const [digest, ann] of Object.entries(map)) {
+        if (ann?.excluded === true) out.add(digest);
+      }
+    }
+    return out;
+  } catch {
+    return new Set(MOCK_DEFAULT_EXCLUDED_DIGESTS ?? []);
+  }
+}
+
+function buildInboxPayload(
+  state: StoredHubState,
+  rootId: number | null,
+  scope?: { scopeKey?: string; scopeKeys?: string[]; directKeys?: string[] },
+): HubInboxPayload & { excludedUnlinkedEcCount: number } {
   const linkByDigest = new Map(state.ecLinks.map((l) => [l.digest, l]));
   const ignoreMap = new Map(state.ignores.map((i) => [i.itemKey, i]));
+  const excludedDigests = readMockExcludedDigests();
+  const hasMulti = Boolean((scope?.scopeKeys?.length ?? 0) > 0 || (scope?.directKeys?.length ?? 0) > 0);
+  const normMulti = hasMulti ? normalizeMultiScope(scope?.scopeKeys, scope?.directKeys) : undefined;
+  const scopeFilter = {
+    scopeKey: scope?.scopeKey ?? "",
+    scopeKeys: normMulti?.scopeKeys,
+    directKeys: normMulti?.directKeys,
+  };
 
   const byDigest = new Map<string, MockEcCatalogItem>();
   for (const cat of catalog) {
+    if (!matchesScopeFilter(cat.folderPath, scopeFilter)) continue;
     const current = byDigest.get(cat.digest);
     if (!current || current.relativePath.length > cat.relativePath.length) byDigest.set(cat.digest, cat);
   }
@@ -866,7 +901,10 @@ function buildInboxPayload(state: StoredHubState, rootId: number | null): HubInb
     };
   });
 
-  const pendingEc = ecItems.filter((i) => i.state === "pending");
+  // 未归类但已手动剔除的电池不再在顶部「待归类」里催归类，恢复后自动回到待归类
+  const rawPendingEc = ecItems.filter((i) => i.state === "pending");
+  const excludedUnlinkedEcCount = rawPendingEc.filter((i) => excludedDigests.has(i.digest)).length;
+  const pendingEc = rawPendingEc.filter((i) => !excludedDigests.has(i.digest));
   const ecPhysicalPending = pendingEc.reduce((sum, i) => sum + Math.max(1, i.dupFileCount), 0);
   const ecShaDupSkipped = ecPhysicalPending - pendingEc.length;
   const noDischargeKeys = pendingEc.filter((i) => i.summary?.healthFlag === "no_discharge").map((i) => i.itemKey);
@@ -881,7 +919,8 @@ function buildInboxPayload(state: StoredHubState, rootId: number | null): HubInb
     rootId: rootId ?? 1,
     rootPath: "D:\\DemoData",
     rootVersion: 1,
-    scopeKey: "",
+    scopeKey: scope?.scopeKey ?? "",
+    ...(normMulti ? { scopeKeys: normMulti.scopeKeys, directKeys: normMulti.directKeys } : {}),
     ecItems,
     ecClusters,
     xrdItems,
@@ -905,6 +944,7 @@ function buildInboxPayload(state: StoredHubState, rootId: number | null): HubInb
       xrdLinked: xrdItems.filter((i) => i.state === "linked").length,
       xrdIgnored: xrdItems.filter((i) => i.state === "ignored").length,
     },
+    excludedUnlinkedEcCount,
   };
 }
 
@@ -1515,11 +1555,24 @@ function dispatch(state: StoredHubState, cmd: string, payload: Record<string, un
       return ok({ restored, undoOps });
     }
 
-    case "hub.inbox_load":
-      return ok(buildInboxPayload(state, rootId));
+    case "hub.inbox_load": {
+      const scope = {
+        scopeKey: typeof payload.scopeKey === "string" ? payload.scopeKey : "",
+        scopeKeys: Array.isArray(payload.scopeKeys) ? (payload.scopeKeys as string[]) : undefined,
+        directKeys: Array.isArray(payload.directKeys) ? (payload.directKeys as string[]) : undefined,
+      };
+      const built = buildInboxPayload(state, rootId, scope);
+      const { excludedUnlinkedEcCount: _unused, ...inboxPayload } = built;
+      return ok(inboxPayload);
+    }
 
     case "hub.unlinked_count": {
-      const inbox = buildInboxPayload(state, rootId);
+      const scope = {
+        scopeKey: typeof payload.scopeKey === "string" ? payload.scopeKey : "",
+        scopeKeys: Array.isArray(payload.scopeKeys) ? (payload.scopeKeys as string[]) : undefined,
+        directKeys: Array.isArray(payload.directKeys) ? (payload.directKeys as string[]) : undefined,
+      };
+      const inbox = buildInboxPayload(state, rootId, scope);
       const res: HubUnlinkedCountPayload = {
         rootId: inbox.rootId,
         rootPath: inbox.rootPath,
@@ -1534,6 +1587,7 @@ function dispatch(state: StoredHubState, cmd: string, payload: Record<string, un
         validPendingEcCount: inbox.counts.ecValidPending,
         pendingXrdCount: inbox.counts.xrdPending,
         ignoredEcCount: inbox.counts.ecIgnored,
+        excludedUnlinkedEcCount: inbox.excludedUnlinkedEcCount,
       };
       return ok(res);
     }

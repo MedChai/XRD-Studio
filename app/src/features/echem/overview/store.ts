@@ -143,13 +143,27 @@ function loadDensityPref(): OverviewTableDensity {
   return safeReadStorage(DENSITY_PREF_KEY) === "comfortable" ? "comfortable" : "compact";
 }
 
-export function overviewScopePrefKey(target: Pick<OverviewTarget, "rootId" | "scopeKey"> | null): string {
+import {
+  encodeScopeKey,
+  resolveTargetRequestScope,
+} from "./scopeTree";
+
+export function overviewScopePrefKey(
+  target: Pick<OverviewTarget, "rootId" | "scopeKey" | "scopeKeys" | "directKeys"> | null,
+): string {
   if (!target) return "default";
-  return `${target.rootId}:${target.scopeKey || "__ROOT__"}`;
+  const resolved = resolveTargetRequestScope(target);
+  if (!resolved.scopeKeys && !resolved.directKeys) {
+    return `${target.rootId}:${resolved.scopeKey || "__ROOT__"}`;
+  }
+  if ((resolved.scopeKeys?.length ?? 0) === 1 && (resolved.directKeys?.length ?? 0) === 0) {
+    return `${target.rootId}:${resolved.scopeKeys![0] || "__ROOT__"}`;
+  }
+  return `${target.rootId}:${encodeScopeKey(target)}`;
 }
 
 export function overviewTargetKey(target: OverviewTarget): string {
-  return `${target.rootId}:${target.scopeKey}:${target.version}`;
+  return `${target.rootId}:${encodeScopeKey(target)}:${target.version}`;
 }
 
 export interface OverviewStoreState {
@@ -469,7 +483,7 @@ export function shouldLoadOverviewTarget(
   if (
     state.hasLoaded
     && state.target?.rootId === target.rootId
-    && state.target?.scopeKey === target.scopeKey
+    && encodeScopeKey(state.target) === encodeScopeKey(target)
     && state.snapshotVersion === target.version
   ) {
     return false;
@@ -758,11 +772,14 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
       if (typeof ecReplicateMetaLoad !== "function") return;
       const reqId = ++replicateMetaReqId;
       const t = explicitTarget ?? get().target;
+      const scopeReq = resolveTargetRequestScope(t);
       set({ replicateLoading: true });
       try {
         const res = await ecReplicateMetaLoad({
           rootId: t?.rootId ?? null,
-          scopeKey: t?.scopeKey ?? "",
+          scopeKey: scopeReq.scopeKey,
+          ...(scopeReq.scopeKeys ? { scopeKeys: scopeReq.scopeKeys } : {}),
+          ...(scopeReq.directKeys ? { directKeys: scopeReq.directKeys } : {}),
         });
         if (reqId !== replicateMetaReqId) return;
         if (res.ok) {
@@ -805,10 +822,13 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
         set({ unlinkedCount: initialUnlinkedCount() });
         return;
       }
+      const scopeReq = resolveTargetRequestScope(t);
       try {
         const res = await engineCommand<HubUnlinkedCountPayload>("hub.unlinked_count", {
           rootId: t.rootId,
-          scopeKey: t.scopeKey ?? "",
+          scopeKey: scopeReq.scopeKey,
+          ...(scopeReq.scopeKeys ? { scopeKeys: scopeReq.scopeKeys } : {}),
+          ...(scopeReq.directKeys ? { directKeys: scopeReq.directKeys } : {}),
         });
         if (reqId !== unlinkedCountReqId) return;
         if (res.ok && res.data) {
@@ -820,10 +840,31 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
     },
     annotateCells: async (items) => {
       if (typeof ecReplicateAnnotate !== "function") return { ok: false, error: "标注接口不可用" };
-      const rootId = get().target?.rootId ?? null;
+      const reqTarget = get().target;
+      const rootId = reqTarget?.rootId ?? null;
       const res = await ecReplicateAnnotate({ rootId, items });
       if (!res.ok) return { ok: false, error: res.error || "保存标注失败" };
-      await get().loadReplicateMeta();
+      // await 返回后始终基于最新 currentTarget 刷新，避免拿过期目标覆盖新视图的 replicateMeta
+      const latestTarget = get().target;
+      if (latestTarget && latestTarget.rootId === rootId) {
+        await get().loadReplicateMeta(latestTarget);
+      }
+      const touchesExclude = items.some((it) => typeof it.excluded === "boolean");
+      if (touchesExclude) {
+        const afterTarget = get().target;
+        if (afterTarget && afterTarget.rootId === rootId) {
+          void get().loadUnlinkedCount(afterTarget);
+        }
+        // 刷新全局 Hub 时严格沿用 Hub 自身的范围，避免把总览的窄范围写进全局顶栏徽标
+        void import("../../hub/store").then(({ useHubStore }) => {
+          const hs = useHubStore.getState();
+          const hubMulti = { scopeKeys: hs.inboxScopeKeys, directKeys: hs.inboxDirectKeys };
+          void hs.refreshUnlinkedCount(hs.rootId, hs.inboxScopeKey, hubMulti);
+          if (hs.viewTab === "inbox" || hs.inbox != null) {
+            void hs.loadInbox(hs.rootId, hs.inboxScopeKey, hubMulti);
+          }
+        }).catch(() => { /* ignore optional hub refresh failure in isolated tests */ });
+      }
       return { ok: true };
     },
     saveCustomGroup: async (params) => {
@@ -925,12 +966,15 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
       void get().loadUnlinkedCount(target);
 
       const collected: OverviewListItem[] = [];
+      const scopeReq = resolveTargetRequestScope(target);
       let cursor = 0;
       let latestVersion = target.version;
       while (true) {
         const res = await ecOverviewList({
           rootId: target.rootId,
-          key: target.scopeKey,
+          key: scopeReq.scopeKey,
+          ...(scopeReq.scopeKeys ? { scopeKeys: scopeReq.scopeKeys } : {}),
+          ...(scopeReq.directKeys ? { directKeys: scopeReq.directKeys } : {}),
           version: cursor === 0 ? undefined : latestVersion,
           cursor,
           limit: LIST_PAGE_LIMIT,

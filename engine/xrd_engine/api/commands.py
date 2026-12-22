@@ -68,7 +68,7 @@ from ..services.data_store import DataStore, sha256_of_file
 from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.7.0"
+ENGINE_VERSION = "0.7.1"
 
 
 class EngineError(Exception):
@@ -2287,6 +2287,10 @@ class Engine:
             if truncated:
                 break
         return {"items": found, "truncated": truncated, "limit": limit}
+
+    def _cmd_ec_overview_folders(self, p: dict) -> dict:
+        """一次性返回监控目录树及各节点直属/子树有效 cex/CV/EIS 文件数。"""
+        return self.ec_overview.list_folders(p)
 
     def _cmd_ec_overview_list(self, p: dict) -> dict:
         """按目录快照递归分页列出电化学文件（无 ec.collect 200 项截断），按 fileId 保留副本。"""

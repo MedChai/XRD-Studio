@@ -14,7 +14,6 @@ import {
 } from "./replicates";
 
 const STAR_PATH = "path://M0,-10 L2.9,-3.1 L10,-3.1 L4.3,1.2 L6.5,8.2 L0,3.9 L-6.5,8.2 L-4.3,1.2 L-10,-3.1 L-2.9,-3.1 Z";
-const CROSS_PATH = "path://M-5,-5 L5,5 M5,-5 L-5,5";
 
 function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -77,7 +76,6 @@ function formatRepTooltipHtml(
 export const ReplicateChart = memo(function ReplicateChart({
   buckets,
   metricKey,
-  includeExcluded,
   cutoffCycle,
   collapsed,
   onSelectGroup,
@@ -85,7 +83,7 @@ export const ReplicateChart = memo(function ReplicateChart({
 }: {
   buckets: ReplicateBucket[];
   metricKey: ReplicateMetricKey;
-  includeExcluded: boolean;
+  includeExcluded?: boolean;
   cutoffCycle: number | null;
   collapsed: boolean;
   onSelectGroup: (bucketId: string) => void;
@@ -173,7 +171,6 @@ export const ReplicateChart = memo(function ReplicateChart({
     const whiskerData: [number, number, number, number][] = []; // [catIdx, mean, sd, n]
     const normalScatterData: unknown[] = [];
     const repScatterData: unknown[] = [];
-    const excludedScatterData: unknown[] = [];
 
     const isCapacityLike = metricDef.key === "firstSqDischarge" || metricDef.key === "endSqDischarge" || metricDef.key === "ice" || metricDef.key === "retention";
 
@@ -242,30 +239,6 @@ export const ReplicateChart = memo(function ReplicateChart({
           });
         }
       });
-
-      // 已剔除对照点（仅在 includeExcluded === true 时绘制）
-      if (includeExcluded) {
-        const excMembers = bucket.members
-          .filter((m) => m.status === "valid_excluded" || m.status === "excluded")
-          .map((m) => ({ m, v: readCexMetric(m.row, metricDef.key) }))
-          .filter((x): x is { m: ReplicateMemberInfo; v: number } => x.v != null && Number.isFinite(x.v))
-          .sort((a, b) => a.m.row.fileId - b.m.row.fileId);
-
-        excMembers.forEach(({ m, v }, eIdx) => {
-          pushVal(v);
-          const offsetPx = computeJitterOffsetPx(eIdx, excMembers.length, approxBarW);
-          excludedScatterData.push({
-            kind: "cell",
-            value: [idx, v],
-            symbolOffset: [offsetPx, 0],
-            fileId: m.row.fileId,
-            bucketId: bucket.bucketId,
-            bucket,
-            member: m,
-            metricValue: v,
-          });
-        });
-      }
     });
 
     if (!Number.isFinite(dataMin) || !Number.isFinite(dataMax)) {
@@ -292,9 +265,7 @@ export const ReplicateChart = memo(function ReplicateChart({
         itemWidth: 10,
         itemHeight: 10,
         textStyle: { color: textSecondary, fontSize: 11 },
-        data: includeExcluded
-          ? ["均值", "单颗样本", "代表样", "已剔除(对照)"]
-          : ["均值", "单颗样本", "代表样"],
+        data: ["均值", "单颗样本", "代表样"],
       },
       grid: {
         left: gridLeft,
@@ -435,27 +406,11 @@ export const ReplicateChart = memo(function ReplicateChart({
           itemStyle: { color: "#f59e0b" },
           data: repScatterData as echarts.ScatterSeriesOption["data"],
         },
-        ...(includeExcluded
-          ? [{
-              name: "已剔除(对照)",
-              type: "scatter" as const,
-              z: 2,
-              symbol: CROSS_PATH,
-              symbolSize: 9,
-              itemStyle: {
-                color: "#6b7280",
-                borderColor: "#6b7280",
-                borderWidth: 1.6,
-                opacity: 0.5,
-              },
-              data: excludedScatterData as echarts.ScatterSeriesOption["data"],
-            }]
-          : []),
       ],
     };
 
     instance.setOption(option, true);
-  }, [buckets, metricDef, includeExcluded, cutoffCycle, collapsed, size, themeColors]);
+  }, [buckets, metricDef, cutoffCycle, collapsed, size, themeColors]);
 
   return (
     <div className="relative h-full w-full">

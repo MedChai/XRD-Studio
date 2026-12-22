@@ -15,6 +15,7 @@ import { overviewItem17Copy as copy } from "./copy";
 import type { OverviewRow } from "./model";
 import {
   EXCLUDE_QUICK_REASONS,
+  resolveRowAnnotation,
   type CellAnnotation,
   type ReplicateMemberInfo,
 } from "./replicates";
@@ -44,10 +45,11 @@ export function CellMetaPopover({
   const setOpen = controlledOnOpenChange ?? setInternalOpen;
 
   const hubContext = useOverviewStore((s) => s.hubContext);
+  const replicateMeta = useOverviewStore((s) => s.replicateMeta);
   const annotateCells = useOverviewStore((s) => s.annotateCells);
   const notify = useUiStore((s) => s.showToast);
 
-  const ann: CellAnnotation | null = member?.annotation ?? null;
+  const ann: CellAnnotation | null = member?.annotation ?? resolveRowAnnotation(row, replicateMeta);
   const hubMatch = hubContext.resolvedEcByFileId[row.fileId];
   const sampleId = member?.hubSampleId ?? hubMatch?.sampleId ?? null;
   const isIgnored = member?.ignored ?? hubMatch?.ignored ?? false;
@@ -108,7 +110,7 @@ export function CellMetaPopover({
         ...(willExclude ? { excludeReason: reason.trim() } : {}),
       }]);
       if (!res.ok) notify("error", res.error || "更新剔除状态失败");
-      else notify("success", willExclude ? "已剔除为废电池" : "已恢复参与统计（已保留历史理由）");
+      else notify("success", willExclude ? "已移入剔除站（可在剔除站一键恢复）" : "已从剔除站恢复");
     } finally {
       setBusy(false);
     }
@@ -137,6 +139,7 @@ export function CellMetaPopover({
 
   const isExcluded = ann?.excluded === true;
   const isStarred = ann?.starred === true;
+  const isCex = row.kind === "cex";
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
@@ -144,7 +147,7 @@ export function CellMetaPopover({
         {trigger ?? (
           <button
             type="button"
-            title="电池标注 / 星标 / 剔除 / 查看所属样品"
+            title={isCex ? "电池标注 / 移入剔除站 / 查看所属样品" : "文件备注 / 移入剔除站 / 查看所属样品"}
             aria-label={`标注 ${row.fileName}`}
             onClick={(e) => e.stopPropagation()}
             className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
@@ -166,6 +169,7 @@ export function CellMetaPopover({
             <div className="truncate font-semibold" title={row.relativePath}>{row.fileName}</div>
             <div className="truncate text-[10px] text-[var(--text-tertiary)]">
               {row.folderPath || "根目录"}
+              {!isCex && <span className="ml-1.5 rounded bg-[var(--bg-sidebar)] px-1 py-0 text-[9px]">{row.kind}</span>}
               {member && member.matchSource !== "digest" && (
                 <span className="ml-1.5 text-[var(--warning)]">
                   · 内容已变更，沿用{member.matchSource === "history" ? "历史" : "原路径"}标注
@@ -177,28 +181,30 @@ export function CellMetaPopover({
             </div>
           </div>
 
-          {/* 1. 星标与剔除 */}
+          {/* 1. 星标（仅蓝电循环）与移入剔除站 */}
           <div className="mb-2.5 flex items-center justify-between gap-2">
-            <button
-              type="button"
-              disabled={busy || !canPersist}
-              onClick={() => void toggleStar()}
-              title={isStarred ? copy.starPriorityActiveTip : copy.starPriorityTip}
-              className={cn(
-                "inline-flex flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-button)] border px-2.5 py-1 text-[12px] font-medium transition-colors",
-                isStarred
-                  ? "border-amber-500/60 bg-amber-500/15 text-amber-600 dark:text-amber-300"
-                  : "border-[var(--divider)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--hover)]",
-              )}
-            >
-              <Star size={13} fill={isStarred ? "currentColor" : "none"} />
-              {isStarred ? "已标优先候选" : "标为优先候选"}
-            </button>
+            {isCex && (
+              <button
+                type="button"
+                disabled={busy || !canPersist}
+                onClick={() => void toggleStar()}
+                title={isStarred ? copy.starPriorityActiveTip : copy.starPriorityTip}
+                className={cn(
+                  "inline-flex flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-button)] border px-2.5 py-1 text-[12px] font-medium transition-colors",
+                  isStarred
+                    ? "border-amber-500/60 bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                    : "border-[var(--divider)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--hover)]",
+                )}
+              >
+                <Star size={13} fill={isStarred ? "currentColor" : "none"} />
+                {isStarred ? "已标优先候选" : "标为优先候选"}
+              </button>
+            )}
             <button
               type="button"
               disabled={busy || !canPersist}
               onClick={() => void toggleExclude()}
-              title={isExcluded ? copy.restoreStatsOnlyTip : copy.excludeStatsOnlyTip}
+              title={isExcluded ? "从剔除站恢复回列表与统计" : "移入剔除站，不再参与表格、排序和图表"}
               className={cn(
                 "inline-flex flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-button)] border px-2.5 py-1 text-[12px] font-medium transition-colors",
                 isExcluded
@@ -207,7 +213,7 @@ export function CellMetaPopover({
               )}
             >
               {isExcluded ? <RotateCcw size={13} /> : <Ban size={13} />}
-              {isExcluded ? "恢复参与统计" : "从统计剔除"}
+              {isExcluded ? "从剔除站恢复" : "移入剔除站"}
             </button>
           </div>
 
@@ -279,7 +285,13 @@ export function CellMetaPopover({
                   if (sample) jumpToHubSample(sample.id);
                   else {
                     const t = useOverviewStore.getState().target;
-                    jumpToHubInbox("ec", t ? { rootId: t.rootId, scopeKey: t.scopeKey } : undefined);
+                    jumpToHubInbox("ec", t ? {
+                      rootId: t.rootId,
+                      scopeKey: t.scopeKey,
+                      scopeName: t.scopeName,
+                      scopeKeys: t.scopeKeys,
+                      directKeys: t.directKeys,
+                    } : undefined);
                   }
                 }}
                 className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--selected)]"
@@ -351,7 +363,13 @@ export function ReplicateGroupManageMenu({
             className="h-7 w-full justify-center gap-1.5 text-[11px]"
             onClick={() => {
               const t = useOverviewStore.getState().target;
-              jumpToHubInbox("ec", t ? { rootId: t.rootId, scopeKey: t.scopeKey } : undefined);
+              jumpToHubInbox("ec", t ? {
+                rootId: t.rootId,
+                scopeKey: t.scopeKey,
+                scopeName: t.scopeName,
+                scopeKeys: t.scopeKeys,
+                directKeys: t.directKeys,
+              } : undefined);
             }}
           >
             <ExternalLink size={12} /> {copy.unlinkedBannerButton}

@@ -17,10 +17,12 @@ import { errorText } from "./chi/model";
 import { openChiFiles, useChiSession } from "./chi/session";
 import { pathArchiveItem, useEcArchive, type EcKind } from "./EcArchiveDialog";
 import {
-  scanInProgress, useEcFolderWatch, type CopiedFromInfo, type CopiedToInfo,
+  ecOverviewFolders, scanInProgress, useEcFolderWatch, type CopiedFromInfo, type CopiedToInfo,
   type FolderChanges, type FolderScanTask, type SeenScope, type TrackedFolder,
   type WatchCopyConflictAction,
 } from "./folderWatch";
+import { clearSavedCustomScope, readSavedCustomScope, saveCustomScope } from "./overview/scopeStorage";
+import { buildCustomOverviewTarget, pruneDeletedScopes } from "./overview/scopeTree";
 import { ecCommand } from "./open";
 import { lastEcCopyDir, lastEcDir, rememberEcCopyDir, rememberEcDir } from "./recent";
 import "./ecFolder.css";
@@ -245,6 +247,10 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
     }, 450);
   }, [rootPath]);
 
+  const rootRef = useRef<TrackedFolder | null>(root);
+  const overviewOpenReqIdRef = useRef(0);
+  rootRef.current = root;
+
   const cancelPrewarm = useCallback(() => {
     if (prewarmTimer.current != null) {
       window.clearTimeout(prewarmTimer.current);
@@ -439,11 +445,61 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                   <button type="button" className={cn(rowClass, "w-full")} onClick={() => {
                     setMenu(null);
                     cancelPrewarm();
-                    useSelectionStore.getState().selectOverview({
-                      rootId: root.id,
-                      scopeKey: menuEntry.key,
-                      scopeName: menuEntry.name,
-                      version: root.version,
+                    if (menuEntry.key !== "") {
+                      overviewOpenReqIdRef.current += 1;
+                      // 左侧栏右键具体子文件夹：临时单看该子目录，不破坏用户保存的多选记忆
+                      useSelectionStore.getState().selectOverview({
+                        rootId: root.id,
+                        scopeKey: menuEntry.key,
+                        scopeName: menuEntry.name,
+                        version: root.version,
+                        customScope: false,
+                      });
+                      return;
+                    }
+                    const saved = readSavedCustomScope(root.id);
+                    if (!saved) {
+                      overviewOpenReqIdRef.current += 1;
+                      useSelectionStore.getState().selectOverview({
+                        rootId: root.id,
+                        scopeKey: "",
+                        scopeName: menuEntry.name,
+                        version: root.version,
+                        customScope: false,
+                      });
+                      return;
+                    }
+                    const targetRootId = root.id;
+                    const reqId = ++overviewOpenReqIdRef.current;
+                    void ecOverviewFolders(targetRootId).then((res) => {
+                      if (overviewOpenReqIdRef.current !== reqId) return;
+                      if (rootRef.current?.id !== targetRootId) return;
+                      if (!res.ok) {
+                        useSelectionStore.getState().selectOverview({
+                          rootId: targetRootId,
+                          scopeKey: "",
+                          scopeName: menuEntry.name,
+                          version: root.version,
+                          customScope: false,
+                        });
+                        return;
+                      }
+                      const pruned = pruneDeletedScopes(res.data, saved);
+                      if (pruned.fellBackToRoot) {
+                        clearSavedCustomScope(targetRootId);
+                      } else if (pruned.prunedCount > 0) {
+                        saveCustomScope(targetRootId, {
+                          scopeKeys: pruned.scopeKeys,
+                          directKeys: pruned.directKeys,
+                        });
+                      }
+                      useSelectionStore.getState().selectOverview(
+                        buildCustomOverviewTarget(
+                          { rootId: targetRootId, version: res.data.version },
+                          { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys },
+                          menuEntry.name,
+                        ),
+                      );
                     });
                   }}>
                     <Table2 size={14} /> {copy.overview}

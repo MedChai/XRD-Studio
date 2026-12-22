@@ -40,7 +40,7 @@ export function InboxWorkspace({ navigation }: { navigation: ReactNode }) {
   // Count sibling categories in the same search and test scope. Only the final
   // subset may feed cards, drawer, selection, drag, shortcuts and create dialogs.
   const searched = useMemo(() => inboxPacks({ ...s, inboxOnlyConflict: false, inboxOnlyValid: false }, ec ? "" : query),
-    [inbox, pool, state, query, rootId, s.inboxScopeKey]);
+    [inbox, pool, state, query, rootId, s.inboxScopeKey, s.inboxScopeKeys, s.inboxDirectKeys]);
   const scoped = useMemo(() => filterPacks(searched, "all", test), [searched, test]);
   const packs = useMemo(() => filterPacks(scoped, category), [scoped, category]);
   const cards = useMemo(() => ec && inboxViewMode === "file" ? singleFiles(packs) : packs, [packs, ec, inboxViewMode]);
@@ -73,7 +73,7 @@ export function InboxWorkspace({ navigation }: { navigation: ReactNode }) {
       setDrawerClusterKey(null);
     }
   }, [inboxActive, exitMagnet, setDrawerClusterKey]);
-  useEffect(() => () => { exitMagnet(); setDrawerClusterKey(null); }, [exitMagnet, setDrawerClusterKey, pool, state, inboxViewMode, rootId, s.inboxScopeKey]);
+  useEffect(() => () => { exitMagnet(); setDrawerClusterKey(null); }, [exitMagnet, setDrawerClusterKey, pool, state, inboxViewMode, rootId, s.inboxScopeKey, s.inboxScopeKeys, s.inboxDirectKeys]);
   useLayoutEffect(() => {
     if (lastFocus.current != null && document.activeElement === document.body && cards.length) {
       focusCard(Math.min(cards.length - 1, lastFocus.current));

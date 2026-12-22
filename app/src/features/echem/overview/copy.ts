@@ -96,7 +96,7 @@ export const overviewItem17Copy = {
   deadBatchConfirmButton: "确认剔除",
   deadBatchCancelButton: "取消",
   deadBatchDefaultReason: "疑似废电池（极低容量或中途跑死）",
-  deadBatchSuccess: (count: number) => `已剔除 ${count} 颗疑似废电池（可随时恢复并保留记录）`,
+  deadBatchSuccess: (count: number) => `已将 ${count} 颗疑似废电池移入剔除站（可在剔除站一键恢复）`,
 
   // 归属信息与跳转
   goToHubToEdit: "去总样品库修改 →",
@@ -156,7 +156,8 @@ export const overviewItem17Copy = {
   bulkAssign: "归入样品…",
   bulkCompare: (count: number) => `对比 ${count}`,
   bulkExportSelected: "导出所选",
-  bulkIgnore: "忽略",
+  bulkIgnore: "收件箱忽略",
+  bulkExclude: "移入剔除站",
   bulkClear: "清空",
   unlinkedDockSelected: (count: number) => `已选 ${count} 份`,
   densityCompact: "紧凑",

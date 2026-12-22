@@ -10,7 +10,11 @@ function loadTs(relative, imports = {}) {
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
   );
   const exports = {};
-  const resolve = (name) => (Object.prototype.hasOwnProperty.call(imports, name) ? imports[name] : require(name));
+  const resolve = (name) => {
+    if (Object.prototype.hasOwnProperty.call(imports, name)) return imports[name];
+    if (name === './scopeTree') return loadTs('echem/overview/scopeTree.ts');
+    return require(name);
+  };
   new Function('exports', 'require', outputText)(exports, resolve);
   return exports;
 }

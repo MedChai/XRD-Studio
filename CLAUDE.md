@@ -374,6 +374,10 @@ Inspector 参数预设区、峰表双击左界/右界。
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
   v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
   `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **0.7.1 性能总览剔除站与自定义多选子文件夹范围（基于 v0.7.0，业务库维持 `SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1`）**:
+  - **剔除站（全支持蓝电 `.cex` / `CV` / `EIS`）**:已剔除电池彻底移出单颗明细表格/排序/图表/全选/对比/默认导出与按样品统计展开行与图表，移除拉偏均值的对照开关；顶栏常驻「剔除站」宽浮窗（`ExclusionBinDialog.tsx`），支持当前范围/全部历史切换、按类型筛选、改理由、单条/批量恢复与看曲线；单颗明细底部浮岛补齐批量剔除与撤销；未归类已剔除电池不再反复触发待归类提醒。
+  - **自定义多选子文件夹范围**:顶栏升级为可点击范围胶囊，下拉文件夹树（`ScopePickerPopover.tsx` / `scopeTree.ts` / `scopeStorage.ts`）支持搜索、三态勾选、混合目录保留本层直属文件、空目录标识与一键回到总文件夹；按总文件夹持久化选择，并与单颗明细、按样品统计、剔除站、顶部待归类计数及跳收件箱全链路同步。
+  - **新增后端命令与测试**:`commands.py` 新增 `ec.overview_folders`（目录树及各节点直属/子树有效 `.cex`/`CV`/`EIS` 计数）；`folder_watch.py` / `overview.py` / `ec_replicates.py` / `hub_store.py` 统一支持多范围筛选（`scopeKeys` / `directKeys`）。回归测试增量：`engine/tests/test_overview_item22.py` 与 `app/tests/item22-overview-trash-scope.test.cjs`。
 - **0.7.0 总样品库、平行电池统计与浮空胶囊岛（基于 v0.6.1，业务库维持 `SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1`）**:
   - **三工作区结构**:顶栏为 `总样品库 | XRD | 电化学数据`。「总样品库」专注档案收纳与轻量关联（`app/src/features/hub/`、`engine/xrd_engine/electrochem/hub_store.py`），「XRD」保持纯净谱图处理与叠加对比，「电化学数据 → 性能总览」统一承载明细与统计。支持跨工作区保活与一键返回（`Alt+←`）。
   - **本机扩展表（均不入云同步与 `.xrdpkg` 归档）**:

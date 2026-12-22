@@ -18,6 +18,9 @@ function loadTs(relative, imports = {}, globals = {}) {
   run(
     (name) => {
       if (Object.prototype.hasOwnProperty.call(imports, name)) return imports[name];
+      if (name === "./scopeTree" || name === "../echem/overview/scopeTree") {
+        return loadTs("features/echem/overview/scopeTree.ts");
+      }
       if (name.endsWith("package.json")) return { version: "0.0.0-test" };
       return require(name);
     },
@@ -57,6 +60,9 @@ test("Item 20: overview detail bulk capsule dock actions, dedup copy, and compac
     "../open": emptyMod,
     "./Controls": emptyMod,
     "./copy": copyMod,
+    "./ExclusionBinDialog": { BULK_EXCLUDE_QUICK_REASONS: ["短路/漏液", "容量异常", "接触不良", "测试中断"], ExclusionBinDialog: noop },
+    "./ScopePickerPopover": emptyMod,
+    "./scopeStorage": emptyMod,
     "./QuickAssignPopover": emptyMod,
     "./Toolbar": emptyMod,
     "./Chart": emptyMod,
@@ -68,9 +74,10 @@ test("Item 20: overview detail bulk capsule dock actions, dedup copy, and compac
     "./store": emptyMod,
   });
 
-  // CEX shows all actions; CV and EIS hide assign/ignore
+  // CEX shows all actions including exclude; CV and EIS hide assign/ignore but keep exclude
   assert.deepEqual(panelMod.resolveOverviewBulkActions("cex"), {
     assign: true,
+    exclude: true,
     compare: true,
     exportSelected: true,
     ignore: true,
@@ -78,6 +85,7 @@ test("Item 20: overview detail bulk capsule dock actions, dedup copy, and compac
   });
   assert.deepEqual(panelMod.resolveOverviewBulkActions("CV"), {
     assign: false,
+    exclude: true,
     compare: true,
     exportSelected: true,
     ignore: false,
@@ -85,6 +93,7 @@ test("Item 20: overview detail bulk capsule dock actions, dedup copy, and compac
   });
   assert.deepEqual(panelMod.resolveOverviewBulkActions("EIS"), {
     assign: false,
+    exclude: true,
     compare: true,
     exportSelected: true,
     ignore: false,
@@ -484,12 +493,15 @@ test("Item 20 B1: Panel.tsx keeps hook count identical across target null -> non
     "../open": { jumpToHubInbox: noop },
     "./Controls": { CycleEditor: noop, MenuSection: ({ children }) => React.createElement("div", null, children), OverviewMenu: ({ children }) => React.createElement("div", null, children), RateSelect: noop },
     "./copy": loadTs("features/echem/overview/copy.ts"),
+    "./ExclusionBinDialog": { BULK_EXCLUDE_QUICK_REASONS: ["短路/漏液", "容量异常", "接触不良", "测试中断"], ExclusionBinDialog: () => null },
+    "./ScopePickerPopover": { ScopePickerPopover: ({ target }) => React.createElement("button", null, target?.scopeName || "整个总文件夹") },
+    "./scopeStorage": { readSavedCustomScope: () => null, saveCustomScope() {}, clearSavedCustomScope() {} },
     "./QuickAssignPopover": { OverviewQuickAssignPopover: noop, summarizeIgnoreResult: () => "" },
     "./Toolbar": { OverviewToolbar: ({ children }) => React.createElement("div", null, children) },
     "./Chart": { OverviewChart: () => null },
     "./ReplicateControls": { CellMetaPopover: noop, ReplicateGroupManageMenu: noop },
     "./ReplicateTable": { ReplicateTable: () => null },
-    "./replicates": { buildReplicateExportPayload: () => ({}), computeReplicateStats: () => null },
+    "./replicates": { buildReplicateExportPayload: () => ({}), computeReplicateStats: () => null, isRowExcluded: () => false },
     "./columns": {
       columnHeader: (c) => c.label,
       detectActivePreset: () => null,

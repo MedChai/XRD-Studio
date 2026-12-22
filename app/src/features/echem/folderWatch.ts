@@ -2,8 +2,13 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import { useUiStore } from "../../stores";
+import { ecOverviewFolders } from "../../services/engine";
 import { errorText } from "./chi/model";
 import { ecCommand } from "./open";
+import type { OverviewFolderCounts, OverviewFolderNode, OverviewFoldersResponse } from "./overview/model";
+
+export type { OverviewFolderCounts, OverviewFolderNode, OverviewFoldersResponse };
+export { ecOverviewFolders };
 
 export interface FolderChanges {
   new: number;

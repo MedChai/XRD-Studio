@@ -297,10 +297,16 @@ export function openEcFromHub(opts: {
   return jumpToEcFile(opts);
 }
 
-/** 直跳总样品库的收件箱分拣页（透传来源监控目录与子目录范围，并记录返回上下文）。 */
+/** 直跳总样品库的收件箱分拣页（透传来源监控目录与多选子目录范围，并记录返回上下文）。 */
 export function jumpToHubInbox(
   pool: "ec" | "xrd" = "ec",
-  opts?: { rootId?: number | null; scopeKey?: string; scopeName?: string },
+  opts?: {
+    rootId?: number | null;
+    scopeKey?: string;
+    scopeName?: string;
+    scopeKeys?: string[];
+    directKeys?: string[];
+  },
 ) {
   recordEcOrXrdOrigin(opts);
   useSelectionStore.getState().selectHub();
@@ -308,6 +314,8 @@ export function jumpToHubInbox(
     useHubStore.getState().openInbox(pool, "pending", {
       rootId: opts?.rootId,
       scopeKey: opts?.scopeKey,
+      scopeKeys: opts?.scopeKeys,
+      directKeys: opts?.directKeys,
     });
   });
 }

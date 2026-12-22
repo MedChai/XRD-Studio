@@ -17,7 +17,7 @@ export type HubHealthFlag = "ok" | "no_discharge" | "dead" | "warning";
 export type HubIgnoreReasonCode = "no_discharge" | "dead_cell" | "snapshot_dup" | "manual";
 export type HubMatchSource = "digest" | "history" | "rel_path" | "offline";
 
-export type HubInboxState = "pending" | "linked" | "ignored";
+export type HubInboxState = "pending" | "linked" | "ignored" | "excluded";
 export type HubInboxPool = "ec" | "xrd";
 export type HubViewTab = "archive" | "inbox";
 
@@ -263,6 +263,7 @@ export interface HubInboxCounts {
   xrdPending: number;
   xrdLinked: number;
   xrdIgnored: number;
+  excludedUnlinkedEcCount?: number;
 }
 
 export interface HubInboxPayload {
@@ -270,6 +271,8 @@ export interface HubInboxPayload {
   rootPath: string;
   rootVersion: number;
   scopeKey?: string;
+  scopeKeys?: string[];
+  directKeys?: string[];
   ecItems: HubInboxEcItem[];
   ecClusters: HubInboxCluster[];
   xrdItems: HubInboxXrdItem[];
@@ -295,6 +298,7 @@ export interface HubUnlinkedCountPayload {
   validPendingEcCount: number;
   pendingXrdCount: number;
   ignoredEcCount: number;
+  excludedUnlinkedEcCount?: number;
 }
 
 /** Undo snapshots are opaque. Keep them as text to preserve integer nanosecond timestamps. */

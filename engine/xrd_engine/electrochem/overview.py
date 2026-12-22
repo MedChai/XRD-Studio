@@ -46,7 +46,12 @@ from .ec_cache import (
     step_current_from_light_step,
 )
 from .folder_scan import is_reparse
-from .folder_watch import FolderWatchError, _scope_sql
+from .folder_watch import (
+    FolderWatchError,
+    multi_scope_sql,
+    normalize_scope_selection,
+    parse_scope_params,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -1293,6 +1298,116 @@ class ElectrochemOverview:
             return "memory"
         return "disk" if self.disk_cache.has_tier1(digest, kind) else "none"
 
+    def list_folders(self, p: dict) -> dict:
+        """Return the full monitored directory tree with direct/subtree cex/CV/EIS counts."""
+        raw_root_id = p.get("rootId")
+        if raw_root_id is None or raw_root_id == "":
+            root = self.db.query_one(
+                "SELECT id, path, version FROM ec_watch_roots WHERE active = 1 ORDER BY id ASC LIMIT 1"
+            )
+            if root is None:
+                raise FolderWatchError("尚未选择跟踪文件夹")
+        else:
+            if isinstance(raw_root_id, str) and raw_root_id.strip().isdigit():
+                raw_root_id = int(raw_root_id.strip())
+            if type(raw_root_id) is not int or raw_root_id <= 0:
+                raise FolderWatchError("缺少有效的跟踪文件夹 ID")
+            root = self.db.query_one(
+                "SELECT id, path, version FROM ec_watch_roots WHERE id = ?",
+                (raw_root_id,),
+            )
+            if root is None:
+                raise FolderWatchError("跟踪文件夹不存在")
+
+        root_id = int(root["id"])
+        root_path_str = str(root["path"])
+        root_name = Path(root_path_str).name or root_path_str
+
+        def _empty_counts() -> dict[str, int]:
+            return {"total": 0, "cex": 0, "cv": 0, "eis": 0}
+
+        def _inc(bucket: dict[str, int], kind_field: str) -> None:
+            bucket["total"] += 1
+            bucket[kind_field] += 1
+
+        def _ensure_node(dir_key: str, rel_dir: str) -> dict:
+            node = folders_by_key.get(dir_key)
+            if node is None:
+                parent_key = dir_key.rpartition("/")[0]
+                name = rel_dir.rpartition("/")[2] if rel_dir else dir_key.rpartition("/")[2]
+                node = {
+                    "key": dir_key,
+                    "name": name,
+                    "parent": parent_key,
+                    "depth": dir_key.count("/") + 1,
+                    "directCounts": _empty_counts(),
+                    "subtreeCounts": _empty_counts(),
+                }
+                folders_by_key[dir_key] = node
+            return node
+
+        folders_by_key: dict[str, dict] = {}
+        dir_rows = self.db.query_all(
+            "SELECT key, parent, path FROM ec_watch_dirs WHERE root_id = ?",
+            (root_id,),
+        )
+        for drow in dir_rows:
+            d_key = str(drow["key"] or "")
+            if not d_key:
+                continue
+            d_path = str(drow["path"] or d_key)
+            _ensure_node(d_key, d_path)
+            # Defensively ensure missing intermediate ancestors exist.
+            cur_key, cur_rel = d_key, d_path
+            while "/" in cur_key:
+                cur_key = cur_key.rpartition("/")[0]
+                cur_rel = cur_rel.rpartition("/")[0]
+                _ensure_node(cur_key, cur_rel)
+
+        kind_map = {"cex": "cex", "CV": "cv", "EIS": "eis"}
+        root_direct = _empty_counts()
+        total_counts = _empty_counts()
+
+        file_rows = self.db.query_all(
+            """SELECT key, parent, path, kind FROM ec_watch_files
+               WHERE root_id = ? AND key IS NOT NULL AND kind IN ('cex', 'CV', 'EIS')""",
+            (root_id,),
+        )
+        for frow in file_rows:
+            kind_field = kind_map.get(str(frow["kind"]))
+            if kind_field is None:
+                continue
+            _inc(total_counts, kind_field)
+            f_key = str(frow["key"] or "")
+            parent_key = str(frow["parent"] if frow["parent"] is not None else f_key.rpartition("/")[0])
+            if not parent_key:
+                _inc(root_direct, kind_field)
+                continue
+            rel_dir = str(frow["path"] or "").rpartition("/")[0]
+            cur_key = parent_key
+            cur_rel = rel_dir
+            is_direct = True
+            while cur_key:
+                node = _ensure_node(cur_key, cur_rel)
+                _inc(node["subtreeCounts"], kind_field)
+                if is_direct:
+                    _inc(node["directCounts"], kind_field)
+                    is_direct = False
+                if "/" not in cur_key:
+                    break
+                cur_key = cur_key.rpartition("/")[0]
+                cur_rel = cur_rel.rpartition("/")[0]
+
+        folders = sorted(folders_by_key.values(), key=lambda item: (item["depth"], item["key"].lower()))
+        return {
+            "rootId": root_id,
+            "rootName": root_name,
+            "version": int(root["version"]),
+            "rootDirectCounts": root_direct,
+            "totalCounts": total_counts,
+            "folders": folders,
+        }
+
     def list_files(self, p: dict) -> dict:
         root_id = p.get("rootId")
         if type(root_id) is not int:
@@ -1302,9 +1417,10 @@ class ElectrochemOverview:
             raise FolderWatchError("跟踪文件夹不存在")
         root_path = Path(root["path"])
 
-        key = p.get("key", "")
-        if not isinstance(key, str):
-            raise FolderWatchError("目录范围参数无效")
+        scope_keys, direct_keys, key = parse_scope_params(
+            p, fallback_field="key", alt_fallback_field="scopeKey",
+        )
+        is_legacy, norm_scopes, norm_directs = normalize_scope_selection(scope_keys, direct_keys, key)
 
         cursor_raw = p.get("cursor", 0)
         if cursor_raw is None:
@@ -1324,7 +1440,9 @@ class ElectrochemOverview:
         if cursor > 0 and req_version is not None and req_version != root["version"]:
             raise FolderWatchError("目录快照已更新，请重新刷新总览列表")
 
-        scope_sql, scope_args = _scope_sql(key, subtree=True)
+        scope_sql, scope_args = multi_scope_sql(
+            scope_keys, direct_keys, fallback_key=key, key_col="key", parent_col="parent",
+        )
         where_sql = f"root_id = ? AND kind IN ('cex', 'CV', 'EIS') AND {scope_sql}"
         params = (root_id, *scope_args)
 
@@ -1355,7 +1473,7 @@ class ElectrochemOverview:
                 "cacheHint": self._hint(root_path / rel, row),
             })
         next_cursor = cursor + len(items)
-        return {
+        out = {
             "version": root["version"],
             "rootId": root_id,
             "scopeKey": key,
@@ -1364,6 +1482,10 @@ class ElectrochemOverview:
             "rows": items,
             "next": next_cursor if next_cursor < total else None,
         }
+        if not is_legacy:
+            out["scopeKeys"] = norm_scopes
+            out["directKeys"] = norm_directs
+        return out
 
     def _cache_get(self, key: tuple) -> dict | None:
         hit = self._cache.get(key)

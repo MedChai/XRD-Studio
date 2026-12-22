@@ -64,7 +64,6 @@ export const OverviewToolbar = memo(function OverviewToolbar({ folders, rates, t
   const terminalStatusFilter = useOverviewStore(s => s.terminalStatusFilter);
   const hideMissingMass = useOverviewStore(s => s.hideMissingMass);
   const warningsOnly = useOverviewStore(s => s.warningsOnly);
-  const includeExcluded = useOverviewStore(s => s.includeExcluded);
   const isolateProgramInReplicate = useOverviewStore(s => s.isolateProgramInReplicate);
   const splitReplicateByRate = useOverviewStore(s => s.splitReplicateByRate);
   const rateBucketMode = useOverviewStore(s => s.rateBucketMode);
@@ -81,7 +80,7 @@ export const OverviewToolbar = memo(function OverviewToolbar({ folders, rates, t
     setSearch, setFolderFilter, setGroupByFolder, setHideErrors, setMinCycles,
     setChangeFilter, setTimeField, setTimePreset, setTimeRange,
     setProgramTypeFilter, setTerminalStatusFilter, setHideMissingMass, setWarningsOnly,
-    setIncludeExcluded, setIsolateProgramInReplicate, setSplitReplicateByRate,
+    setIsolateProgramInReplicate, setSplitReplicateByRate,
     setRateBucketMode, setHubSchemeFilter, setHubSampleFilter,
     setHideNoDischarge, setHideDeadCells, setCollapseSnapshotDups, setViewMode,
     locate, resetCondition, setOptions, recompute,
@@ -98,7 +97,7 @@ export const OverviewToolbar = memo(function OverviewToolbar({ folders, rates, t
   const { filters, rules } = overviewChips({
     tab, search, folderFilter, groupByFolder, tableRate, chartRate, syncRates, minCycles, hideErrors,
     changeFilter, timeField, timePreset, timeFrom, timeTo, programTypeFilter, terminalStatusFilter,
-    hideMissingMass, warningsOnly, includeExcluded, isolateProgramInReplicate, splitReplicateByRate,
+    hideMissingMass, warningsOnly, includeExcluded: false, isolateProgramInReplicate, splitReplicateByRate,
     rateBucketMode, hubSchemeFilter, hubSampleFilter, hideNoDischarge, hideDeadCells, collapseSnapshotDups,
     hubSchemeNames, hubSampleNames, options,
   });
@@ -374,10 +373,6 @@ export const OverviewToolbar = memo(function OverviewToolbar({ folders, rates, t
           )}
           {tab === "cex" && (
             <MenuSection title={text.replicateGroupSection}>
-              <label className={menuRow}>
-                <span>{text.includeExcluded}</span>
-                <input type="checkbox" checked={includeExcluded} onChange={e => setIncludeExcluded(e.target.checked)} />
-              </label>
               <label className={menuRow}>
                 <span>{text.isolateProgram}</span>
                 <input type="checkbox" checked={isolateProgramInReplicate} onChange={e => setIsolateProgramInReplicate(e.target.checked)} />

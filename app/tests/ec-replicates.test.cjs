@@ -10,7 +10,13 @@ function loadTs(relative, imports = {}) {
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
   );
   const exports = {};
-  const resolve = (name) => (Object.prototype.hasOwnProperty.call(imports, name) ? imports[name] : require(name));
+  const resolve = (name) => {
+    if (Object.prototype.hasOwnProperty.call(imports, name)) return imports[name];
+    if (name === './scopeTree' || name === '../features/echem/overview/scopeTree') {
+      return loadTs('features/echem/overview/scopeTree.ts');
+    }
+    return require(name);
+  };
   new Function('exports', 'require', outputText)(exports, resolve);
   return exports;
 }
@@ -295,18 +301,23 @@ test('representative recommendation uses median distance, respects manual priori
   assert.equal(grpRes.buckets[0].repSource, 'manual_group');
 
   // Excluding manual group rep triggers automatic fallback + warning
+  // Item 22: excluded cells NEVER re-enter denominator even if legacy includeExcluded flag is passed
   starMeta.annotationsByDigest[d1] = makeAnn(d1, { excluded: true, excludeReason: '短路' });
   const fbRes = rep.computeReplicateStats(rows, starMeta, { options: DEFAULT_OPTS, includeExcluded: true, hubContext });
   assert.equal(fbRes.buckets[0].rep.row.fileId, 3);
   assert.equal(fbRes.buckets[0].repSource, 'manual_star');
+  assert.equal(fbRes.buckets[0].n, 2);
+  assert.equal(fbRes.buckets[0].excludedCount, 1);
   assert.match(fbRes.buckets[0].repFallbackWarning, /low\.cex/);
 
   starMeta.annotationsByDigest[d3] = makeAnn(d3, { starred: true, excluded: true, excludeReason: '漏液' });
   const fbRes2 = rep.computeReplicateStats(rows, starMeta, { options: DEFAULT_OPTS, includeExcluded: true, hubContext });
   assert.equal(fbRes2.buckets[0].rep.row.fileId, 2);
   assert.equal(fbRes2.buckets[0].repSource, 'auto');
-  assert.equal(fbRes2.buckets[0].n, 3);
+  assert.equal(fbRes2.buckets[0].n, 1);
   assert.equal(fbRes2.buckets[0].excludedCount, 2);
+  assert.equal(fbRes2.buckets[0].stats.endSqDischarge.sd, null);
+  approx(fbRes2.buckets[0].stats.endSqDischarge.mean, 155);
 
   const excRes = rep.computeReplicateStats(rows, starMeta, { options: DEFAULT_OPTS, includeExcluded: false, hubContext });
   assert.equal(excRes.buckets[0].n, 1);
@@ -364,15 +375,12 @@ test('buildReplicateExportPayload builds 3 exact sheets with Hub metadata and nu
   assert.equal(exclDetail[denomIdx], '否');
 });
 
-test('overviewChips only adds includeExcluded chip when enabled on cex tab', () => {
+test('Item 22: overviewChips never emits includeExcluded contrast chip even if legacy flag is true', () => {
   const defaults = { tab: 'cex', ...model.DEFAULT_OVERVIEW_FILTERS, options: DEFAULT_OPTS };
   assert.deepEqual(model.overviewChips(defaults), { filters: [], rules: [] });
 
   const withExc = { ...defaults, includeExcluded: true };
-  assert.deepEqual(model.overviewChips(withExc).filters, [{ key: 'includeExcluded', label: '含异常对照' }]);
-  const next = { ...withExc, ...model.resetOverviewCondition(withExc, 'includeExcluded') };
-  assert.equal(next.includeExcluded, false);
-  assert.deepEqual(model.overviewChips(next).filters, []);
+  assert.deepEqual(model.overviewChips(withExc).filters, []);
   assert.deepEqual(model.overviewChips({ ...withExc, tab: 'CV' }).filters, []);
 });
 

@@ -4,8 +4,8 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import * as Popover from "@radix-ui/react-popover";
 import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import {
-  AlertTriangle, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronUp, Check,
-  Download, EyeOff, FolderPlus, Layers, Loader2, RefreshCw, RotateCcw, Square, Star, Table2, X,
+  AlertTriangle, ArrowDown, ArrowUp, Ban, ChevronDown, ChevronRight, ChevronUp, Check,
+  Download, EyeOff, FolderPlus, Layers, Loader2, RefreshCw, RotateCcw, Square, Star, Table2, Trash2, X,
 } from "lucide-react";
 import { CapsuleButton, CapsuleDivider, CapsuleIsland } from "../../../components/CapsuleIsland";
 import { cn } from "../../../components/cn";
@@ -17,19 +17,30 @@ import { useSelectionStore, useUiStore } from "../../../stores";
 import { useHubStore } from "../../hub/store";
 import { openCexFiles, useCexSession } from "../cex/session";
 import { openChiFiles, useChiSession } from "../chi/session";
-import { scanInProgress, useEcFolderWatch } from "../folderWatch";
+import { ecOverviewFolders, scanInProgress, useEcFolderWatch } from "../folderWatch";
 import { t } from "../../../i18n";
 import { jumpToHubInbox } from "../open";
 import { CycleEditor, MenuSection, OverviewMenu, RateSelect } from "./Controls";
 import { overviewItem17Copy as copy } from "./copy";
+import { BULK_EXCLUDE_QUICK_REASONS, ExclusionBinDialog } from "./ExclusionBinDialog";
 import { OverviewQuickAssignPopover, summarizeIgnoreResult } from "./QuickAssignPopover";
 import { OverviewToolbar } from "./Toolbar";
 import { OverviewChart } from "./Chart";
 import { CellMetaPopover, ReplicateGroupManageMenu } from "./ReplicateControls";
 import { ReplicateTable } from "./ReplicateTable";
+import { ScopePickerPopover } from "./ScopePickerPopover";
+import { clearSavedCustomScope, readSavedCustomScope, saveCustomScope } from "./scopeStorage";
+import {
+  buildCustomOverviewTarget,
+  encodeScopeKey,
+  formatScopeDetailList,
+  formatScopeLabel,
+  pruneDeletedScopes,
+} from "./scopeTree";
 import {
   buildReplicateExportPayload,
   computeReplicateStats,
+  isRowExcluded,
   type ReplicateMemberInfo,
 } from "./replicates";
 import {
@@ -89,9 +100,10 @@ export function shouldUseOverviewCompactFallback(heightPx: number | null | undef
   return heightPx != null && heightPx > 0 && heightPx < OVERVIEW_COMPACT_FALLBACK_HEIGHT;
 }
 
-/** 根据当前标签页决定浮空批量胶囊岛展示的动作集合（CV/EIS 隐藏不适用的 CEX 归入与忽略）。 */
+/** 根据当前标签页决定浮空批量胶囊岛展示的动作集合（剔除站覆盖全类型；CV/EIS 隐藏不适用的 CEX 归入与忽略）。 */
 export function resolveOverviewBulkActions(tab: OverviewKind): {
   assign: boolean;
+  exclude: boolean;
   compare: boolean;
   exportSelected: boolean;
   ignore: boolean;
@@ -100,6 +112,7 @@ export function resolveOverviewBulkActions(tab: OverviewKind): {
   const isCex = tab === "cex";
   return {
     assign: isCex,
+    exclude: true,
     compare: true,
     exportSelected: true,
     ignore: isCex,
@@ -265,7 +278,6 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   const terminalStatusFilter = useOverviewStore((s) => s.terminalStatusFilter);
   const hideMissingMass = useOverviewStore((s) => s.hideMissingMass);
   const warningsOnly = useOverviewStore((s) => s.warningsOnly);
-  const includeExcluded = useOverviewStore((s) => s.includeExcluded);
   const isolateProgramInReplicate = useOverviewStore((s) => s.isolateProgramInReplicate);
   const splitReplicateByRate = useOverviewStore((s) => s.splitReplicateByRate);
   const rateBucketMode = useOverviewStore((s) => s.rateBucketMode);
@@ -335,6 +347,14 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   const [exporting, setExporting] = useState(false);
   const [comparingBusy, setComparingBusy] = useState(false);
   const [ignoringBusy, setIgnoringBusy] = useState(false);
+  const [excludingBusy, setExcludingBusy] = useState(false);
+  const [bulkExcludeOpen, setBulkExcludeOpen] = useState(false);
+  const [bulkExcludeReason, setBulkExcludeReason] = useState("");
+  const [binOpen, setBinOpen] = useState(false);
+  const [binInitialSearch, setBinInitialSearch] = useState("");
+  const [binFilterDigests, setBinFilterDigests] = useState<string[] | undefined>(undefined);
+  const [binFilterLabel, setBinFilterLabel] = useState("");
+  const openRootReqIdRef = useRef(0);
   const [tablePaneHeight, setTablePaneHeight] = useState<number | null>(null);
   const [bulkDockHeight, setBulkDockHeight] = useState(0);
   const [replicateDockHeight, setReplicateDockHeight] = useState(0);
@@ -342,6 +362,7 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   const [bulkFeedback, setBulkFeedback] = useState<{
     tone: "success" | "warn" | "error";
     text: string;
+    undoItems?: { digest: string; relativePath?: string; fileName?: string; size?: number | null; mtimeNs?: number | null }[];
   } | null>(null);
   const bulkFeedbackTimerRef = useRef<number | null>(null);
   const tablePaneRef = useRef<HTMLDivElement>(null);
@@ -354,7 +375,11 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
     setBulkFeedback(null);
   }, []);
 
-  const showBulkFeedback = useCallback((message: string, tone: "success" | "warn" | "error" = "success") => {
+  const showBulkFeedback = useCallback((
+    message: string,
+    tone: "success" | "warn" | "error" = "success",
+    undoItems?: { digest: string; relativePath?: string; fileName?: string; size?: number | null; mtimeNs?: number | null }[],
+  ) => {
     if (bulkFeedbackTimerRef.current != null && typeof window !== "undefined") {
       window.clearTimeout(bulkFeedbackTimerRef.current);
       bulkFeedbackTimerRef.current = null;
@@ -363,12 +388,13 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
       notify("error", message);
       return;
     }
-    setBulkFeedback({ tone, text: message });
+    setBulkFeedback({ tone, text: message, undoItems });
     if (typeof window !== "undefined") {
+      const ttl = undoItems?.length ? 6500 : OVERVIEW_BULK_FEEDBACK_TTL_MS;
       bulkFeedbackTimerRef.current = window.setTimeout(() => {
         setBulkFeedback(null);
         bulkFeedbackTimerRef.current = null;
-      }, OVERVIEW_BULK_FEEDBACK_TTL_MS);
+      }, ttl);
     }
   }, [notify]);
 
@@ -474,13 +500,17 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
     }
   }, []);
 
-  // 当目标目录或版本真正变化时才加载；空文件夹与后端返回的最新 version 均不会触发无限循环或双发。
+  // 当目标目录、多选范围或版本真正变化时才加载；空文件夹与后端返回的最新 version 均不会触发无限循环或双发。
   const targetRootId = target?.rootId ?? null;
   const targetScopeKey = target?.scopeKey ?? "";
+  const targetScopeKeys = target?.scopeKeys;
+  const targetDirectKeys = target?.directKeys;
+  const targetCustomScope = target?.customScope;
   const targetVersion = target?.version ?? null;
   const targetScopeName = target?.scopeName ?? "";
+  const targetEncodedScope = encodeScopeKey(target);
   const loadedRootId = loadedTarget?.rootId ?? null;
-  const loadedScopeKey = loadedTarget?.scopeKey ?? "";
+  const loadedEncodedScope = encodeScopeKey(loadedTarget);
   useEffect(() => {
     if (targetRootId == null || targetVersion == null) return;
     const reqTarget: OverviewTarget = {
@@ -488,14 +518,18 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
       scopeKey: targetScopeKey,
       scopeName: targetScopeName,
       version: targetVersion,
+      ...(targetScopeKeys ? { scopeKeys: targetScopeKeys } : {}),
+      ...(targetDirectKeys ? { directKeys: targetDirectKeys } : {}),
+      ...(targetCustomScope !== undefined ? { customScope: targetCustomScope } : {}),
     };
     const current = useOverviewStore.getState();
     if (!shouldLoadOverviewTarget(reqTarget, current)) return;
-    const sameScope = current.target?.rootId === targetRootId && current.target?.scopeKey === targetScopeKey;
+    const sameScope = current.target?.rootId === targetRootId && encodeScopeKey(current.target) === targetEncodedScope;
     void loadTarget(reqTarget, { preserveSelection: sameScope });
   }, [
-    targetRootId, targetScopeKey, targetScopeName, targetVersion,
-    loadedTargetKey, hasLoaded, snapshotVersion, loadedRootId, loadedScopeKey, loadTarget,
+    targetRootId, targetScopeKey, targetScopeKeys, targetDirectKeys, targetCustomScope,
+    targetEncodedScope, targetScopeName, targetVersion,
+    loadedTargetKey, hasLoaded, snapshotVersion, loadedRootId, loadedEncodedScope, loadTarget,
   ]);
 
   // 监测总样品库变更（hubRevision）、目录变化与扫描版本变化，自动刷新分组上下文与未归类账本
@@ -507,10 +541,16 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
       scopeKey: targetScopeKey,
       scopeName: targetScopeName,
       version: watchRootVersion ?? targetVersion ?? 1,
+      ...(targetScopeKeys ? { scopeKeys: targetScopeKeys } : {}),
+      ...(targetDirectKeys ? { directKeys: targetDirectKeys } : {}),
+      ...(targetCustomScope !== undefined ? { customScope: targetCustomScope } : {}),
     };
     void loadHubContext(reqTarget);
     void loadUnlinkedCount(reqTarget);
-  }, [hubRevision, targetRootId, targetScopeKey, targetScopeName, targetVersion, watchRootVersion, loadHubContext, loadUnlinkedCount]);
+  }, [
+    hubRevision, targetRootId, targetScopeKey, targetScopeKeys, targetDirectKeys, targetCustomScope,
+    targetScopeName, targetVersion, watchRootVersion, loadHubContext, loadUnlinkedCount,
+  ]);
 
   // 监测侧栏根目录重新扫描完成后，提示已过期或同步更新
   const watchVersionMismatch = Boolean(
@@ -518,10 +558,24 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   );
   const isStale = stale || watchVersionMismatch;
 
-  const counts = useMemo(() => rowCountByKind(rows), [rows]);
-  const folders = useMemo(() => collectFolders(rows, tab), [rows, tab]);
+  // Item 22：全类型彻底拆分活跃行与已剔除行——主视图/排序/图表/全选/对比/默认导出全部只基于 activeRows
+  const { activeRows, excludedRows } = useMemo(() => {
+    const active: OverviewRow[] = [];
+    const excluded: OverviewRow[] = [];
+    for (const row of rows) {
+      if (isRowExcluded(row, replicateMeta)) excluded.push(row);
+      else active.push(row);
+    }
+    return { activeRows: active, excludedRows: excluded };
+  }, [rows, replicateMeta]);
+  const excludedTabCount = useMemo(
+    () => excludedRows.filter((r) => r.kind === tab).length,
+    [excludedRows, tab],
+  );
+  const counts = useMemo(() => rowCountByKind(activeRows), [activeRows]);
+  const folders = useMemo(() => collectFolders(activeRows, tab), [activeRows, tab]);
   const matchingRows = useMemo(
-    () => filterOverviewRows(rows, {
+    () => filterOverviewRows(activeRows, {
       kind: tab,
       folder: folderFilter,
       search,
@@ -542,7 +596,7 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
       hideDeadCells,
     }),
     [
-      rows, tab, folderFilter, search, minCycles,
+      activeRows, tab, folderFilter, search, minCycles,
       changeFilter, timeField, timePreset, timeFrom, timeTo,
       programTypeFilter, terminalStatusFilter, hideMissingMass, warningsOnly,
       hubSchemeFilter, hubSampleFilter, hubContext, hideNoDischarge, hideDeadCells,
@@ -550,14 +604,44 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   );
   const filteredRows = useMemo(() => hideErrors ? matchingRows.filter((r) => r.state !== "error") : matchingRows,
     [matchingRows, hideErrors]);
+  // 按样品统计需要保留已剔除行进入输入以便计算组头「剔 Y」胶囊与导出明细表，但统计分母与展开子行绝不包含它们
+  const replicateInputRows = useMemo(() => {
+    if (tab !== "cex") return [];
+    const base = filterOverviewRows(rows, {
+      kind: "cex",
+      folder: folderFilter,
+      search,
+      minCycles,
+      changeFilter,
+      timeField,
+      timePreset,
+      timeFrom,
+      timeTo,
+      programTypeFilter,
+      terminalStatusFilter,
+      hideMissingMass,
+      warningsOnly,
+      hubSchemeFilter,
+      hubSampleFilter,
+      hubContext,
+      hideNoDischarge,
+      hideDeadCells,
+    });
+    return hideErrors ? base.filter((r) => r.state !== "error") : base;
+  }, [
+    tab, rows, folderFilter, search, minCycles, hideErrors,
+    changeFilter, timeField, timePreset, timeFrom, timeTo,
+    programTypeFilter, terminalStatusFilter, hideMissingMass, warningsOnly,
+    hubSchemeFilter, hubSampleFilter, hubContext, hideNoDischarge, hideDeadCells,
+  ]);
   const rateBuilt = useMemo(
-    () => buildRateIndexByMode(rows, rateBucketMode, options.rateTolerancePct),
-    [rows, rateBucketMode, options.rateTolerancePct],
+    () => buildRateIndexByMode(activeRows, rateBucketMode, options.rateTolerancePct),
+    [activeRows, rateBucketMode, options.rateTolerancePct],
   );
   const rateIndex = rateBuilt.index;
   const replicateStats = useMemo(
     () => (tab === "cex"
-      ? computeReplicateStats(filteredRows, replicateMeta, {
+      ? computeReplicateStats(replicateInputRows, replicateMeta, {
           options,
           hubContext,
           hubSchemeFilter,
@@ -570,15 +654,26 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
           programTypeFilter,
           isolateProgramInReplicate,
           splitByRate: splitReplicateByRate,
-          includeExcluded,
+          includeExcluded: false,
         })
       : null),
     [
-      tab, filteredRows, replicateMeta, options, hubContext, hubSchemeFilter, hubSampleFilter,
+      tab, replicateInputRows, replicateMeta, options, hubContext, hubSchemeFilter, hubSampleFilter,
       rateBucketMode, collapseSnapshotDups, rateIndex, rateBuilt.fallbackIds, tableRate,
-      programTypeFilter, isolateProgramInReplicate, splitReplicateByRate, includeExcluded,
+      programTypeFilter, isolateProgramInReplicate, splitReplicateByRate,
     ],
   );
+  const sampleNameByFileId = useMemo(() => {
+    const map = new Map<number, string>();
+    const samples = new Map(hubContext.samples.map((sp) => [sp.id, sp.name]));
+    for (const [fidStr, match] of Object.entries(hubContext.resolvedEcByFileId ?? {})) {
+      if (match?.sampleId != null) {
+        const name = samples.get(match.sampleId);
+        if (name) map.set(Number(fidStr), name);
+      }
+    }
+    return map;
+  }, [hubContext]);
   const rates = useMemo(() => rateCounts(filteredRows, rateIndex), [filteredRows, rateIndex]);
   const rateColumns = useMemo(
     () => (tab === "cex" ? collectRateColumns(filteredRows) : []),
@@ -761,6 +856,86 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
       setIgnoringBusy(false);
     }
   }
+
+  async function handleBulkExclude() {
+    if (!target || !selectedVisibleRows.length) return;
+    const picked = selectedVisibleRows.filter((r) => Boolean(r.digest));
+    if (!picked.length) {
+      notify("error", "所选文件尚未完成指纹识别，暂时无法移入剔除站");
+      return;
+    }
+    const reason = bulkExcludeReason.trim();
+    const byDigest = new Map<string, OverviewRow>();
+    for (const r of picked) {
+      if (!byDigest.has(r.digest)) byDigest.set(r.digest, r);
+    }
+    const items = [...byDigest.values()].map((r) => ({
+      digest: r.digest,
+      relativePath: r.relativePath,
+      fileName: r.fileName,
+      size: r.size,
+      mtimeNs: r.mtimeNs,
+      excluded: true,
+      ...(reason ? { excludeReason: reason } : {}),
+    }));
+    setExcludingBusy(true);
+    try {
+      const res = await annotateCells(items);
+      if (!res.ok) {
+        notify("error", res.error || "移入剔除站失败");
+        return;
+      }
+      setBulkExcludeOpen(false);
+      setBulkExcludeReason("");
+      clearSelectedIds(selectedFileIds);
+      const msg = `已将 ${items.length} 份文件移入剔除站`;
+      const undoItems = items.map((it) => ({
+        digest: it.digest,
+        relativePath: it.relativePath,
+        fileName: it.fileName,
+        size: it.size,
+        mtimeNs: it.mtimeNs,
+      }));
+      if (shouldUseOverviewCompactFallback(tablePaneHeight)) notify("success", `${msg}（可在剔除站一键恢复）`);
+      else showBulkFeedback(msg, "success", undoItems);
+    } finally {
+      setExcludingBusy(false);
+    }
+  }
+
+  async function handleUndoBulkExclude() {
+    const undoItems = bulkFeedback?.undoItems;
+    if (!undoItems?.length) return;
+    setExcludingBusy(true);
+    try {
+      const res = await annotateCells(undoItems.map((it) => ({ ...it, excluded: false })));
+      if (!res.ok) {
+        notify("error", res.error || "撤销失败");
+        return;
+      }
+      dismissBulkFeedback();
+      notify("success", `已撤销并恢复 ${undoItems.length} 份文件`);
+    } finally {
+      setExcludingBusy(false);
+    }
+  }
+
+  const handleOpenExclusionBin = useCallback((opts?: string | { search?: string; digests?: string[]; label?: string }) => {
+    if (typeof opts === "string") {
+      setBinInitialSearch(opts);
+      setBinFilterDigests(undefined);
+      setBinFilterLabel("");
+    } else {
+      setBinInitialSearch(opts?.search ?? "");
+      setBinFilterDigests(opts?.digests && opts.digests.length > 0 ? opts.digests : undefined);
+      setBinFilterLabel(opts?.label ?? "");
+    }
+    setBinOpen(true);
+  }, []);
+
+  const handleApplyScope = useCallback((nextTarget: OverviewTarget) => {
+    useSelectionStore.getState().selectOverview(nextTarget);
+  }, []);
 
   const chartRateControl = useMemo(
     () => (tab === "cex" ? <RateSelect side="chart" counts={rates} total={filteredRows.length} /> : false),
@@ -970,13 +1145,15 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
         : hubSchemeFilter === "unlinked"
           ? "仅看未归类"
           : (hubContext.schemes.find((sc) => sc.id === hubSchemeFilter)?.name ?? `方案#${hubSchemeFilter}`);
+      const scopeText = target ? formatScopeLabel(target, "root") : "root";
+      const scopeDetails = formatScopeDetailList(target);
       const sheets = buildReplicateExportPayload(replicateStats, {
-        scopeName: target?.scopeName || "根目录",
+        scopeName: scopeDetails.length > 1 ? `${scopeText}（${scopeDetails.join("；")}）` : (scopeDetails[0] || "根目录"),
         tableRate,
         programTypeFilter,
         isolateProgramInReplicate,
         splitByRate: splitReplicateByRate,
-        includeExcluded,
+        includeExcluded: false,
         rateBucketMode,
         collapseSnapshotDups,
         schemeFilterLabel,
@@ -1068,12 +1245,45 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
         {watchRoot && (
           <Button
             kind="primary"
-            onClick={() => useSelectionStore.getState().selectOverview({
-              rootId: watchRoot.id,
-              scopeKey: "",
-              scopeName: watchRoot.path.split(/[\\/]/).pop() || watchRoot.path,
-              version: watchRoot.version,
-            })}
+            onClick={() => {
+              const rootName = watchRoot.path.split(/[\\/]/).pop() || watchRoot.path;
+              const saved = readSavedCustomScope(watchRoot.id);
+              if (!saved) {
+                useSelectionStore.getState().selectOverview({
+                  rootId: watchRoot.id,
+                  scopeKey: "",
+                  scopeName: rootName,
+                  version: watchRoot.version,
+                  customScope: false,
+                });
+                return;
+              }
+              const reqId = ++openRootReqIdRef.current;
+              void ecOverviewFolders(watchRoot.id).then((res) => {
+                if (openRootReqIdRef.current !== reqId) return;
+                if (useSelectionStore.getState().activeWorkspace !== "ec") return;
+                if (!res.ok) {
+                  useSelectionStore.getState().selectOverview({
+                    rootId: watchRoot.id,
+                    scopeKey: "",
+                    scopeName: rootName,
+                    version: watchRoot.version,
+                    customScope: false,
+                  });
+                  return;
+                }
+                const pruned = pruneDeletedScopes(res.data, saved);
+                if (pruned.fellBackToRoot) clearSavedCustomScope(watchRoot.id);
+                else if (pruned.prunedCount > 0) saveCustomScope(watchRoot.id, { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys });
+                useSelectionStore.getState().selectOverview(
+                  buildCustomOverviewTarget(
+                    { rootId: watchRoot.id, version: res.data.version },
+                    { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys },
+                    rootName,
+                  ),
+                );
+              });
+            }}
           >
             <Table2 size={14} /> 打开根目录总览
           </Button>
@@ -1092,14 +1302,42 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-panel)]">
-      {/* 顶部标题、Tab、精简账本芯片 / 矮屏降级紧凑批量条 */}
-      <div className="flex shrink-0 items-center gap-2 overflow-x-auto whitespace-nowrap border-b border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 py-1.5 text-[12px]">
-        <div className="flex min-w-20 items-center gap-1.5" title={`${target.scopeKey || target.scopeName} · v${snapshotVersion ?? target.version}`}>
-          <Table2 size={15} className="shrink-0 text-[var(--accent)]" />
-          <span className="truncate font-semibold">{text.title} · {target.scopeName}</span>
+      {/* 顶部标题、范围选择器、Tab、剔除站按钮、精简账本芯片 / 矮屏降级紧凑批量条 */}
+      <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto whitespace-nowrap border-b border-[var(--divider)] bg-[var(--bg-sidebar)] px-2.5 py-1.5 text-[12px]">
+        <div className="flex shrink-0 items-center gap-1">
+          <Table2 size={14} className="shrink-0 text-[var(--accent)]" />
+          <span className="hidden font-semibold xl:inline">{text.title}</span>
+          <ScopePickerPopover
+            target={target}
+            rootName={watchRoot?.id === target.rootId ? (watchRoot.path.split(/[\\/]/).pop() || watchRoot.path) : undefined}
+            onApply={handleApplyScope}
+          />
         </div>
         <Segmented<OverviewKind> value={tab} onChange={setTab}
           options={([ "cex", "CV", "EIS" ] as const).map(value => ({ value, label: `${text.tabs[value]} (${counts[value]})` }))} />
+        <button
+          type="button"
+          data-exclusion-bin-trigger="true"
+          onClick={() => handleOpenExclusionBin("")}
+          title={excludedRows.length > 0 ? `当前范围内有 ${excludedRows.length} 份已移入剔除站的文件，点击管理或恢复` : "打开剔除站（可查看全部历史）"}
+          className={cn(
+            "inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors",
+            excludedRows.length > 0
+              ? "border-[color-mix(in_srgb,var(--danger)_34%,var(--divider))] bg-[color-mix(in_srgb,var(--danger)_9%,var(--bg-panel))] text-[var(--danger)] hover:bg-[color-mix(in_srgb,var(--danger)_15%,var(--bg-panel))]"
+              : "border-[var(--divider)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]",
+          )}
+        >
+          <Trash2 size={12} className="shrink-0" />
+          <span>剔除站</span>
+          <span className={cn(
+            "rounded-full px-1.5 py-0 text-[10px] tabular-nums",
+            excludedRows.length > 0
+              ? "bg-[color-mix(in_srgb,var(--danger)_18%,transparent)] font-semibold text-[var(--danger)]"
+              : "bg-[var(--bg-sidebar)] text-[var(--text-tertiary)]",
+          )}>
+            {excludedRows.length}
+          </span>
+        </button>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {showHeaderBulkFallback ? (
             <div
@@ -1123,6 +1361,16 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
                     </Button>
                   }
                 />
+              )}
+              {bulkActions.exclude && (
+                <Button
+                  kind="secondary"
+                  className="h-6 px-2 text-[11px] text-[var(--danger)]"
+                  disabled={excludingBusy}
+                  onClick={() => void handleBulkExclude()}
+                >
+                  <Ban size={12} /> {copy.bulkExclude}
+                </Button>
               )}
               {bulkActions.ignore && (
                 <Button
@@ -1192,6 +1440,8 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
                               rootId: target.rootId,
                               scopeKey: target.scopeKey,
                               scopeName: target.scopeName,
+                              scopeKeys: target.scopeKeys,
+                              directKeys: target.directKeys,
                             })}
                           >
                             {copy.unlinkedBannerButton}
@@ -1206,6 +1456,8 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
                       rootId: target.rootId,
                       scopeKey: target.scopeKey,
                       scopeName: target.scopeName,
+                      scopeKeys: target.scopeKeys,
+                      directKeys: target.directKeys,
                     })}
                     className="border-l border-[color-mix(in_srgb,var(--accent)_28%,var(--divider))] bg-[var(--accent)] px-2 py-0.5 font-medium text-white hover:opacity-90"
                   >
@@ -1482,6 +1734,7 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
                       onSwitchToCells={() => setViewMode("cell")}
                       onOpenDetail={onOpenDetail}
                       onLocateCell={handleSelectCellFromChart}
+                      onOpenExclusionBin={handleOpenExclusionBin}
                       dockHost={dockHostEl}
                       dockActive={overviewVisible && isReplicateMode}
                       compactFallback={compactBulkFallback}
@@ -1540,7 +1793,18 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
                       {sortedRows.length === 0 ? (
                         <tr>
                           <td colSpan={visibleColumns.length + 1} className="py-10 text-center text-[12px] text-[var(--text-secondary)]">
-                            {loadingList ? "正在扫描目录快照…" : "当前筛选条件下没有文件"}
+                            {loadingList ? (
+                              "正在扫描目录快照…"
+                            ) : excludedTabCount > 0 && counts[tab] === 0 ? (
+                              <div className="inline-flex flex-col items-center gap-2">
+                                <span>当前范围内 {text.tabs[tab]} 文件都已移入剔除站（共 {excludedTabCount} 份）</span>
+                                <Button kind="secondary" className="h-7 px-3 text-[11px]" onClick={() => handleOpenExclusionBin("")}>
+                                  <Trash2 size={12} /> 打开剔除站
+                                </Button>
+                              </div>
+                            ) : (
+                              "当前筛选条件下没有文件"
+                            )}
                           </td>
                         </tr>
                       ) : groupByFolder ? (
@@ -1664,13 +1928,89 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
                         </Popover.Portal>
                       </Popover.Root>
                     )}
+                    {bulkActions.exclude && (
+                      <Popover.Root
+                        open={bulkExcludeOpen}
+                        onOpenChange={(nextOpen) => {
+                          setBulkExcludeOpen(nextOpen);
+                          if (!nextOpen) setBulkExcludeReason("");
+                        }}
+                      >
+                        <Popover.Trigger asChild>
+                          <CapsuleButton
+                            tone="dark"
+                            size="sm"
+                            disabled={excludingBusy}
+                            title="移入剔除站（蓝电 / CV / EIS 均支持，随时一键恢复）"
+                          >
+                            <Ban size={12} /> {copy.bulkExclude}
+                          </CapsuleButton>
+                        </Popover.Trigger>
+                        <Popover.Portal>
+                          <Popover.Content
+                            side="top"
+                            align="center"
+                            sideOffset={8}
+                            avoidCollisions
+                            collisionPadding={10}
+                            className="capsule-popover z-50 w-[300px] p-3 text-[12px] text-[var(--text-primary)]"
+                          >
+                            <div className="mb-1.5 font-semibold">将 {selectedVisibleRows.length} 份文件移入剔除站</div>
+                            <p className="mb-2 text-[11px] text-[var(--text-secondary)]">
+                              移入后将不再出现在表格、排序和图表中，随时可在剔除站一键恢复。
+                            </p>
+                            <div className="mb-2 flex flex-wrap gap-1">
+                              {BULK_EXCLUDE_QUICK_REASONS.map((tag) => (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  onClick={() => setBulkExcludeReason((prev) => (prev === tag ? "" : tag))}
+                                  className={cn(
+                                    "rounded-full border px-2 py-0.5 text-[11px] transition-colors",
+                                    bulkExcludeReason === tag
+                                      ? "border-[var(--accent)] bg-[var(--selected)] text-[var(--accent)]"
+                                      : "border-[var(--divider)] text-[var(--text-secondary)] hover:bg-[var(--hover)]",
+                                  )}
+                                >
+                                  {tag}
+                                </button>
+                              ))}
+                            </div>
+                            <input
+                              type="text"
+                              value={bulkExcludeReason}
+                              maxLength={1000}
+                              onChange={(e) => setBulkExcludeReason(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void handleBulkExclude();
+                              }}
+                              placeholder="理由（可留空）…"
+                              className="cex-input mb-2.5 h-7 w-full text-[11px]"
+                            />
+                            <div className="flex justify-end gap-1.5">
+                              <Button kind="ghost" className="h-6 px-2 text-[11px]" onClick={() => setBulkExcludeOpen(false)}>
+                                取消
+                              </Button>
+                              <Button
+                                kind="danger"
+                                className="h-6 px-2.5 text-[11px]"
+                                disabled={excludingBusy}
+                                onClick={() => void handleBulkExclude()}
+                              >
+                                确认移入
+                              </Button>
+                            </div>
+                          </Popover.Content>
+                        </Popover.Portal>
+                      </Popover.Root>
+                    )}
                     {bulkActions.ignore && (
                       <CapsuleButton
                         tone="dark"
                         size="sm"
                         disabled={ignoringBusy}
                         onClick={() => void handleBulkIgnore()}
-                        title="在总样品库收件箱中标记忽略（自动跳过已归属文件）"
+                        title="仅用于未归类蓝电文件：标记收件箱忽略，不移入剔除站"
                       >
                         <EyeOff size={12} /> {copy.bulkIgnore}
                       </CapsuleButton>
@@ -1705,6 +2045,17 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
                     <span className="max-w-[min(70vw,420px)] truncate text-[12px]">
                       {bulkFeedback.text}
                     </span>
+                    {bulkFeedback.undoItems && bulkFeedback.undoItems.length > 0 && (
+                      <CapsuleButton
+                        tone={bulkFeedback.tone === "success" ? "success" : "dark"}
+                        size="sm"
+                        disabled={excludingBusy}
+                        onClick={() => void handleUndoBulkExclude()}
+                        className="font-semibold underline-offset-2 hover:underline"
+                      >
+                        <RotateCcw size={11} /> 撤销
+                      </CapsuleButton>
+                    )}
                     <CapsuleButton
                       tone={bulkFeedback.tone === "success" ? "success" : "dark"}
                       size="sm"
@@ -1747,14 +2098,14 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
               onCollapse={handleCollapseChart}
               kind={tab}
               visibleRows={chartRows}
-              colorRows={rows}
+              colorRows={activeRows}
               rateControl={chartRateControl}
               selectedIds={selectedIds}
               columns={allColumns}
               onHover={handleHoverFromChart}
               onSelect={handleSelectCellFromChart}
               replicateBuckets={replicateStats?.buckets}
-              includeExcluded={includeExcluded}
+              includeExcluded={false}
               cutoffCycle={options.cutoffCycle}
               viewMode={tab === "cex" ? viewMode : "cell"}
               onSelectGroup={handleSelectBucketFromChart}
@@ -1762,6 +2113,19 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
           </Panel>
         </Group>
       </div>
+      <ExclusionBinDialog
+        open={binOpen}
+        onOpenChange={setBinOpen}
+        initialSearch={binInitialSearch}
+        filterDigests={binFilterDigests}
+        filterLabel={binFilterLabel}
+        rows={rows}
+        meta={replicateMeta}
+        sampleNameByFileId={sampleNameByFileId}
+        onViewCurve={(row) => {
+          if (row.path) onOpenDetail(row.path);
+        }}
+      />
     </div>
   );
 }
@@ -1920,7 +2284,7 @@ function renderOverviewCell(
               <AlertTriangle size={12} />
             </span>
           )}
-          {row.kind === "cex" && <CellMetaPopover row={row} member={member} align="start" />}
+          <CellMetaPopover row={row} member={member} align="start" />
         </div>
         {isPreview && <div className="text-[var(--accent)]">{text.outsideRate}</div>}
         <div className="truncate text-[10px] text-[var(--text-tertiary)]">

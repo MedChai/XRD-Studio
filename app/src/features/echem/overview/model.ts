@@ -35,11 +35,39 @@ export interface OverviewPrewarmResponse {
   cancelled?: boolean;
 }
 
+export interface OverviewFolderCounts {
+  total: number;
+  cex: number;
+  cv: number;
+  eis: number;
+}
+
+export interface OverviewFolderNode {
+  key: string;
+  name: string;
+  parent: string;
+  depth: number;
+  directCounts: OverviewFolderCounts;
+  subtreeCounts: OverviewFolderCounts;
+}
+
+export interface OverviewFoldersResponse {
+  rootId: number;
+  rootName: string;
+  version: number;
+  rootDirectCounts: OverviewFolderCounts;
+  totalCounts: OverviewFolderCounts;
+  folders: OverviewFolderNode[];
+}
+
 export interface OverviewTarget {
   rootId: number;
   scopeKey: string;
   scopeName: string;
   version: number;
+  scopeKeys?: string[];
+  directKeys?: string[];
+  customScope?: boolean;
 }
 
 export interface OverviewListItem {
@@ -62,6 +90,8 @@ export interface OverviewListResponse {
   version: number;
   rootId: number;
   scopeKey: string;
+  scopeKeys?: string[];
+  directKeys?: string[];
   total: number;
   items: OverviewListItem[];
   next: number | null;
@@ -193,7 +223,6 @@ export function overviewChips(s: Conditions) {
     }
     if (s.minCycles) filters.push({ key: "minCycles", label: `${text.minCycles} ${s.minCycles}` });
     if (s.hideMissingMass) filters.push({ key: "hideMissingMass", label: text.hideMissingMass });
-    if (s.includeExcluded) filters.push({ key: "includeExcluded", label: text.includeExcludedChip });
     if (s.hubSchemeFilter === "unlinked") {
       filters.push({ key: "hubSchemeFilter", label: "仅看未归类" });
     } else if (typeof s.hubSchemeFilter === "number") {

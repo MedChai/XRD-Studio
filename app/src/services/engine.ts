@@ -36,6 +36,7 @@ import type {
   CellScalar,
   OverviewBatchResponse,
   OverviewExportResult,
+  OverviewFoldersResponse,
   OverviewListResponse,
   OverviewOptions,
   OverviewPrewarmResponse,
@@ -1397,7 +1398,7 @@ async function mockCommand(
         path: String(payload.path ?? "mock_backup.xrdpkg"),
         manifest: {
           formatVersion: 1,
-          appVersion: "0.7.0",
+          appVersion: "0.7.1",
           scope: "library",
           exportedAt: new Date().toISOString(),
           includeTrash: false,
@@ -1554,9 +1555,15 @@ export async function revealInExplorer(
 
 // ---------- 电化学文件夹性能总览 IPC ----------
 
+export async function ecOverviewFolders(rootId: number): Promise<EngineResponse<OverviewFoldersResponse>> {
+  return engineCommand<OverviewFoldersResponse>("ec.overview_folders", { rootId });
+}
+
 export async function ecOverviewList(params: {
   rootId: number;
   key?: string;
+  scopeKeys?: string[];
+  directKeys?: string[];
   version?: number;
   cursor?: number;
   limit?: number;
@@ -1603,6 +1610,8 @@ export async function ecOverviewPrewarm(params: {
 export async function ecReplicateMetaLoad(params: {
   rootId?: number | null;
   scopeKey?: string;
+  scopeKeys?: string[];
+  directKeys?: string[];
 }): Promise<EngineResponse<ReplicateMetaPayload>> {
   return engineCommand<ReplicateMetaPayload>("ec.replicate_meta_load", params);
 }

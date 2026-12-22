@@ -312,6 +312,7 @@ export const ReplicateTable = memo(function ReplicateTable({
   onSwitchToCells,
   onOpenDetail,
   onLocateCell,
+  onOpenExclusionBin,
   dockHost = null,
   dockActive = true,
   compactFallback = false,
@@ -328,6 +329,7 @@ export const ReplicateTable = memo(function ReplicateTable({
   onSwitchToCells?: () => void;
   onOpenDetail: (path: string) => void;
   onLocateCell: (fileId: number) => void;
+  onOpenExclusionBin?: (opts?: { search?: string; digests?: string[]; label?: string }) => void;
   dockHost?: HTMLElement | null;
   dockActive?: boolean;
   compactFallback?: boolean;
@@ -520,7 +522,7 @@ export const ReplicateTable = memo(function ReplicateTable({
       ...(willExclude && m.healthReasons[0] ? { excludeReason: m.healthReasons[0] } : {}),
     }]);
     if (!res.ok) notify("error", res.error || "操作失败");
-    else notify("success", willExclude ? "已从统计剔除（仅不参与均值±标准差）" : "已恢复参与统计");
+    else notify("success", willExclude ? "已移入剔除站（可在剔除站一键恢复）" : "已从剔除站恢复");
   }
 
   async function quickSetGroupRep(bucket: ReplicateBucket, m: ReplicateMemberInfo) {
@@ -817,7 +819,13 @@ export const ReplicateTable = memo(function ReplicateTable({
                           if (!showUnlinkedInReplicate && unlinkedMembers.length > 0) {
                             setShowUnlinkedInReplicate(true);
                           } else {
-                            jumpToHubInbox("ec", target ? { rootId: target.rootId, scopeKey: target.scopeKey, scopeName: target.scopeName } : undefined);
+                            jumpToHubInbox("ec", target ? {
+                              rootId: target.rootId,
+                              scopeKey: target.scopeKey,
+                              scopeName: target.scopeName,
+                              scopeKeys: target.scopeKeys,
+                              directKeys: target.directKeys,
+                            } : undefined);
                           }
                         }}
                       >
@@ -842,7 +850,6 @@ export const ReplicateTable = memo(function ReplicateTable({
               const focused = focusedBucketId === bucket.bucketId;
               const Chevron = expanded ? ChevronDown : ChevronRight;
               const subTags = [
-                bucket.excludedCount > 0 ? `剔 ${bucket.excludedCount}` : "",
                 bucket.deadCount > 0 ? `废 ${bucket.deadCount}` : "",
                 bucket.duplicateCount > 0 ? `重复 ${bucket.duplicateCount}` : "",
                 bucket.snapshotDupCount > 0 ? `快照 ${bucket.snapshotDupCount}` : "",
@@ -947,9 +954,26 @@ export const ReplicateTable = memo(function ReplicateTable({
                     </td>
                     <td className="px-2 py-1.5 text-center leading-tight">
                       <div className="font-semibold tabular-nums text-[var(--text-primary)]">n={bucket.n}</div>
-                      {subTags.length > 0 && (
-                        <div className="whitespace-nowrap text-[10px] tabular-nums text-[var(--text-tertiary)]">
-                          {subTags.join(" · ")}
+                      {(bucket.excludedCount > 0 || subTags.length > 0) && (
+                        <div className="mt-0.5 flex flex-wrap items-center justify-center gap-1 whitespace-nowrap text-[10px] tabular-nums text-[var(--text-tertiary)]">
+                          {bucket.excludedCount > 0 && (
+                            <button
+                              type="button"
+                              data-bucket-excluded-pill={bucket.bucketId}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenExclusionBin?.({
+                                  digests: bucket.excludedDigests,
+                                  label: bucket.groupName,
+                                });
+                              }}
+                              title={`点击打开剔除站，定位「${bucket.groupName}」被剔除的 ${bucket.excludedCount} 颗电池`}
+                              className="inline-flex items-center rounded-full border border-[color-mix(in_srgb,var(--danger)_32%,var(--divider))] bg-[color-mix(in_srgb,var(--danger)_10%,transparent)] px-1.5 py-0 text-[10px] font-medium text-[var(--danger)] hover:bg-[color-mix(in_srgb,var(--danger)_18%,transparent)]"
+                            >
+                              剔 {bucket.excludedCount}
+                            </button>
+                          )}
+                          {subTags.length > 0 && <span>{subTags.join(" · ")}</span>}
                         </div>
                       )}
                     </td>
@@ -976,9 +1000,9 @@ export const ReplicateTable = memo(function ReplicateTable({
                     })}
                   </tr>
 
-                  {/* 展开子行：物理文件明细，常显紧凑「设代表」「剔除/恢复」 */}
-                  {expanded && bucket.members.map((m) => {
-                    const isExcluded = m.status === "excluded" || m.status === "valid_excluded";
+                  {/* 展开子行：彻底过滤已剔除文件（仅在剔除站查看和恢复），常显紧凑「设代表」「剔除」 */}
+                  {expanded && bucket.members.filter((m) => m.status !== "excluded" && m.status !== "valid_excluded").map((m) => {
+                    const isExcluded = false;
                     const isDimmed = isExcluded
                       || m.status === "duplicate"
                       || m.status === "snapshot_dup"
@@ -1199,7 +1223,13 @@ export const ReplicateTable = memo(function ReplicateTable({
             <button
               type="button"
               onClick={() => {
-                jumpToHubInbox("ec", target ? { rootId: target.rootId, scopeKey: target.scopeKey, scopeName: target.scopeName } : undefined);
+                jumpToHubInbox("ec", target ? {
+                  rootId: target.rootId,
+                  scopeKey: target.scopeKey,
+                  scopeName: target.scopeName,
+                  scopeKeys: target.scopeKeys,
+                  directKeys: target.directKeys,
+                } : undefined);
               }}
               className="ml-auto inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
             >

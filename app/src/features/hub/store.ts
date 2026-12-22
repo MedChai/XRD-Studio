@@ -27,6 +27,7 @@ import {
   hubXrdUpdate,
 } from "../../services/hubApi";
 import { useEcFolderWatchStore } from "../echem/folderWatch";
+import { resolveTargetRequestScope } from "../echem/overview/scopeTree";
 import { useSelectionStore, useUiStore } from "../../stores";
 import type {
   HubBatchCreateGroupInput,
@@ -165,6 +166,8 @@ export interface HubState {
   rootId: number | null;
   rootKey: string;
   inboxScopeKey: string;
+  inboxScopeKeys?: string[];
+  inboxDirectKeys?: string[];
   schemes: HubScheme[];
   samples: HubSample[];
   refs: HubSchemeSampleRef[];
@@ -215,8 +218,8 @@ export interface HubState {
 
   // Data loading
   loadHub: (rootId?: number | null) => Promise<void>;
-  loadInbox: (rootId?: number | null, scopeKey?: string) => Promise<void>;
-  refreshUnlinkedCount: (rootId?: number | null, scopeKey?: string) => Promise<void>;
+  loadInbox: (rootId?: number | null, scopeKey?: string, scopeMulti?: { scopeKeys?: string[]; directKeys?: string[] }) => Promise<void>;
+  refreshUnlinkedCount: (rootId?: number | null, scopeKey?: string, scopeMulti?: { scopeKeys?: string[]; directKeys?: string[] }) => Promise<void>;
   syncAfterMutation: (opts?: { reloadInbox?: boolean }) => Promise<void>;
   refreshAfterXrdMutation: () => Promise<void>;
   setWatchRoot: (rootId: number | null, opts?: { reload?: boolean }) => void;
@@ -227,7 +230,13 @@ export interface HubState {
   openInbox: (
     pool?: HubInboxPool,
     state?: HubInboxState,
-    opts?: { rootId?: number | null; scopeKey?: string; targetSampleId?: number | null },
+    opts?: {
+      rootId?: number | null;
+      scopeKey?: string;
+      scopeKeys?: string[];
+      directKeys?: string[];
+      targetSampleId?: number | null;
+    },
   ) => void;
   openSample: (sampleId: number) => void;
   selectScheme: (schemeId: number | null) => void;
@@ -534,6 +543,8 @@ export const useHubStore = create<HubState>((set, get) => {
   rootId: null,
   rootKey: "",
   inboxScopeKey: "",
+  inboxScopeKeys: undefined,
+  inboxDirectKeys: undefined,
   schemes: [],
   samples: [],
   refs: [],
@@ -598,6 +609,8 @@ export const useHubStore = create<HubState>((set, get) => {
           rootId: null,
           rootKey: "",
           inboxScopeKey: "",
+          inboxScopeKeys: undefined,
+          inboxDirectKeys: undefined,
           inbox: null,
           inboxLoading: false,
           ...resetSelection(),
@@ -639,6 +652,8 @@ export const useHubStore = create<HubState>((set, get) => {
       ...(lostRoot
         ? {
             inboxScopeKey: "",
+            inboxScopeKeys: undefined,
+            inboxDirectKeys: undefined,
             inbox: null,
             inboxLoading: false,
             ...resetSelection(),
@@ -663,16 +678,28 @@ export const useHubStore = create<HubState>((set, get) => {
       error: null,
     });
     if (reqId !== hubLoadReqId) return;
-    await get().refreshUnlinkedCount(resolvedRootId, lostRoot ? "" : get().inboxScopeKey);
+    await get().refreshUnlinkedCount(
+      resolvedRootId,
+      lostRoot ? "" : get().inboxScopeKey,
+      lostRoot ? { scopeKeys: undefined, directKeys: undefined } : { scopeKeys: get().inboxScopeKeys, directKeys: get().inboxDirectKeys },
+    );
   },
 
-  loadInbox: async (rootIdArg, scopeKeyArg) => {
+  loadInbox: async (rootIdArg, scopeKeyArg, scopeMultiArg) => {
     const reqId = ++inboxLoadReqId;
     const rootId =
       rootIdArg !== undefined ? rootIdArg : (get().rootId ?? readFolderWatchRootId());
     const scopeKey = scopeKeyArg === undefined ? get().inboxScopeKey : scopeKeyArg;
+    const scopeKeys = scopeMultiArg !== undefined ? scopeMultiArg.scopeKeys : get().inboxScopeKeys;
+    const directKeys = scopeMultiArg !== undefined ? scopeMultiArg.directKeys : get().inboxDirectKeys;
+    const reqScope = resolveTargetRequestScope({ scopeKey, scopeKeys, directKeys });
     set({ inboxLoading: true, inboxError: null, error: null });
-    const res = await hubInboxLoad({ rootId, scopeKey });
+    const res = await hubInboxLoad({
+      rootId,
+      scopeKey: reqScope.scopeKey,
+      ...(reqScope.scopeKeys ? { scopeKeys: reqScope.scopeKeys } : {}),
+      ...(reqScope.directKeys ? { directKeys: reqScope.directKeys } : {}),
+    });
     if (reqId !== inboxLoadReqId) return;
     if (!res.ok) {
       if (isInvalidRootError(res.error)) {
@@ -683,6 +710,8 @@ export const useHubStore = create<HubState>((set, get) => {
           rootId: null,
           rootKey: "",
           inboxScopeKey: "",
+          inboxScopeKeys: undefined,
+          inboxDirectKeys: undefined,
           inbox: null,
           loading: false,
           inboxLoading: false,
@@ -707,7 +736,7 @@ export const useHubStore = create<HubState>((set, get) => {
 
     set({
       rootId: resolvedRootId,
-      ...(lostRoot ? { rootKey: "", inboxScopeKey: "", expandedClusterKeys: [] } : {}),
+      ...(lostRoot ? { rootKey: "", inboxScopeKey: "", inboxScopeKeys: undefined, inboxDirectKeys: undefined, expandedClusterKeys: [] } : {}),
       inbox,
       inboxLoading: false,
       inboxError: null,
@@ -733,12 +762,20 @@ export const useHubStore = create<HubState>((set, get) => {
     get().reconcileSelection([...visible]);
   },
 
-  refreshUnlinkedCount: async (rootIdArg, scopeKeyArg) => {
+  refreshUnlinkedCount: async (rootIdArg, scopeKeyArg, scopeMultiArg) => {
     const reqId = ++unlinkedCountReqId;
     const rootId =
       rootIdArg !== undefined ? rootIdArg : (get().rootId ?? readFolderWatchRootId());
     const scopeKey = scopeKeyArg === undefined ? get().inboxScopeKey : scopeKeyArg;
-    const res = await hubUnlinkedCount({ rootId, scopeKey });
+    const scopeKeys = scopeMultiArg !== undefined ? scopeMultiArg.scopeKeys : get().inboxScopeKeys;
+    const directKeys = scopeMultiArg !== undefined ? scopeMultiArg.directKeys : get().inboxDirectKeys;
+    const reqScope = resolveTargetRequestScope({ scopeKey, scopeKeys, directKeys });
+    const res = await hubUnlinkedCount({
+      rootId,
+      scopeKey: reqScope.scopeKey,
+      ...(reqScope.scopeKeys ? { scopeKeys: reqScope.scopeKeys } : {}),
+      ...(reqScope.directKeys ? { directKeys: reqScope.directKeys } : {}),
+    });
     if (reqId !== unlinkedCountReqId) return;
     if (!res.ok) {
       if (isInvalidRootError(res.error)) {
@@ -749,6 +786,8 @@ export const useHubStore = create<HubState>((set, get) => {
           rootId: null,
           rootKey: "",
           inboxScopeKey: "",
+          inboxScopeKeys: undefined,
+          inboxDirectKeys: undefined,
           inbox: null,
           loading: false,
           inboxLoading: false,
@@ -767,6 +806,8 @@ export const useHubStore = create<HubState>((set, get) => {
             rootId: null,
             rootKey: "",
             inboxScopeKey: "",
+            inboxScopeKeys: undefined,
+            inboxDirectKeys: undefined,
             inbox: null,
             inboxLoading: false,
             ...resetSelection(),
@@ -784,7 +825,10 @@ export const useHubStore = create<HubState>((set, get) => {
     const effectiveRootId = get().rootId ?? readFolderWatchRootId();
     await get().loadHub(effectiveRootId);
     if (opts?.reloadInbox || get().viewTab === "inbox" || get().inbox != null) {
-      await get().loadInbox(get().rootId ?? effectiveRootId, get().inboxScopeKey);
+      await get().loadInbox(get().rootId ?? effectiveRootId, get().inboxScopeKey, {
+        scopeKeys: get().inboxScopeKeys,
+        directKeys: get().inboxDirectKeys,
+      });
     }
   },
 
@@ -793,7 +837,10 @@ export const useHubStore = create<HubState>((set, get) => {
     const effectiveRootId = get().rootId ?? readFolderWatchRootId();
     await get().loadHub(effectiveRootId);
     if (get().viewTab === "inbox" || get().inbox != null) {
-      await get().loadInbox(get().rootId ?? effectiveRootId, get().inboxScopeKey);
+      await get().loadInbox(get().rootId ?? effectiveRootId, get().inboxScopeKey, {
+        scopeKeys: get().inboxScopeKeys,
+        directKeys: get().inboxDirectKeys,
+      });
     }
   },
 
@@ -810,6 +857,8 @@ export const useHubStore = create<HubState>((set, get) => {
         rootId: nextRootId,
         rootKey: "",
         inboxScopeKey: "",
+        inboxScopeKeys: undefined,
+        inboxDirectKeys: undefined,
         inbox: null,
         loading: false,
         inboxLoading: false,
@@ -820,26 +869,32 @@ export const useHubStore = create<HubState>((set, get) => {
     }
     if (opts?.reload || changed) {
       const scope = changed ? "" : get().inboxScopeKey;
+      const multi = changed
+        ? { scopeKeys: undefined, directKeys: undefined }
+        : { scopeKeys: get().inboxScopeKeys, directKeys: get().inboxDirectKeys };
       void get().loadHub(nextRootId);
       if (hadInboxVisible) {
-        void get().loadInbox(nextRootId, scope);
+        void get().loadInbox(nextRootId, scope, multi);
       }
     }
   },
 
   clearInboxScope: () => {
     openInboxGen++;
-    set({ inboxScopeKey: "", ...resetSelection() });
+    set({ inboxScopeKey: "", inboxScopeKeys: undefined, inboxDirectKeys: undefined, ...resetSelection() });
     const effectiveRootId = get().rootId ?? readFolderWatchRootId();
-    void get().loadInbox(effectiveRootId, "");
-    void get().refreshUnlinkedCount(effectiveRootId, "");
+    void get().loadInbox(effectiveRootId, "", { scopeKeys: undefined, directKeys: undefined });
+    void get().refreshUnlinkedCount(effectiveRootId, "", { scopeKeys: undefined, directKeys: undefined });
   },
 
   setViewTab: (viewTab) => {
     set({ viewTab });
     if (viewTab === "inbox") {
       const effectiveRootId = get().rootId ?? readFolderWatchRootId();
-      void get().loadInbox(effectiveRootId, get().inboxScopeKey);
+      void get().loadInbox(effectiveRootId, get().inboxScopeKey, {
+        scopeKeys: get().inboxScopeKeys,
+        directKeys: get().inboxDirectKeys,
+      });
     }
   },
 
@@ -850,8 +905,13 @@ export const useHubStore = create<HubState>((set, get) => {
     const nextRootId =
       explicitRoot !== undefined ? explicitRoot : (prevRootId ?? readFolderWatchRootId());
     const rootChanged = prevRootId !== nextRootId;
+    const hasExplicitScope = opts?.scopeKey !== undefined || opts?.scopeKeys !== undefined || opts?.directKeys !== undefined;
     const nextScopeKey =
-      opts?.scopeKey !== undefined ? opts.scopeKey : (rootChanged ? "" : get().inboxScopeKey);
+      opts?.scopeKey !== undefined ? opts.scopeKey : (hasExplicitScope || rootChanged ? "" : get().inboxScopeKey);
+    const nextScopeKeys =
+      hasExplicitScope ? opts?.scopeKeys : (rootChanged ? undefined : get().inboxScopeKeys);
+    const nextDirectKeys =
+      hasExplicitScope ? opts?.directKeys : (rootChanged ? undefined : get().inboxDirectKeys);
     if (rootChanged) {
       hubLoadReqId++;
       inboxLoadReqId++;
@@ -864,6 +924,8 @@ export const useHubStore = create<HubState>((set, get) => {
       magnetSampleId: null,
       rootId: nextRootId,
       inboxScopeKey: nextScopeKey,
+      inboxScopeKeys: nextScopeKeys,
+      inboxDirectKeys: nextDirectKeys,
       inboxLoading: true,
       inboxError: null,
       error: null,
@@ -882,8 +944,10 @@ export const useHubStore = create<HubState>((set, get) => {
       await get().loadHub(nextRootId);
       if (gen !== openInboxGen) return;
       const latestRootId = get().rootId;
-      const latestScopeKey = get().inboxScopeKey;
-      await get().loadInbox(latestRootId, latestScopeKey);
+      await get().loadInbox(latestRootId, get().inboxScopeKey, {
+        scopeKeys: get().inboxScopeKeys,
+        directKeys: get().inboxDirectKeys,
+      });
     })();
   },
 
