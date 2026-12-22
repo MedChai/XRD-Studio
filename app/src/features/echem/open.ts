@@ -16,6 +16,93 @@ const isCex = (path: string) => /\.cex$/i.test(path);
 const isText = (path: string) => /\.(txt|csv)$/i.test(path);
 const isXrdPkg = (path: string) => /\.xrdpkg$/i.test(path);
 
+/** 记录从总样品库以 GITT 角色打开的文件路径，供单文件工作区显示「打开 GITT 分析」快捷入口。 */
+const gittHintPaths = new Set<string>();
+function normHintPath(path: string): string {
+  return path.replace(/\\/g, "/").toLowerCase();
+}
+export function markGittHintPath(path: string) {
+  gittHintPaths.add(normHintPath(path));
+}
+export function isGittHintPath(path: string | null | undefined): boolean {
+  if (!path) return false;
+  return gittHintPaths.has(normHintPath(path));
+}
+
+function hubReturnLabel(sampleName?: string | null): string {
+  return sampleName ? `返回样品 · ${sampleName}` : "返回总样品库";
+}
+
+function ecReturnLabel(scopeName?: string | null): string {
+  return scopeName ? `返回性能总览 · ${scopeName}` : "返回性能总览";
+}
+
+function recordHubOrigin(sampleId?: number | null, sampleName?: string | null) {
+  const sel = useSelectionStore.getState();
+  if (sel.activeWorkspace !== "hub") return;
+  sel.setWorkspaceReturnContext?.({
+    fromWorkspace: "hub",
+    label: hubReturnLabel(sampleName ?? null),
+    sampleId: sampleId ?? null,
+  });
+}
+
+function recordEcOrXrdOrigin(target?: { rootId?: number | null; scopeKey?: string; scopeName?: string }) {
+  const sel = useSelectionStore.getState();
+  if (sel.activeWorkspace === "ec") {
+    const scopeName = target?.scopeName ?? (sel.overviewTarget?.scopeName || "");
+    const ecSubView = sel.ecDocKind ?? "overview";
+    const label = ecSubView === "overview"
+      ? ecReturnLabel(scopeName)
+      : ecSubView === "chi"
+        ? "返回辰华分析"
+        : "返回蓝电分析";
+    sel.setWorkspaceReturnContext?.({
+      fromWorkspace: "ec",
+      label,
+      rootId: target?.rootId ?? sel.overviewTarget?.rootId ?? null,
+      scopeKey: target?.scopeKey ?? sel.overviewTarget?.scopeKey ?? "",
+      ecSubView,
+    });
+  } else if (sel.activeWorkspace === "xrd") {
+    sel.setWorkspaceReturnContext?.({
+      fromWorkspace: "xrd",
+      label: sel.xrdCompareActive ? "返回 XRD 对比" : "返回 XRD",
+    });
+  }
+}
+
+/** 按 workspaceReturnContext 一键切回来源工作区并清除返回上下文。 */
+export function returnFromWorkspace(): boolean {
+  const sel = useSelectionStore.getState();
+  const ctx = sel.workspaceReturnContext;
+  if (!ctx) return false;
+  sel.clearWorkspaceReturnContext?.();
+  if (ctx.fromWorkspace === "hub") {
+    sel.selectHub();
+    if (ctx.sampleId != null) {
+      void import("../hub/store").then(({ useHubStore }) => {
+        useHubStore.getState().openSample(ctx.sampleId!);
+      });
+    }
+    return true;
+  }
+  if (ctx.fromWorkspace === "ec") {
+    useUiStore.getState().setLibraryView("cex");
+    if (ctx.ecSubView === "overview" || !ctx.ecSubView) {
+      sel.selectOverview();
+    } else {
+      showEcWorkspace();
+    }
+    return true;
+  }
+  if (ctx.fromWorkspace === "xrd") {
+    showXrdWorkspace();
+    return true;
+  }
+  return false;
+}
+
 export async function ecCommand<T>(name: string, payload: Record<string, unknown> = {}): Promise<T> {
   const response = await engineCommand<T>(`ec.${name}`, payload);
   if (!response.ok) throw new Error(response.error || "操作失败");
@@ -140,4 +227,96 @@ export function showXrdSingleWorkspace() {
 export function showXrdCompareWorkspace() {
   useUiStore.getState().setLibraryView("samples");
   useSelectionStore.getState().selectXrdCompare();
+}
+
+/** 精准携带所选 XRD 谱图进入叠加/堆叠对比工作区（空对比组绝不混入未选单谱）。 */
+export async function openXrdCompareWithSelection(
+  datasetIds: number[],
+  mode?: "replace" | "append",
+) {
+  const { useXrdCompareStore } = await import("../compare/xrdCompareStore");
+  const result = await useXrdCompareStore.getState().openWithSelectedDatasets(datasetIds, mode);
+  if (result.status === "ok") {
+    showXrdCompareWorkspace();
+  }
+  return result;
+}
+
+/** 进入总样品库工作区。 */
+export function showHubWorkspace() {
+  useSelectionStore.getState().selectHub();
+}
+
+/** 从总样品库直跳 XRD 页面并加载指定谱图。 */
+export function jumpToXrdDataset(datasetId: number, opts?: { sampleId?: number | null; sampleName?: string | null }) {
+  recordHubOrigin(opts?.sampleId, opts?.sampleName);
+  useUiStore.getState().setLibraryView("samples");
+  useSelectionStore.getState().selectDataset(null, datasetId);
+  void useAnalysisStore.getState().loadDataset(datasetId);
+}
+
+/** 从总样品库打开 XRD 谱图（带明确返回上下文）。 */
+export function openXrdFromHub(datasetId: number, opts?: { sampleId?: number | null; sampleName?: string | null }) {
+  jumpToXrdDataset(datasetId, opts);
+}
+
+/** 从总样品库直跳电化学页面并打开指定文件。 */
+export async function jumpToEcFile(opts: {
+  path: string | null | undefined;
+  kind: "cex" | "CV" | "EIS";
+  role?: string;
+  sampleId?: number | null;
+  sampleName?: string | null;
+}) {
+  if (!opts.path) {
+    toast("原文件当前离线，仅可查看保存的摘要快照");
+    return;
+  }
+  recordHubOrigin(opts.sampleId, opts.sampleName);
+  if (opts.role === "gitt" || /gitt/i.test(opts.path)) {
+    markGittHintPath(opts.path);
+  }
+  useUiStore.getState().setLibraryView("cex");
+  if (opts.kind === "cex") {
+    useSelectionStore.getState().selectCex();
+    await openCexFiles([opts.path]);
+  } else {
+    useSelectionStore.getState().selectChi();
+    await openChiFiles([opts.path]);
+  }
+}
+
+/** 从总样品库打开电化学文件（带明确返回上下文）。 */
+export function openEcFromHub(opts: {
+  path: string | null | undefined;
+  kind: "cex" | "CV" | "EIS";
+  role?: string;
+  sampleId?: number | null;
+  sampleName?: string | null;
+}) {
+  return jumpToEcFile(opts);
+}
+
+/** 直跳总样品库的收件箱分拣页（透传来源监控目录与子目录范围，并记录返回上下文）。 */
+export function jumpToHubInbox(
+  pool: "ec" | "xrd" = "ec",
+  opts?: { rootId?: number | null; scopeKey?: string; scopeName?: string },
+) {
+  recordEcOrXrdOrigin(opts);
+  useSelectionStore.getState().selectHub();
+  void import("../hub/store").then(({ useHubStore }) => {
+    useHubStore.getState().openInbox(pool, "pending", {
+      rootId: opts?.rootId,
+      scopeKey: opts?.scopeKey,
+    });
+  });
+}
+
+/** 直跳总样品库的指定样品详情页。 */
+export function jumpToHubSample(sampleId: number) {
+  recordEcOrXrdOrigin();
+  useSelectionStore.getState().selectHub();
+  void import("../hub/store").then(({ useHubStore }) => {
+    useHubStore.getState().openSample(sampleId);
+  });
 }

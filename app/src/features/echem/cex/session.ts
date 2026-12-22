@@ -36,9 +36,15 @@ export const useCexSession = create<CexSession>((set, get) => ({
       useSelectionStore.getState().selectCex(doc.sampleId, doc.cellId);
     }
   },
-  update: (doc) => set((state) => ({
-    documents: state.documents.map((item) => item.id === doc.id ? doc : item),
-  })),
+  update: (doc) => {
+    const prev = get().documents.find((item) => item.id === doc.id);
+    set((state) => ({
+      documents: state.documents.map((item) => item.id === doc.id ? doc : item),
+    }));
+    if (prev && prev.massMg !== doc.massMg) {
+      notifyCexMassUpdated();
+    }
+  },
   compare: (ids) => {
     latestOpen++;
     set((state) => {
@@ -100,6 +106,36 @@ function release(id: string) {
 }
 
 let latestOpen = 0;
+
+/** 活性物质质量写回成功后通知总样品库与性能总览刷新摘要标记。 */
+export function notifyCexMassUpdated() {
+  try {
+    useSelectionStore.getState().bumpHubRevision?.();
+  } catch {
+    /* headless fallback */
+  }
+  try {
+    void import("../overview/store").then(({ useOverviewStore }) => {
+      const st = useOverviewStore.getState();
+      if (st.target) {
+        useOverviewStore.setState({ stale: true });
+        void st.loadHubContext(st.target);
+        void st.loadUnlinkedCount(st.target);
+      }
+    });
+  } catch {
+    /* headless fallback */
+  }
+  try {
+    void import("../../hub/store").then(({ useHubStore }) => {
+      if (useHubStore.getState().loaded) {
+        void useHubStore.getState().loadHub();
+      }
+    });
+  } catch {
+    /* headless fallback */
+  }
+}
 
 /** 从磁盘打开 CEX(文件夹视图、拖放、打开对话框)。返回已打开的文档 id。 */
 export async function openCexFiles(paths: string[]): Promise<string[]> {

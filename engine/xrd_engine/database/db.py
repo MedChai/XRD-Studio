@@ -469,6 +469,170 @@ CREATE TABLE IF NOT EXISTS sync_conflicts (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_conflicts_open
     ON sync_conflicts(resolved_at) WHERE resolved_at IS NULL;
+
+-- Item 15 (本机扩展，保持业务库 SCHEMA_VERSION = 16，不参与 sync/transfer)
+
+-- 1) 单电池标注表：以内容指纹 SHA-256 为语义主键
+CREATE TABLE IF NOT EXISTS ec_cell_annotations (
+    digest TEXT PRIMARY KEY,
+    starred INTEGER NOT NULL DEFAULT 0,
+    starred_at TEXT,
+    excluded INTEGER NOT NULL DEFAULT 0,
+    exclude_reason TEXT NOT NULL DEFAULT '',
+    excluded_at TEXT,
+    restored_at TEXT,
+    exclude_history_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    canonical_rel_key TEXT,
+    last_root_key TEXT NOT NULL DEFAULT '',
+    last_rel_key TEXT NOT NULL DEFAULT '',
+    last_rel_path TEXT NOT NULL DEFAULT '',
+    last_file_name TEXT NOT NULL DEFAULT '',
+    last_size INTEGER,
+    last_mtime_ns INTEGER,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_ec_ann_rel
+    ON ec_cell_annotations(last_root_key, last_rel_key);
+CREATE INDEX IF NOT EXISTS idx_ec_ann_excluded
+    ON ec_cell_annotations(excluded) WHERE excluded = 1;
+
+-- 2) 自定义配方组表
+CREATE TABLE IF NOT EXISTS ec_custom_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT UNIQUE NOT NULL,
+    origin_root_key TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    color TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_ec_custom_groups_root
+    ON ec_custom_groups(origin_root_key);
+
+-- 3) 自定义组成员表：强约束每颗电池(digest)最多归属 1 个自定义组，防止统计双计
+CREATE TABLE IF NOT EXISTS ec_group_members (
+    digest TEXT PRIMARY KEY,
+    group_id INTEGER NOT NULL REFERENCES ec_custom_groups(id) ON DELETE CASCADE,
+    last_root_key TEXT NOT NULL DEFAULT '',
+    last_rel_key TEXT NOT NULL DEFAULT '',
+    last_rel_path TEXT NOT NULL DEFAULT '',
+    added_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_ec_group_members_group
+    ON ec_group_members(group_id);
+CREATE INDEX IF NOT EXISTS idx_ec_group_members_rel
+    ON ec_group_members(last_root_key, last_rel_key);
+
+-- 4) 组级偏好表（统一覆盖默认目录组 "folder:<norm>" 与自定义组 "custom:<id>"）
+CREATE TABLE IF NOT EXISTS ec_group_prefs (
+    group_key TEXT PRIMARY KEY,
+    rep_digest TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- =====================================================================
+-- Item 17: 总样品库（本机扩展，保持 SCHEMA_VERSION = 16，不参与 sync/transfer）
+-- =====================================================================
+
+-- 1) 方案表（如：AlMg比例筛选 / Nb体相掺杂）
+CREATE TABLE IF NOT EXISTS hub_schemes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    color TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_hub_schemes_sort ON hub_schemes(sort_order, id);
+
+-- 2) 总样品表（主归属方案为 scheme_id；跨方案对照引用走 hub_scheme_sample_refs）
+CREATE TABLE IF NOT EXISTS hub_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT UNIQUE NOT NULL,
+    scheme_id INTEGER NOT NULL REFERENCES hub_schemes(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    formula TEXT NOT NULL DEFAULT '',
+    process_note TEXT NOT NULL DEFAULT '',
+    color TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_hub_samples_scheme ON hub_samples(scheme_id, sort_order, id);
+
+-- 3) 跨方案对照引用表（如方案 B 引用方案 A 的空白对照样，不复制样品实体与关联）
+CREATE TABLE IF NOT EXISTS hub_scheme_sample_refs (
+    scheme_id INTEGER NOT NULL REFERENCES hub_schemes(id) ON DELETE CASCADE,
+    sample_id INTEGER NOT NULL REFERENCES hub_samples(id) ON DELETE CASCADE,
+    ref_label TEXT NOT NULL DEFAULT '对照',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    added_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (scheme_id, sample_id)
+);
+CREATE INDEX IF NOT EXISTS idx_hub_refs_sample ON hub_scheme_sample_refs(sample_id);
+
+-- 4) XRD 关联表：引用现有 datasets(id)，不复制谱图数据、不改动 datasets 表
+CREATE TABLE IF NOT EXISTS hub_xrd_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sample_id INTEGER NOT NULL REFERENCES hub_samples(id) ON DELETE CASCADE,
+    dataset_id INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'as_prepared',
+    is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+    note TEXT NOT NULL DEFAULT '',
+    added_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (sample_id, dataset_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hub_xrd_primary
+    ON hub_xrd_links(sample_id) WHERE is_primary = 1;
+CREATE INDEX IF NOT EXISTS idx_hub_xrd_dataset ON hub_xrd_links(dataset_id);
+
+-- 5) 电化学轻量绑定表：按内容指纹 SHA-256 主键绑定（零拷贝、不动原文件）
+CREATE TABLE IF NOT EXISTS hub_ec_links (
+    digest TEXT PRIMARY KEY,
+    sample_id INTEGER NOT NULL REFERENCES hub_samples(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('cex', 'CV', 'EIS')),
+    role TEXT NOT NULL DEFAULT 'auto',
+    is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+    note TEXT NOT NULL DEFAULT '',
+    last_root_key TEXT NOT NULL DEFAULT '',
+    last_rel_key TEXT NOT NULL DEFAULT '',
+    last_rel_path TEXT NOT NULL DEFAULT '',
+    last_file_name TEXT NOT NULL DEFAULT '',
+    last_size INTEGER,
+    last_mtime_ns INTEGER,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    summary_updated_at TEXT,
+    added_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_hub_ec_sample ON hub_ec_links(sample_id);
+CREATE INDEX IF NOT EXISTS idx_hub_ec_rel ON hub_ec_links(last_root_key, last_rel_key);
+
+-- 6) 收件箱忽略表：统一承载电化学（digest）与 XRD（dataset:<id>）的「已忽略」态
+CREATE TABLE IF NOT EXISTS hub_inbox_ignores (
+    item_key TEXT PRIMARY KEY,
+    item_kind TEXT NOT NULL CHECK (item_kind IN ('ec', 'xrd')),
+    digest TEXT,
+    dataset_id INTEGER,
+    reason_code TEXT NOT NULL DEFAULT 'manual',
+    reason TEXT NOT NULL DEFAULT '',
+    last_root_key TEXT NOT NULL DEFAULT '',
+    last_rel_key TEXT NOT NULL DEFAULT '',
+    last_rel_path TEXT NOT NULL DEFAULT '',
+    last_file_name TEXT NOT NULL DEFAULT '',
+    ignored_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_hub_ignores_kind ON hub_inbox_ignores(item_kind);
+CREATE INDEX IF NOT EXISTS idx_hub_ignores_rel ON hub_inbox_ignores(last_root_key, last_rel_key);
+CREATE INDEX IF NOT EXISTS idx_hub_ignores_digest ON hub_inbox_ignores(digest) WHERE digest IS NOT NULL;
 """
 
 

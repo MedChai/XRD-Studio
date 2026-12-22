@@ -36,10 +36,12 @@ test("workspace labels rename spectrum to XRD and expose symmetric sub-nav label
   assert.equal(t.workspace.ec, "电化学数据");
 });
 
-test("TopBar renders only XRD and electrochemistry and highlights XRD for compare sub-view", () => {
+test("TopBar renders Hub, XRD and electrochemistry and highlights XRD for compare sub-view", () => {
   const { t } = loadSource("i18n/zh.ts");
-  let selState = { cexActive: false, xrdCompareActive: false, sampleId: null };
+  let selState = { activeWorkspace: "xrd", cexActive: false, xrdCompareActive: false, sampleId: null };
   let lastAction = null;
+  let hubState = { unlinkedCount: { validPendingEcCount: 3, pendingXrdCount: 1 } };
+  let lastInboxCall = null;
   const { TopBar } = loadSource("components/TopBar.tsx", {
     "lucide-react": {
       Plus: () => null,
@@ -69,8 +71,17 @@ test("TopBar renders only XRD and electrochemistry and highlights XRD for compar
       useUpdateStore: (fn) => fn({ available: null, prefs: { skippedVersion: null } }),
     },
     "../i18n": { t },
+    "../features/hub/copy": { HUB_COPY: { title: "总样品库", tabs: { inbox: "收件箱分拣" } } },
+    "../features/hub/store": {
+      useHubStore: Object.assign(
+        (fn) => fn(hubState),
+        { getState: () => ({ openInbox: (pool, state) => { lastInboxCall = { pool, state }; } }) },
+      ),
+    },
     "../features/echem/open": {
       chooseEcFiles: async () => {},
+      jumpToHubInbox: (pool) => { lastInboxCall = { pool }; },
+      showHubWorkspace: () => { lastAction = "hub"; },
       showEcWorkspace: () => { lastAction = "ec"; },
       showXrdWorkspace: () => { lastAction = "xrd"; },
     },
@@ -92,25 +103,49 @@ test("TopBar renders only XRD and electrochemistry and highlights XRD for compar
   };
 
   // Single XRD mode
-  selState = { cexActive: false, xrdCompareActive: false, sampleId: null };
+  selState = { activeWorkspace: "xrd", cexActive: false, xrdCompareActive: false, sampleId: null };
   let seg = findSegmented(TopBar());
   assert.ok(seg);
   assert.deepEqual(seg.props.options, [
+    { value: "hub", label: "总样品库" },
     { value: "xrd", label: "XRD" },
     { value: "ec", label: "电化学数据" },
   ]);
   assert.equal(seg.props.value, "xrd");
 
   // XRD compare sub-view still highlights XRD in TopBar
-  selState = { cexActive: false, xrdCompareActive: true, sampleId: null };
+  selState = { activeWorkspace: "xrd", cexActive: false, xrdCompareActive: true, sampleId: null };
   seg = findSegmented(TopBar());
   assert.equal(seg.props.value, "xrd");
 
+  // Hub highlights hub and removes redundant right-side inbox button
+  selState = { activeWorkspace: "hub", cexActive: false, xrdCompareActive: false, sampleId: null };
+  const hubTree = TopBar();
+  seg = findSegmented(hubTree);
+  assert.equal(seg.props.value, "hub");
+  const findButtons = (node, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (node.type?.name === "Button" || node.type === "button") out.push(node);
+    const children = node.props?.children;
+    if (Array.isArray(children)) children.forEach((c) => findButtons(c, out));
+    else if (children) findButtons(children, out);
+    return out;
+  };
+  const hubButtons = findButtons(hubTree);
+  const badgeBtn = hubButtons.find((b) => b.props?.["aria-label"] === "待归类 4");
+  assert.ok(badgeBtn, "TopBar should show compact pending badge");
+  badgeBtn.props.onClick();
+  assert.deepEqual(lastInboxCall, { pool: "ec" });
+  const primaryImport = hubButtons.find((b) => b.props?.kind === "primary");
+  assert.equal(primaryImport, undefined, "TopBar should not show redundant second inbox button on hub");
+
   // Electrochemistry highlights ec
-  selState = { cexActive: true, xrdCompareActive: true, sampleId: null };
+  selState = { activeWorkspace: "ec", cexActive: true, xrdCompareActive: true, sampleId: null };
   seg = findSegmented(TopBar());
   assert.equal(seg.props.value, "ec");
 
+  seg.props.onChange("hub");
+  assert.equal(lastAction, "hub");
   seg.props.onChange("xrd");
   assert.equal(lastAction, "xrd");
   seg.props.onChange("ec");

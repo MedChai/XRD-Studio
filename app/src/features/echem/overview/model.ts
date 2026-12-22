@@ -23,6 +23,10 @@ export type ProgramTypeFilter =
   | "special_activation"
   | "unknown";
 export type TerminalStatusFilter = "all" | OverviewTerminalStatus;
+export type RateBucketMode = "planned_c" | "measured_ma_g";
+export type HubSchemeFilter = number | "all" | "unlinked";
+export type HubSampleFilter = number | "all";
+export type CellHealthFlag = "ok" | "no_discharge" | "dead" | "warning";
 
 export interface OverviewPrewarmResponse {
   started: boolean;
@@ -101,6 +105,15 @@ export interface OverviewFilters {
   terminalStatusFilter: TerminalStatusFilter;
   hideMissingMass: boolean;
   warningsOnly: boolean;
+  includeExcluded: boolean;
+  isolateProgramInReplicate: boolean;
+  splitReplicateByRate: boolean;
+  rateBucketMode: RateBucketMode;
+  hubSchemeFilter: HubSchemeFilter;
+  hubSampleFilter: HubSampleFilter;
+  hideNoDischarge: boolean;
+  hideDeadCells: boolean;
+  collapseSnapshotDups: boolean;
 }
 
 export const DEFAULT_OVERVIEW_FILTERS: OverviewFilters = {
@@ -121,9 +134,23 @@ export const DEFAULT_OVERVIEW_FILTERS: OverviewFilters = {
   terminalStatusFilter: "all",
   hideMissingMass: false,
   warningsOnly: false,
+  includeExcluded: false,
+  isolateProgramInReplicate: true,
+  splitReplicateByRate: true,
+  rateBucketMode: "planned_c",
+  hubSchemeFilter: "all",
+  hubSampleFilter: "all",
+  hideNoDischarge: true,
+  hideDeadCells: false,
+  collapseSnapshotDups: true,
 };
 
-type Conditions = OverviewFilters & { tab: OverviewKind; options: OverviewOptions };
+type Conditions = OverviewFilters & {
+  tab: OverviewKind;
+  options: OverviewOptions;
+  hubSchemeNames?: ReadonlyMap<number, string>;
+  hubSampleNames?: ReadonlyMap<number, string>;
+};
 export type ConditionKey = keyof OverviewFilters | keyof OverviewOptions;
 
 function formatTimeChip(s: Pick<OverviewFilters, "timeField" | "timePreset" | "timeFrom" | "timeTo">): string | null {
@@ -166,6 +193,23 @@ export function overviewChips(s: Conditions) {
     }
     if (s.minCycles) filters.push({ key: "minCycles", label: `${text.minCycles} ${s.minCycles}` });
     if (s.hideMissingMass) filters.push({ key: "hideMissingMass", label: text.hideMissingMass });
+    if (s.includeExcluded) filters.push({ key: "includeExcluded", label: text.includeExcludedChip });
+    if (s.hubSchemeFilter === "unlinked") {
+      filters.push({ key: "hubSchemeFilter", label: "仅看未归类" });
+    } else if (typeof s.hubSchemeFilter === "number") {
+      const name = s.hubSchemeNames?.get(s.hubSchemeFilter) ?? `#${s.hubSchemeFilter}`;
+      filters.push({ key: "hubSchemeFilter", label: `方案 · ${name}` });
+    }
+    if (typeof s.hubSampleFilter === "number") {
+      const name = s.hubSampleNames?.get(s.hubSampleFilter) ?? `#${s.hubSampleFilter}`;
+      filters.push({ key: "hubSampleFilter", label: `样品 · ${name}` });
+    }
+    if (s.rateBucketMode !== "planned_c") {
+      filters.push({ key: "rateBucketMode", label: "倍率分桶 · 实测电流 (mA/g)" });
+    }
+    if (!s.hideNoDischarge) filters.push({ key: "hideNoDischarge", label: "显示未放电文件" });
+    if (s.hideDeadCells) filters.push({ key: "hideDeadCells", label: "隐藏疑似废电池" });
+    if (!s.collapseSnapshotDups) filters.push({ key: "collapseSnapshotDups", label: "不合并同电池旧快照" });
     const o = s.options;
     if (o.baseCycle != null) rules.push({ key: "baseCycle", label: `${text.base} · ${text.cycles(o.baseCycle)}` });
     if (o.activationLimitMaG != null) rules.push({ key: "activationLimitMaG", label: `${text.limit} · ${o.activationLimitMaG}` });
@@ -277,6 +321,15 @@ export interface CexOverviewSummary {
   gittFirstPulseStep?: number | null;
   gittFirstPulseCycle?: number | null;
   gittQuality?: "normal" | "abnormal" | null;
+  plannedRateC?: number | null;
+  plannedRateLabel?: string;
+  plannedVoltageMinV?: number | null;
+  plannedVoltageMaxV?: number | null;
+  voltageWindow?: string;
+  measuredVoltageWindow?: string;
+  healthFlag?: CellHealthFlag;
+  healthReasons?: string[];
+  clockSuspicious?: boolean;
   baseSqDischarge: number | null;
   baseQDischarge: number | null;
   endSqDischarge: number | null;
@@ -603,6 +656,82 @@ export function resolveProgramType(row: OverviewRow): Exclude<ProgramTypeFilter,
   return "unknown";
 }
 
+/** 检测机台启动时间是否异常（缺失或年份早于 2018，如 033 通道停在 2012 年）。 */
+export function isClockSuspicious(startTime: string | null | undefined, explicit?: boolean): boolean {
+  if (explicit === true) return true;
+  if (explicit === false) return false;
+  if (!startTime || !startTime.trim()) return true;
+  const match = /^(\d{4})[-/]/.exec(startTime.trim());
+  if (!match) return true;
+  const year = Number(match[1]);
+  return !Number.isFinite(year) || year < 2018;
+}
+
+/** 统一计算单颗 CEX 电池健康度（优先使用引擎透出字段，缺省时按同一口径兜底推断）。 */
+export function resolveCellHealth(row: OverviewRow): { flag: CellHealthFlag; reasons: string[] } {
+  if (!isCexSummary(row)) return { flag: "warning", reasons: [] };
+  const s = row.summary;
+  const reasons: string[] = [];
+  if (
+    s.healthFlag === "ok"
+    || s.healthFlag === "no_discharge"
+    || s.healthFlag === "dead"
+    || s.healthFlag === "warning"
+  ) {
+    return {
+      flag: s.healthFlag,
+      reasons: Array.isArray(s.healthReasons) ? s.healthReasons.filter(Boolean) : [],
+    };
+  }
+
+  const terminal = resolveTerminalStatus(row);
+  const programType = resolveProgramType(row);
+  const hasAnyDischarge = (s.firstQDischarge != null && s.firstQDischarge > 0)
+    || (s.endQDischarge != null && s.endQDischarge > 0)
+    || (s.firstSqDischarge != null && s.firstSqDischarge > 0)
+    || (s.endSqDischarge != null && s.endSqDischarge > 0);
+  if (terminal === "no_discharge" || s.totalCycles === 0 || (!hasAnyDischarge && !s.lastCycleMayBeRunning)) {
+    return { flag: "no_discharge", reasons: ["未完成有效放电"] };
+  }
+
+  if (s.massMg != null && s.massMg > 0) {
+    if (programType === "gitt") {
+      const peak = Math.max(s.firstSqDischarge ?? 0, s.endSqDischarge ?? 0);
+      if (peak > 0 && peak < 20) {
+        return { flag: "dead", reasons: [`GITT 全程比容量极低（最高 ${peak.toFixed(1)} mAh/g）`] };
+      }
+      if (s.firstSqDischarge != null && s.firstSqDischarge < 20 && (s.endSqDischarge == null || s.endSqDischarge < 20)) {
+        return { flag: "dead", reasons: ["GITT 放电比容量极低"] };
+      }
+    } else {
+      if (s.firstSqDischarge != null && s.firstSqDischarge < 20) {
+        return { flag: "dead", reasons: [`首圈放电比容量极低（${s.firstSqDischarge.toFixed(1)} mAh/g）`] };
+      }
+      if (programType === "cycling" && s.endSqDischarge != null && s.endSqDischarge < 1 && s.totalCycles >= 5) {
+        return { flag: "dead", reasons: [`中途容量接近归零（末圈 ${s.endSqDischarge.toFixed(2)} mAh/g）`] };
+      }
+    }
+  } else if (programType !== "gitt" && s.firstQDischarge != null && s.firstQDischarge < 0.01) {
+    return { flag: "dead", reasons: ["首圈放电容量极低（< 0.01 mAh）"] };
+  }
+
+  if (s.massMg == null) reasons.push("缺少活性物质质量");
+  if (s.ice != null && (s.ice < 20 || s.ice > 120)) reasons.push(`首效异常（${s.ice.toFixed(1)}%）`);
+  if (s.gittQuality === "abnormal") reasons.push("GITT 脉冲质量异常");
+  if (s.leadingAnomalyCycles && s.leadingAnomalyCycles.length > 0) {
+    reasons.push(`含前置异常圈 C${s.leadingAnomalyCycles.join("/")}`);
+  }
+  if (terminal === "protected_or_abnormal") reasons.push("存在保护或异常终止事件");
+  if (reasons.length > 0) return { flag: "warning", reasons };
+  return { flag: "ok", reasons: [] };
+}
+
+export interface HubFilterContext {
+  resolvedEcByFileId?: Record<number, { sampleId: number | null; ignored: boolean }>;
+  samples?: readonly { id: number; schemeId: number }[];
+  refs?: readonly { schemeId: number; sampleId: number }[];
+}
+
 export function filterOverviewRows(
   rows: OverviewRow[],
   filter: {
@@ -620,6 +749,11 @@ export function filterOverviewRows(
     terminalStatusFilter?: TerminalStatusFilter;
     hideMissingMass?: boolean;
     warningsOnly?: boolean;
+    hubSchemeFilter?: HubSchemeFilter;
+    hubSampleFilter?: HubSampleFilter;
+    hubContext?: HubFilterContext;
+    hideNoDischarge?: boolean;
+    hideDeadCells?: boolean;
     nowMs?: number;
   },
 ): OverviewRow[] {
@@ -631,6 +765,21 @@ export function filterOverviewRows(
   const changeFilter = filter.changeFilter ?? "all";
   const programTypeFilter = filter.programTypeFilter ?? "all";
   const terminalStatusFilter = filter.terminalStatusFilter ?? "all";
+  const hubSchemeFilter = filter.hubSchemeFilter ?? "all";
+  const hubSampleFilter = filter.hubSampleFilter ?? "all";
+  const hubResolved = filter.hubContext?.resolvedEcByFileId;
+
+  let allowedSchemeSampleIds: Set<number> | null = null;
+  if (typeof hubSchemeFilter === "number" && filter.hubContext) {
+    allowedSchemeSampleIds = new Set<number>();
+    for (const s of filter.hubContext.samples ?? []) {
+      if (s.schemeId === hubSchemeFilter) allowedSchemeSampleIds.add(s.id);
+    }
+    for (const r of filter.hubContext.refs ?? []) {
+      if (r.schemeId === hubSchemeFilter) allowedSchemeSampleIds.add(r.sampleId);
+    }
+  }
+
   return rows.filter((row) => {
     if (row.kind !== filter.kind) return false;
     if (filter.hideErrors && row.state === "error") return false;
@@ -654,6 +803,28 @@ export function filterOverviewRows(
       }
       if (terminalStatusFilter !== "all") {
         if (row.state !== "ok" || resolveTerminalStatus(row) !== terminalStatusFilter) return false;
+      }
+      if (isCexSummary(row)) {
+        const health = resolveCellHealth(row);
+        if (filter.hideNoDischarge && terminalStatusFilter !== "no_discharge" && health.flag === "no_discharge") {
+          return false;
+        }
+        if (filter.hideDeadCells && health.flag === "dead") {
+          return false;
+        }
+      }
+      if (hubResolved && (hubSchemeFilter !== "all" || hubSampleFilter !== "all")) {
+        const resolved = hubResolved[row.fileId];
+        const sid = resolved?.sampleId ?? null;
+        const ignored = resolved?.ignored === true;
+        if (hubSchemeFilter === "unlinked") {
+          if (sid != null || ignored) return false;
+        } else if (allowedSchemeSampleIds != null) {
+          if (sid == null || !allowedSchemeSampleIds.has(sid)) return false;
+        }
+        if (typeof hubSampleFilter === "number" && sid !== hubSampleFilter) {
+          return false;
+        }
       }
     }
     if (filter.warningsOnly) {
@@ -712,9 +883,10 @@ export function rateLabel(rate: FormalRate | null): string {
   return `${multi ? `${t.ecOverview.multiRate} · ` : ""}${number}${unit === "C" ? "" : " "}${unit}`;
 }
 
-/** Anchor each bucket at its first value to avoid chaining 5% steps across distinct rates. */
-export function buildRateIndex(rows: OverviewRow[]): Map<number, string> {
+/** Anchor each bucket at its first value to avoid chaining tolerance steps across distinct rates. */
+export function buildRateIndex(rows: OverviewRow[], tolerancePct = 5): Map<number, string> {
   const index = new Map<number, string>();
+  const tolFactor = 1 + Math.max(0, tolerancePct) / 100;
   const rates = rows.flatMap((row) => {
     if (!isCexSummary(row)) return [];
     const rate = formalRate(row.summary);
@@ -723,12 +895,83 @@ export function buildRateIndex(rows: OverviewRow[]): Map<number, string> {
   }).sort((a, b) => a.unit.localeCompare(b.unit) || Number(a.multi) - Number(b.multi) || a.value - b.value);
   let anchor: FormalRate | undefined;
   for (const rate of rates) {
-    if (!anchor || rate.unit !== anchor.unit || rate.multi !== anchor.multi || rate.value > anchor.value * 1.05) {
+    if (!anchor || rate.unit !== anchor.unit || rate.multi !== anchor.multi || rate.value > anchor.value * tolFactor) {
       anchor = rate;
     }
     index.set(rate.id, rateLabel(anchor));
   }
   return index;
+}
+
+function normalizePlannedRateLabel(summary: CexOverviewSummary): string {
+  const raw = (summary.plannedRateLabel ?? "").trim();
+  if (raw) return raw;
+  if (typeof summary.plannedRateC === "number" && Number.isFinite(summary.plannedRateC) && summary.plannedRateC > 0) {
+    const rounded = Number(summary.plannedRateC.toFixed(3));
+    return `${rounded}C`;
+  }
+  return "";
+}
+
+/**
+ * 按模式构建倍率分桶索引：
+ * - planned_c（默认）：第一优先程序设定倍率 plannedRateLabel（当存在多个不同电压窗时拼装 voltageWindow）；
+ *   无设定倍率时自动回退至实测电流 (mA/g) 锚点分桶，并记录在 fallbackIds。
+ * - measured_ma_g：严格按实测比电流与容差锚点分桶。
+ */
+export function buildRateIndexByMode(
+  rows: OverviewRow[],
+  mode: RateBucketMode = "planned_c",
+  tolerancePct = 5,
+): {
+  index: Map<number, string>;
+  fallbackIds: Set<number>;
+  multiWindow: boolean;
+  windowsByFileId: Map<number, string>;
+} {
+  const fallbackIndex = buildRateIndex(rows, tolerancePct);
+  const windowsByFileId = new Map<number, string>();
+  const fallbackIds = new Set<number>();
+
+  if (mode === "measured_ma_g") {
+    for (const row of rows) {
+      if (isCexSummary(row) && row.summary.voltageWindow) {
+        windowsByFileId.set(row.fileId, row.summary.voltageWindow.trim());
+      }
+    }
+    return { index: fallbackIndex, fallbackIds, multiWindow: false, windowsByFileId };
+  }
+
+  const distinctWindows = new Set<string>();
+  const plannedById = new Map<number, { rateLabel: string; voltageWindow: string }>();
+  for (const row of rows) {
+    if (!isCexSummary(row)) continue;
+    const vw = (row.summary.voltageWindow ?? "").trim();
+    if (vw) {
+      windowsByFileId.set(row.fileId, vw);
+      distinctWindows.add(vw);
+    }
+    const rl = normalizePlannedRateLabel(row.summary);
+    if (rl) plannedById.set(row.fileId, { rateLabel: rl, voltageWindow: vw });
+  }
+
+  const multiWindow = distinctWindows.size > 1;
+  const index = new Map<number, string>();
+  for (const row of rows) {
+    if (!isCexSummary(row)) continue;
+    const planned = plannedById.get(row.fileId);
+    if (planned) {
+      const label = multiWindow && planned.voltageWindow
+        ? `${planned.rateLabel} · ${planned.voltageWindow}`
+        : planned.rateLabel;
+      index.set(row.fileId, label);
+    } else {
+      const fb = fallbackIndex.get(row.fileId) ?? rateLabel(null);
+      index.set(row.fileId, fb);
+      fallbackIds.add(row.fileId);
+    }
+  }
+  return { index, fallbackIds, multiWindow, windowsByFileId };
 }
 
 export function rateCounts(rows: OverviewRow[], index: ReadonlyMap<number, string>): Map<string, number> {

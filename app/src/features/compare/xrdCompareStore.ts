@@ -38,6 +38,56 @@ export const XRD_COMPARE_PALETTE = [
 
 export const MAX_COMPARE_CURVES = 12;
 
+export type OpenSelectedDatasetsStatus = "ok" | "empty" | "needs_confirm" | "overflow";
+
+export interface OpenSelectedDatasetsResult {
+  status: OpenSelectedDatasetsStatus;
+  mode?: "replace" | "append";
+  requestedIds: number[];
+  addedIds: number[];
+  skippedIds: number[];
+  existingCount: number;
+  remainingCapacity: number;
+  message: string;
+}
+
+/** 按传入顺序去重并过滤非法 ID。 */
+export function normalizeSelectedDatasetIds(datasetIds: readonly number[]): number[] {
+  const unique: number[] = [];
+  const seen = new Set<number>();
+  for (const id of datasetIds) {
+    if (!Number.isFinite(id) || seen.has(id)) continue;
+    seen.add(id);
+    unique.push(id);
+  }
+  return unique;
+}
+
+function buildCompareItem(
+  datasetId: number,
+  existing: XrdCompareItem[],
+  overrides?: { label?: string; color?: string },
+): XrdCompareItem {
+  const meta = lookupDatasetMeta(datasetId);
+  const label = overrides?.label?.trim() || defaultLabelFor(meta.sampleName, meta.datasetName);
+  const color = overrides?.color || nextPaletteColor(existing);
+  return {
+    datasetId,
+    sampleName: meta.sampleName,
+    datasetName: meta.datasetName,
+    label,
+    color,
+    visible: true,
+    scale: 1,
+    pipeline: clonePipeline(DEFAULT_PIPELINE),
+    savedPipeline: null,
+    curve: null,
+    peaks: [],
+    loading: true,
+    error: null,
+  };
+}
+
 export interface XrdCompareItem {
   datasetId: number;
   sampleName: string;
@@ -175,6 +225,10 @@ interface XrdCompareState {
   committing: boolean;
 
   seedFromWorkspace: () => Promise<void>;
+  openWithSelectedDatasets: (
+    datasetIds: number[],
+    mode?: "replace" | "append",
+  ) => Promise<OpenSelectedDatasetsResult>;
   addDataset: (datasetId: number, overrides?: { label?: string; color?: string }) => Promise<void>;
   removeDataset: (datasetId: number) => void;
   clearAll: () => void;
@@ -355,6 +409,133 @@ export const useXrdCompareStore = create<XrdCompareState>((set, get) => ({
     }
   },
 
+  openWithSelectedDatasets: async (datasetIds, mode) => {
+    const requestedIds = normalizeSelectedDatasetIds(datasetIds);
+    const cur = get();
+    const existingCount = cur.items.length;
+    const remainingCapacity = Math.max(0, MAX_COMPARE_CURVES - existingCount);
+
+    if (requestedIds.length === 0) {
+      return {
+        status: "empty",
+        requestedIds: [],
+        addedIds: [],
+        skippedIds: [],
+        existingCount,
+        remainingCapacity,
+        message: "请先选择要对比的谱图",
+      };
+    }
+
+    // 对比组已有曲线且未显式指定模式时，绝不静默清空或混入，交由界面给出轻量二选一确认
+    if (existingCount > 0 && !mode) {
+      return {
+        status: "needs_confirm",
+        requestedIds,
+        addedIds: [],
+        skippedIds: [],
+        existingCount,
+        remainingCapacity,
+        message: `当前对比组已有 ${existingCount} 条曲线，请选择追加或替换为所选 ${requestedIds.length} 条`,
+      };
+    }
+
+    const effectiveMode: "replace" | "append" = existingCount === 0 ? "replace" : (mode ?? "append");
+
+    if (effectiveMode === "replace") {
+      if (requestedIds.length > MAX_COMPARE_CURVES) {
+        return {
+          status: "overflow",
+          mode: "replace",
+          requestedIds,
+          addedIds: [],
+          skippedIds: [],
+          existingCount,
+          remainingCapacity: MAX_COMPARE_CURVES,
+          message: `叠加对比最多同时支持 ${MAX_COMPARE_CURVES} 条谱图，当前已选 ${requestedIds.length} 条，请至少取消 ${requestedIds.length - MAX_COMPARE_CURVES} 条后再试`,
+        };
+      }
+      for (const item of cur.items) cancelPreview(item.datasetId);
+      const nextItems: XrdCompareItem[] = [];
+      for (const id of requestedIds) {
+        nextItems.push(buildCompareItem(id, nextItems));
+      }
+      const plot = usePlotStore.getState();
+      set({
+        items: nextItems,
+        editingDatasetId: requestedIds[0] ?? null,
+        peakSource: "top",
+        unifiedFields: noFields,
+        ...(existingCount === 0 ? { xView: plot.xView } : {}),
+      });
+      await Promise.all(requestedIds.map((id) => loadInitialItem(id)));
+      return {
+        status: "ok",
+        mode: "replace",
+        requestedIds,
+        addedIds: requestedIds,
+        skippedIds: [],
+        existingCount,
+        remainingCapacity: Math.max(0, MAX_COMPARE_CURVES - nextItems.length),
+        message: `已将所选 ${requestedIds.length} 条谱图载入叠加对比`,
+      };
+    }
+
+    // append 模式：仅追加尚未在对比组中的曲线，超限时明确提示剩余容量且不静默截断
+    const existingSet = new Set(cur.items.map((it) => it.datasetId));
+    const addedIds = requestedIds.filter((id) => !existingSet.has(id));
+    const skippedIds = requestedIds.filter((id) => existingSet.has(id));
+    if (addedIds.length > remainingCapacity) {
+      return {
+        status: "overflow",
+        mode: "append",
+        requestedIds,
+        addedIds: [],
+        skippedIds,
+        existingCount,
+        remainingCapacity,
+        message:
+          remainingCapacity > 0
+            ? `当前对比组已有 ${existingCount} 条，最多还能追加 ${remainingCapacity} 条（本次需新增 ${addedIds.length} 条），请缩减选择或改为替换`
+            : `当前对比组已满 ${MAX_COMPARE_CURVES} 条，无法再追加，请先移除部分曲线或改为替换`,
+      };
+    }
+    if (addedIds.length === 0) {
+      return {
+        status: "ok",
+        mode: "append",
+        requestedIds,
+        addedIds: [],
+        skippedIds,
+        existingCount,
+        remainingCapacity,
+        message: "所选谱图均已在当前对比组中",
+      };
+    }
+    const nextItems = [...cur.items];
+    for (const id of addedIds) {
+      nextItems.push(buildCompareItem(id, nextItems));
+    }
+    set((s) => ({
+      items: nextItems,
+      editingDatasetId: s.editingDatasetId ?? addedIds[0],
+    }));
+    await Promise.all(addedIds.map((id) => loadInitialItem(id)));
+    return {
+      status: "ok",
+      mode: "append",
+      requestedIds,
+      addedIds,
+      skippedIds,
+      existingCount,
+      remainingCapacity: Math.max(0, MAX_COMPARE_CURVES - nextItems.length),
+      message:
+        skippedIds.length > 0
+          ? `已追加 ${addedIds.length} 条谱图（跳过已在对比组的 ${skippedIds.length} 条）`
+          : `已追加 ${addedIds.length} 条谱图到对比组`,
+    };
+  },
+
   addDataset: async (datasetId, overrides) => {
     const cur = get();
     if (cur.items.some((it) => it.datasetId === datasetId)) return;
@@ -362,24 +543,7 @@ export const useXrdCompareStore = create<XrdCompareState>((set, get) => ({
       useUiStore.getState().showToast("error", `叠加对比最多同时支持 ${MAX_COMPARE_CURVES} 条曲线`);
       return;
     }
-    const meta = lookupDatasetMeta(datasetId);
-    const label = overrides?.label?.trim() || defaultLabelFor(meta.sampleName, meta.datasetName);
-    const color = overrides?.color || nextPaletteColor(cur.items);
-    const nextItem: XrdCompareItem = {
-      datasetId,
-      sampleName: meta.sampleName,
-      datasetName: meta.datasetName,
-      label,
-      color,
-      visible: true,
-      scale: 1,
-      pipeline: clonePipeline(DEFAULT_PIPELINE),
-      savedPipeline: null,
-      curve: null,
-      peaks: [],
-      loading: true,
-      error: null,
-    };
+    const nextItem = buildCompareItem(datasetId, cur.items, overrides);
     set((s) => ({
       items: [...s.items, nextItem],
       editingDatasetId: s.editingDatasetId ?? datasetId,

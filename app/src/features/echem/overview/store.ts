@@ -1,13 +1,78 @@
 /** 电化学文件夹性能总览 Zustand 状态与智能分批加载调度（缓存先行 + 小文件优先、精准 cacheSource 统计与取消）。 */
 
 import { create } from "zustand";
-import { ecOverviewBatch, ecOverviewList, ecOverviewPrewarm } from "../../../services/engine";
+import {
+  ecOverviewBatch,
+  ecOverviewList,
+  ecOverviewPrewarm,
+  ecReplicateAnnotate,
+  ecReplicateGroupAssign,
+  ecReplicateGroupDelete,
+  ecReplicateGroupRep,
+  ecReplicateGroupSave,
+  ecReplicateMetaLoad,
+  engineCommand,
+} from "../../../services/engine";
+import type { HubLoadPayload, HubUnlinkedCountPayload } from "../../../types/hub";
+import type {
+  CustomReplicateGroup,
+  ReplicateAnnotateItemInput,
+  ReplicateMetaPayload,
+  ReplicateViewMode,
+} from "./replicates";
+
+function initialHubContext(): HubLoadPayload {
+  return {
+    rootId: null,
+    rootKey: "",
+    schemes: [],
+    samples: [],
+    refs: [],
+    xrdLinks: [],
+    ecLinks: [],
+    ignores: [],
+    xrdTagsByDatasetId: {},
+    resolvedEcByFileId: {},
+    migratedLegacyGroupCount: 0,
+  };
+}
+
+function initialUnlinkedCount(): HubUnlinkedCountPayload {
+  return {
+    rootId: null,
+    rootPath: "",
+    physicalPendingEcCount: 0,
+    shaDupSkippedCount: 0,
+    totalPendingEcCount: 0,
+    noDischargePendingCount: 0,
+    deadPendingCount: 0,
+    snapshotDupPendingCount: 0,
+    snapshotDupAllPendingCount: 0,
+    strictValidPendingEcCount: 0,
+    validPendingEcCount: 0,
+    pendingXrdCount: 0,
+    ignoredEcCount: 0,
+  };
+}
+
+function initialReplicateMeta(): ReplicateMetaPayload {
+  return {
+    rootId: null,
+    rootKey: "",
+    annotationsByDigest: {},
+    resolvedByFileId: {},
+    groups: [],
+    groupPrefs: {},
+  };
+}
 import {
   DEFAULT_OVERVIEW_OPTIONS,
   DEFAULT_OVERVIEW_FILTERS,
   resetOverviewCondition,
   type ChangeFilter,
   type ConditionKey,
+  type HubSampleFilter,
+  type HubSchemeFilter,
   type OverviewBatchItem,
   type OverviewCacheSource,
   type OverviewKind,
@@ -16,6 +81,7 @@ import {
   type OverviewRow,
   type OverviewTarget,
   type ProgramTypeFilter,
+  type RateBucketMode,
   type SortSpec,
   type TerminalStatusFilter,
   type TimeFilterField,
@@ -29,6 +95,58 @@ const CHI_BATCH_SIZE = 12;
 const LIST_PAGE_LIMIT = 200;
 
 export type OverviewBatchPhase = "idle" | "scanning" | "parsing" | "recomputing";
+export type OverviewTableDensity = "compact" | "comfortable";
+export type OverviewChartMode = "hbar" | "bar" | "scatter" | "replicate";
+export interface OverviewSplitPref {
+  percentage: number;
+  collapsed: boolean;
+}
+export interface OverviewChartPref {
+  mode: OverviewChartMode;
+  repMetric: string;
+  barMetric: string;
+  xMetric: string;
+  yMetric: string;
+}
+
+const SPLIT_PREFS_KEY = "xrd-ec-overview-split:v1";
+const DENSITY_PREF_KEY = "xrd-ec-overview-density:v1";
+
+function safeReadStorage(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeWriteStorage(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {
+    /* ignore storage failures */
+  }
+}
+
+function loadSplitPrefs(): Record<string, OverviewSplitPref> {
+  try {
+    const raw = safeReadStorage(SPLIT_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, OverviewSplitPref>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadDensityPref(): OverviewTableDensity {
+  return safeReadStorage(DENSITY_PREF_KEY) === "comfortable" ? "comfortable" : "compact";
+}
+
+export function overviewScopePrefKey(target: Pick<OverviewTarget, "rootId" | "scopeKey"> | null): string {
+  if (!target) return "default";
+  return `${target.rootId}:${target.scopeKey || "__ROOT__"}`;
+}
 
 export function overviewTargetKey(target: OverviewTarget): string {
   return `${target.rootId}:${target.scopeKey}:${target.version}`;
@@ -63,6 +181,31 @@ export interface OverviewStoreState {
   terminalStatusFilter: TerminalStatusFilter;
   hideMissingMass: boolean;
   warningsOnly: boolean;
+  includeExcluded: boolean;
+  isolateProgramInReplicate: boolean;
+  splitReplicateByRate: boolean;
+  rateBucketMode: RateBucketMode;
+  hubSchemeFilter: HubSchemeFilter;
+  hubSampleFilter: HubSampleFilter;
+  hideNoDischarge: boolean;
+  hideDeadCells: boolean;
+  collapseSnapshotDups: boolean;
+  showUnlinkedInReplicate: boolean;
+  viewMode: ReplicateViewMode;
+  tableDensity: OverviewTableDensity;
+  splitByScope: Record<string, OverviewSplitPref>;
+  chartMode: OverviewChartMode;
+  repMetric: string;
+  chartBarMetric: string | null;
+  chartXMetric: string | null;
+  chartYMetric: string | null;
+  replicateMeta: ReplicateMetaPayload;
+  replicateLoading: boolean;
+  hubContext: HubLoadPayload;
+  hubLoading: boolean;
+  unlinkedCount: HubUnlinkedCountPayload;
+  expandedBucketIds: Set<string>;
+  focusedBucketId: string | null;
   locate: (fileId: number | null) => void;
   setRate: (side: "table" | "chart", rate: string) => void;
   toggleSync: () => void;
@@ -77,6 +220,53 @@ export interface OverviewStoreState {
   setTerminalStatusFilter: (value: TerminalStatusFilter) => void;
   setHideMissingMass: (hide: boolean) => void;
   setWarningsOnly: (only: boolean) => void;
+  setIncludeExcluded: (include: boolean) => void;
+  setIsolateProgramInReplicate: (isolate: boolean) => void;
+  setSplitReplicateByRate: (split: boolean) => void;
+  setRateBucketMode: (mode: RateBucketMode) => void;
+  setHubSchemeFilter: (scheme: HubSchemeFilter) => void;
+  setHubSampleFilter: (sample: HubSampleFilter) => void;
+  setHideNoDischarge: (hide: boolean) => void;
+  setHideDeadCells: (hide: boolean) => void;
+  setCollapseSnapshotDups: (collapse: boolean) => void;
+  setShowUnlinkedInReplicate: (show: boolean) => void;
+  setViewMode: (mode: ReplicateViewMode) => void;
+  setTableDensity: (density: OverviewTableDensity) => void;
+  setSplitPref: (scopeKey: string, pref: OverviewSplitPref) => void;
+  setChartMode: (mode: OverviewChartMode) => void;
+  setRepMetric: (metric: string) => void;
+  setChartMetrics: (patch: { barMetric?: string | null; xMetric?: string | null; yMetric?: string | null }) => void;
+  clearSelectedIds: (fileIds: number[]) => void;
+  toggleBucketExpanded: (bucketId: string) => void;
+  setAllBucketsExpanded: (bucketIds: string[], expanded: boolean) => void;
+  focusBucket: (bucketId: string | null) => void;
+  loadReplicateMeta: (target?: OverviewTarget | null) => Promise<void>;
+  loadHubContext: (target?: OverviewTarget | null) => Promise<void>;
+  loadUnlinkedCount: (target?: OverviewTarget | null) => Promise<void>;
+  annotateCells: (items: ReplicateAnnotateItemInput[]) => Promise<{ ok: boolean; error?: string }>;
+  saveCustomGroup: (params: {
+    id?: number | null;
+    name?: string;
+    color?: string | null;
+    note?: string;
+    members?: { digest: string; relativePath?: string }[];
+  }) => Promise<{ ok: boolean; group?: CustomReplicateGroup; error?: string }>;
+  deleteCustomGroup: (params: {
+    id: number;
+    mode: "revert" | "merge";
+    targetGroupId?: number | null;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  assignGroupMembers: (params: {
+    groupId: number | null;
+    members?: { digest: string; relativePath?: string }[];
+    resetAll?: boolean;
+    pruneEmptyGroups?: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  setGroupRep: (params: {
+    groupKey: string;
+    repDigest: string | null;
+    note?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   adjustBase: (row: OverviewRow, cycle: number | null) => Promise<void>;
   options: OverviewOptions;
   loadingList: boolean;
@@ -117,6 +307,9 @@ export interface OverviewStoreState {
 }
 
 let activeRequestId = 0;
+let replicateMetaReqId = 0;
+let hubLoadReqId = 0;
+let unlinkedCountReqId = 0;
 
 function toPendingRow(item: OverviewListItem): OverviewRow {
   return {
@@ -408,6 +601,22 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
     selectedIds: new Set(),
     highlightedId: null,
     focus: null,
+    viewMode: "cell",
+    tableDensity: loadDensityPref(),
+    splitByScope: loadSplitPrefs(),
+    chartMode: "hbar",
+    repMetric: "endSqDischarge",
+    chartBarMetric: null,
+    chartXMetric: null,
+    chartYMetric: null,
+    showUnlinkedInReplicate: false,
+    replicateMeta: initialReplicateMeta(),
+    replicateLoading: false,
+    hubContext: initialHubContext(),
+    hubLoading: false,
+    unlinkedCount: initialUnlinkedCount(),
+    expandedBucketIds: new Set(),
+    focusedBucketId: null,
     options: { ...DEFAULT_OVERVIEW_OPTIONS },
     loadingList: false,
     loadingBatch: false,
@@ -464,6 +673,28 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
       return { selectedIds: next };
     }),
     clearSelection: () => set({ selectedIds: new Set() }),
+    clearSelectedIds: (fileIds) => set((state) => {
+      if (!fileIds.length) return state;
+      const next = new Set(state.selectedIds);
+      for (const id of fileIds) next.delete(id);
+      return { selectedIds: next };
+    }),
+    setTableDensity: (tableDensity) => {
+      safeWriteStorage(DENSITY_PREF_KEY, tableDensity);
+      set({ tableDensity });
+    },
+    setSplitPref: (scopeKey, pref) => set((state) => {
+      const next = { ...state.splitByScope, [scopeKey]: pref };
+      safeWriteStorage(SPLIT_PREFS_KEY, JSON.stringify(next));
+      return { splitByScope: next };
+    }),
+    setChartMode: (chartMode) => set({ chartMode }),
+    setRepMetric: (repMetric) => set({ repMetric }),
+    setChartMetrics: (patch) => set((state) => ({
+      chartBarMetric: patch.barMetric !== undefined ? patch.barMetric : state.chartBarMetric,
+      chartXMetric: patch.xMetric !== undefined ? patch.xMetric : state.chartXMetric,
+      chartYMetric: patch.yMetric !== undefined ? patch.yMetric : state.chartYMetric,
+    })),
     setHighlightedId: (highlightedId) => {
       if (get().highlightedId === highlightedId) return;
       set({ highlightedId });
@@ -493,6 +724,138 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
     setTerminalStatusFilter: (terminalStatusFilter) => set({ terminalStatusFilter, focus: null }),
     setHideMissingMass: (hideMissingMass) => set({ hideMissingMass, focus: null }),
     setWarningsOnly: (warningsOnly) => set({ warningsOnly, focus: null }),
+    setIncludeExcluded: (includeExcluded) => set({ includeExcluded, focus: null }),
+    setIsolateProgramInReplicate: (isolateProgramInReplicate) => set({ isolateProgramInReplicate, focus: null }),
+    setSplitReplicateByRate: (splitReplicateByRate) => set({ splitReplicateByRate, focus: null }),
+    setRateBucketMode: (rateBucketMode) => set((state) => (
+      state.rateBucketMode === rateBucketMode
+        ? state
+        : { rateBucketMode, tableRate: "", chartRate: "", focus: null }
+    )),
+    setHubSchemeFilter: (hubSchemeFilter) => set({ hubSchemeFilter, hubSampleFilter: "all", focus: null }),
+    setHubSampleFilter: (hubSampleFilter) => set({ hubSampleFilter, focus: null }),
+    setHideNoDischarge: (hideNoDischarge) => set({ hideNoDischarge, focus: null }),
+    setHideDeadCells: (hideDeadCells) => set({ hideDeadCells, focus: null }),
+    setCollapseSnapshotDups: (collapseSnapshotDups) => set({ collapseSnapshotDups, focus: null }),
+    setShowUnlinkedInReplicate: (showUnlinkedInReplicate) => set({ showUnlinkedInReplicate }),
+    setViewMode: (viewMode) => set({ viewMode, focus: null }),
+    toggleBucketExpanded: (bucketId) => set((state) => {
+      const next = new Set(state.expandedBucketIds);
+      if (next.has(bucketId)) next.delete(bucketId);
+      else next.add(bucketId);
+      return { expandedBucketIds: next };
+    }),
+    setAllBucketsExpanded: (bucketIds, expanded) => set({
+      expandedBucketIds: expanded ? new Set(bucketIds) : new Set(),
+    }),
+    focusBucket: (focusedBucketId) => set((state) => {
+      if (!focusedBucketId) return { focusedBucketId: null };
+      const next = new Set(state.expandedBucketIds);
+      next.add(focusedBucketId);
+      return { focusedBucketId, expandedBucketIds: next };
+    }),
+    loadReplicateMeta: async (explicitTarget) => {
+      if (typeof ecReplicateMetaLoad !== "function") return;
+      const reqId = ++replicateMetaReqId;
+      const t = explicitTarget ?? get().target;
+      set({ replicateLoading: true });
+      try {
+        const res = await ecReplicateMetaLoad({
+          rootId: t?.rootId ?? null,
+          scopeKey: t?.scopeKey ?? "",
+        });
+        if (reqId !== replicateMetaReqId) return;
+        if (res.ok) {
+          set({ replicateMeta: res.data });
+        }
+      } catch {
+        /* 保持当前标注不因单次拉取失败而清空 */
+      } finally {
+        if (reqId === replicateMetaReqId) {
+          set({ replicateLoading: false });
+        }
+      }
+    },
+    loadHubContext: async (explicitTarget) => {
+      if (typeof engineCommand !== "function") return;
+      const reqId = ++hubLoadReqId;
+      const t = explicitTarget ?? get().target;
+      set({ hubLoading: true });
+      try {
+        const res = await engineCommand<HubLoadPayload>("hub.load", {
+          rootId: t?.rootId ?? null,
+        });
+        if (reqId !== hubLoadReqId) return;
+        if (res.ok && res.data) {
+          set({ hubContext: res.data });
+        }
+      } catch {
+        /* 保持已有总样品库数据不因单次网络波动清空 */
+      } finally {
+        if (reqId === hubLoadReqId) {
+          set({ hubLoading: false });
+        }
+      }
+    },
+    loadUnlinkedCount: async (explicitTarget) => {
+      if (typeof engineCommand !== "function") return;
+      const reqId = ++unlinkedCountReqId;
+      const t = explicitTarget ?? get().target;
+      if (!t || t.rootId == null) {
+        set({ unlinkedCount: initialUnlinkedCount() });
+        return;
+      }
+      try {
+        const res = await engineCommand<HubUnlinkedCountPayload>("hub.unlinked_count", {
+          rootId: t.rootId,
+          scopeKey: t.scopeKey ?? "",
+        });
+        if (reqId !== unlinkedCountReqId) return;
+        if (res.ok && res.data) {
+          set({ unlinkedCount: res.data });
+        }
+      } catch {
+        /* 忽略计数刷新失败 */
+      }
+    },
+    annotateCells: async (items) => {
+      if (typeof ecReplicateAnnotate !== "function") return { ok: false, error: "标注接口不可用" };
+      const rootId = get().target?.rootId ?? null;
+      const res = await ecReplicateAnnotate({ rootId, items });
+      if (!res.ok) return { ok: false, error: res.error || "保存标注失败" };
+      await get().loadReplicateMeta();
+      return { ok: true };
+    },
+    saveCustomGroup: async (params) => {
+      if (typeof ecReplicateGroupSave !== "function") return { ok: false, error: "配方组接口不可用" };
+      const rootId = get().target?.rootId ?? null;
+      const res = await ecReplicateGroupSave({ ...params, rootId });
+      if (!res.ok) return { ok: false, error: res.error || "保存配方组失败" };
+      await get().loadReplicateMeta();
+      return { ok: true, group: res.data.group };
+    },
+    deleteCustomGroup: async (params) => {
+      if (typeof ecReplicateGroupDelete !== "function") return { ok: false, error: "配方组接口不可用" };
+      const res = await ecReplicateGroupDelete(params);
+      if (!res.ok) return { ok: false, error: res.error || "删除配方组失败" };
+      await get().loadReplicateMeta();
+      return { ok: true };
+    },
+    assignGroupMembers: async (params) => {
+      if (typeof ecReplicateGroupAssign !== "function") return { ok: false, error: "分组接口不可用" };
+      const rootId = get().target?.rootId ?? null;
+      const res = await ecReplicateGroupAssign({ ...params, rootId });
+      if (!res.ok) return { ok: false, error: res.error || "归组失败" };
+      await get().loadReplicateMeta();
+      return { ok: true };
+    },
+    setGroupRep: async (params) => {
+      if (typeof ecReplicateGroupRep !== "function") return { ok: false, error: "代表样接口不可用" };
+      const res = await ecReplicateGroupRep(params);
+      if (!res.ok) return { ok: false, error: res.error || "设置代表样失败" };
+      await get().loadReplicateMeta();
+      return { ok: true };
+    },
     setOptions: (patch) => set((state) => ({
       options: { ...state.options, ...patch }, focus: null,
       ...(patch.ref1cMaG !== undefined && patch.ref1cMaG !== state.options.ref1cMaG
@@ -521,9 +884,19 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
       const prevSelected = preserve ? get().selectedIds : new Set<number>();
       // 主动进入性能总览时让后台预热任务让路
       void ecOverviewPrewarm({ cancel: true });
+      const rootChanged = get().target?.rootId !== target.rootId;
       set({
-        ...(get().target?.rootId !== target.rootId
-          ? { options: { ...get().options, baseCycleOverrides: {} }, tableRate: "", chartRate: "" } : {}),
+        ...(rootChanged
+          ? {
+              options: { ...get().options, baseCycleOverrides: {} },
+              tableRate: "",
+              chartRate: "",
+              focusedBucketId: null,
+              replicateMeta: { ...get().replicateMeta, resolvedByFileId: {} },
+              hubContext: { ...get().hubContext, resolvedEcByFileId: {} },
+              unlinkedCount: initialUnlinkedCount(),
+            }
+          : {}),
         target,
         focus: null,
         loadedTargetKey: reqKey,
@@ -547,6 +920,9 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
         folderFilter: preserve ? get().folderFilter : "",
         highlightedId: null,
       });
+      void get().loadReplicateMeta(target);
+      void get().loadHubContext(target);
+      void get().loadUnlinkedCount(target);
 
       const collected: OverviewListItem[] = [];
       let cursor = 0;

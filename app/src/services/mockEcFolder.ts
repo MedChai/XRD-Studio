@@ -1,5 +1,6 @@
 import type { FolderChanges, FolderScanTask, FolderWatchState, TrackedFolder } from "../features/echem/folderWatch";
 import type {
+  CellHealthFlag,
   CexOverviewSummary,
   CvOverviewSummary,
   EisOverviewSummary,
@@ -12,6 +13,13 @@ import type {
   RateStage,
 } from "../features/echem/overview/model";
 import type { EngineResponse } from "../types/engine";
+import type {
+  CellAnnotation,
+  CustomReplicateGroup,
+  GroupPref,
+  ReplicateAnnotateItemInput,
+  ResolvedCellMeta,
+} from "../features/echem/overview/replicates";
 
 interface DemoFile {
   id: number;
@@ -29,6 +37,16 @@ interface DemoFile {
   programType?: "cycling" | "rate_test" | "gitt" | "standalone_activation" | "special_activation" | "unknown";
   terminalStatus?: OverviewTerminalStatus;
   hasNoDischarge?: boolean;
+  channel?: string;
+  plannedRateC?: number | null;
+  plannedRateLabel?: string;
+  voltageWindow?: string;
+  measuredVoltageWindow?: string;
+  clockSuspicious?: boolean;
+  healthFlag?: CellHealthFlag;
+  healthReasons?: string[];
+  totalCyclesOverride?: number;
+  isDeadDemo?: boolean;
 }
 
 const DAY_MS = 86_400_000;
@@ -52,14 +70,22 @@ const PROGRAM_LABELS: Record<NonNullable<DemoFile["programType"]>, string> = {
 
 const key = "xrd-mock-ec-watch";
 const demo: DemoFile[] = [
-  { id: 1, key: "循环/A01.cex", kind: "cex", change: "updated", changeKind: "updated", introduced: 1, size: 428000, mtimeNs: nsDaysAgo(0.2), firstSeenAt: isoDaysAgo(10), startTime: localDateTimeDaysAgo(14), digest: "demo-cex-a01", cacheHint: "memory", programType: "cycling", terminalStatus: "completed" },
-  { id: 2, key: "循环/A02_无活化.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 312000, mtimeNs: nsDaysAgo(2), firstSeenAt: isoDaysAgo(2), startTime: localDateTimeDaysAgo(5), digest: "demo-cex-a02", cacheHint: "disk", programType: "cycling", terminalStatus: "user_stopped" },
-  { id: 3, key: "循环/A03_缺质量.cex", kind: "cex", change: "updated", changeKind: "new", introduced: 1, size: 288000, mtimeNs: nsDaysAgo(0.1), firstSeenAt: isoDaysAgo(0.1), startTime: localDateTimeDaysAgo(1), digest: "demo-cex-a03", cacheHint: "none", programType: "rate_test", terminalStatus: "protected_or_abnormal" },
+  { id: 1, key: "循环/A01.cex", kind: "cex", change: "updated", changeKind: "updated", introduced: 1, size: 428000, mtimeNs: nsDaysAgo(0.2), firstSeenAt: isoDaysAgo(10), startTime: localDateTimeDaysAgo(14), digest: "demo-cex-a01", cacheHint: "memory", programType: "cycling", terminalStatus: "completed", channel: "001", plannedRateC: 1.0, plannedRateLabel: "1C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
+  { id: 2, key: "循环/A02_无活化.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 312000, mtimeNs: nsDaysAgo(2), firstSeenAt: isoDaysAgo(2), startTime: localDateTimeDaysAgo(5), digest: "demo-cex-a02", cacheHint: "disk", programType: "cycling", terminalStatus: "user_stopped", channel: "002", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
+  { id: 3, key: "循环/A03_缺质量.cex", kind: "cex", change: "updated", changeKind: "new", introduced: 1, size: 288000, mtimeNs: nsDaysAgo(0.1), firstSeenAt: isoDaysAgo(0.1), startTime: localDateTimeDaysAgo(1), digest: "demo-cex-a03", cacheHint: "none", programType: "rate_test", terminalStatus: "protected_or_abnormal", channel: "003", plannedRateC: null, plannedRateLabel: "0.2–5C", voltageWindow: "2.7–4.3V", healthFlag: "warning", healthReasons: ["缺少活性物质质量", "存在异常保护终止事件"] },
   { id: 4, key: "循环/A04_损坏.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 1024, mtimeNs: nsDaysAgo(12), firstSeenAt: null, startTime: "", digest: "demo-cex-a04", cacheHint: "none", programType: "unknown", terminalStatus: "unknown" },
-  { id: 9, key: "循环/A05_GITT脉冲.cex", kind: "cex", change: "new", changeKind: "new", introduced: 1, size: 196000, mtimeNs: nsDaysAgo(1), firstSeenAt: isoDaysAgo(0.3), startTime: localDateTimeDaysAgo(3), digest: "demo-cex-a05", cacheHint: "disk", programType: "gitt", terminalStatus: "completed" },
-  { id: 10, key: "循环/A06_纯活化.cex", kind: "cex", change: "new", changeKind: "new", introduced: 1, size: 142000, mtimeNs: nsDaysAgo(4), firstSeenAt: isoDaysAgo(4), startTime: localDateTimeDaysAgo(6), digest: "demo-cex-a06", cacheHint: "memory", programType: "standalone_activation", terminalStatus: "completed" },
-  { id: 11, key: "循环/A07_专项激活无放电.cex", kind: "cex", change: "updated", changeKind: "updated", introduced: 1, size: 96000, mtimeNs: nsDaysAgo(15), firstSeenAt: isoDaysAgo(15), startTime: localDateTimeDaysAgo(20), digest: "demo-cex-a07", cacheHint: "none", programType: "special_activation", terminalStatus: "no_discharge", hasNoDischarge: true },
-  { id: 12, key: "循环/A08_旧倍率.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 520000, mtimeNs: nsDaysAgo(42), firstSeenAt: null, startTime: localDateTimeDaysAgo(45), digest: "demo-cex-a08", cacheHint: "none", programType: "rate_test", terminalStatus: "completed" },
+  { id: 9, key: "循环/A05_GITT脉冲.cex", kind: "cex", change: "new", changeKind: "new", introduced: 1, size: 196000, mtimeNs: nsDaysAgo(1), firstSeenAt: isoDaysAgo(0.3), startTime: localDateTimeDaysAgo(3), digest: "demo-cex-a05", cacheHint: "disk", programType: "gitt", terminalStatus: "completed", channel: "004", plannedRateC: 0.1, plannedRateLabel: "0.1C脉冲", voltageWindow: "", measuredVoltageWindow: "3.74–3.85V", healthFlag: "ok", healthReasons: [] },
+  { id: 10, key: "循环/A06_纯活化.cex", kind: "cex", change: "new", changeKind: "new", introduced: 1, size: 142000, mtimeNs: nsDaysAgo(4), firstSeenAt: isoDaysAgo(4), startTime: localDateTimeDaysAgo(6), digest: "demo-cex-a06", cacheHint: "memory", programType: "standalone_activation", terminalStatus: "completed", channel: "005", plannedRateC: 0.1, plannedRateLabel: "0.1C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
+  { id: 11, key: "循环/A07_专项激活无放电.cex", kind: "cex", change: "updated", changeKind: "updated", introduced: 1, size: 96000, mtimeNs: nsDaysAgo(15), firstSeenAt: isoDaysAgo(15), startTime: "2012-03-16 11:08:40", digest: "demo-cex-a07", cacheHint: "none", programType: "special_activation", terminalStatus: "no_discharge", hasNoDischarge: true, channel: "033", plannedRateC: null, plannedRateLabel: "专项激活", voltageWindow: "2.5–4.7V", clockSuspicious: true, healthFlag: "no_discharge", healthReasons: ["未完成有效放电工步"] },
+  { id: 12, key: "循环/A08_旧倍率.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 520000, mtimeNs: nsDaysAgo(42), firstSeenAt: null, startTime: localDateTimeDaysAgo(45), digest: "demo-cex-a08", cacheHint: "none", programType: "rate_test", terminalStatus: "completed", channel: "012", plannedRateC: null, plannedRateLabel: "0.2–5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
+  // 平行电池统计演示样例：3 颗同组平行电池 + 1 颗同指纹副本 + 1 颗异常电池 + 1 颗同通道旧快照 + 1 颗 2012 时钟异常死电池
+  { id: 13, key: "循环/AM10-10_0.5C_#1.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 421000, mtimeNs: nsDaysAgo(3), firstSeenAt: isoDaysAgo(8), startTime: localDateTimeDaysAgo(12), digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f01", cacheHint: "memory", programType: "cycling", terminalStatus: "completed", channel: "006", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
+  { id: 14, key: "循环/AM10-10_0.5C_#2.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 422000, mtimeNs: nsDaysAgo(3), firstSeenAt: isoDaysAgo(8), startTime: localDateTimeDaysAgo(12), digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f02", cacheHint: "memory", programType: "cycling", terminalStatus: "completed", channel: "007", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
+  { id: 15, key: "循环/AM10-10_0.5C_#3.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 420500, mtimeNs: nsDaysAgo(3), firstSeenAt: isoDaysAgo(8), startTime: localDateTimeDaysAgo(12), digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f03", cacheHint: "disk", programType: "cycling", terminalStatus: "completed", channel: "008", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
+  { id: 16, key: "循环/AM10-10_0.5C_#1（重复副本）.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 421000, mtimeNs: nsDaysAgo(3), firstSeenAt: isoDaysAgo(8), startTime: localDateTimeDaysAgo(12), digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f01", cacheHint: "memory", programType: "cycling", terminalStatus: "completed", channel: "006", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
+  { id: 17, key: "循环/AM10-10_0.5C_异常短路.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 418000, mtimeNs: nsDaysAgo(3), firstSeenAt: isoDaysAgo(8), startTime: localDateTimeDaysAgo(12), digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f05", cacheHint: "disk", programType: "cycling", terminalStatus: "protected_or_abnormal", channel: "009", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "warning", healthReasons: ["存在异常保护终止事件"] },
+  { id: 18, key: "循环/AM10-10_0.5C_#2.cex.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 118000, mtimeNs: nsDaysAgo(7), firstSeenAt: isoDaysAgo(10), startTime: localDateTimeDaysAgo(12), digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f08", cacheHint: "disk", programType: "cycling", terminalStatus: "user_stopped", channel: "007", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [], totalCyclesOverride: 11 },
+  { id: 19, key: "循环/没容量_AM10-10_0.5C_033_6.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 92000, mtimeNs: nsDaysAgo(5), firstSeenAt: isoDaysAgo(9), startTime: "2012-03-17 09:42:15", digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f09", cacheHint: "disk", programType: "cycling", terminalStatus: "protected_or_abnormal", channel: "033", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", clockSuspicious: true, healthFlag: "dead", healthReasons: ["首圈放电比容量极低（6.4 mAh/g）"], totalCyclesOverride: 6, isDeadDemo: true },
   { id: 5, key: "伏安/CV01.txt", kind: "CV", change: "new", changeKind: "new", introduced: 1, size: 18400, mtimeNs: nsDaysAgo(0.5), firstSeenAt: isoDaysAgo(0.5), startTime: localDateTimeDaysAgo(0.5), digest: "demo-cv-01", cacheHint: "memory" },
   { id: 6, key: "伏安/CV02.txt", kind: "CV", change: "new", changeKind: "updated", introduced: 1, size: 21500, mtimeNs: nsDaysAgo(5), firstSeenAt: isoDaysAgo(5), startTime: localDateTimeDaysAgo(5), digest: "demo-cv-02", cacheHint: "disk" },
   { id: 7, key: "阻抗/B02.txt", kind: "EIS", change: "new", changeKind: "new", introduced: 2, size: 9600, mtimeNs: nsDaysAgo(1), firstSeenAt: isoDaysAgo(1), startTime: localDateTimeDaysAgo(1), digest: "demo-eis-b02", cacheHint: "memory" },
@@ -208,21 +234,31 @@ function buildMockOverviewItem(file: DemoFile, rootPath: string, opts: Partial<O
   }
   if (file.kind === "cex") {
     const isNoDischarge = Boolean(file.hasNoDischarge);
-    const totalCycles = isNoDischarge ? 1 : file.id === 1 ? 100 : file.id === 2 ? 80 : file.id === 10 ? 3 : 60;
+    const isDeadDemo = Boolean(file.isDeadDemo);
+    const isRepDemo = (file.id >= 13 && file.id <= 18);
+    const totalCycles = file.totalCyclesOverride ?? (isNoDischarge ? 1 : file.id === 1 || isRepDemo ? 100 : file.id === 2 ? 80 : file.id === 10 ? 3 : 60);
     const massMg = file.id === 3 ? null : 2;
     const toSq = (q: number | null) => massMg && q != null ? q * 1000 / massMg : null;
     const cycles = Array.from({ length: totalCycles }, (_, i) => {
-      const currentMa = file.id === 1 ? (i < 3 ? 0.04 : 0.4)
+      const currentMa = file.id === 1 || isRepDemo || isDeadDemo ? (i < 3 ? 0.04 : 0.4)
         : file.id === 2 ? 0.2 : i < 1 ? 0.04 : i < 11 ? 0.2 : i < 21 ? 0.4 : 0.2;
-      const qDischarge = isNoDischarge ? 0 : 0.36 - (file.id % 5) * 0.005 - i * 0.00055;
-      const ce = isNoDischarge ? 0 : i === 0 ? 89 : 99.5 - i * 0.003;
+      const repOffset = file.id === 13 || file.id === 16 ? 0
+        : file.id === 14 || file.id === 18 ? 0.012
+          : file.id === 15 ? -0.010
+            : file.id === 17 ? -0.14
+              : 0;
+      const repFade = file.id === 17 ? 0.0014 : file.id === 14 || file.id === 18 ? 0.00048 : file.id === 15 ? 0.00062 : 0.00055;
+      const qDischarge = isNoDischarge ? 0
+        : isDeadDemo ? Math.max(0.0008, 0.0128 - i * 0.0022)
+          : Math.max(0.01, (isRepDemo ? 0.36 + repOffset : 0.36 - (file.id % 5) * 0.005) - i * repFade);
+      const ce = isNoDischarge ? 0 : isDeadDemo ? 12.1 : i === 0 ? (file.id === 17 ? 62 : 89) : 99.5 - i * (file.id === 17 ? 0.04 : 0.003);
       const qCharge = isNoDischarge ? 0.12 : qDischarge * 100 / ce;
       return { cycle: i + 1, currentMa, specificCurrentMaG: toSq(currentMa), ce, qCharge, qDischarge,
-        sqCharge: toSq(qCharge), sqDischarge: toSq(qDischarge), v50: 3.8 - i * 0.001 };
+        sqCharge: toSq(qCharge), sqDischarge: toSq(qDischarge), v50: 3.8 - i * (file.id === 17 ? 0.0035 : 0.001) };
     });
     const limit = opts.activationLimitMaG;
     const above = limit && massMg ? cycles.find((c) => c.specificCurrentMaG! > limit * 1.02) : null;
-    const autoBaseCycle = isNoDischarge ? 1 : limit && massMg ? above?.cycle ?? 1 : file.id === 1 ? 4 : file.id === 2 ? 1 : 2;
+    const autoBaseCycle = isNoDischarge ? 1 : limit && massMg ? above?.cycle ?? 1 : file.id === 1 || isRepDemo ? 4 : file.id === 2 ? 1 : 2;
     const manual = opts.baseCycleOverrides?.[file.key] ?? opts.baseCycle;
     const baseCycle = manual ?? autoBaseCycle;
     if (!Number.isInteger(baseCycle) || baseCycle < 1 || baseCycle > totalCycles) {
@@ -265,7 +301,7 @@ function buildMockOverviewItem(file: DemoFile, rootPath: string, opts: Partial<O
     }
     const programType = file.programType ?? "cycling";
     const summary: CexOverviewSummary = {
-      channel: `00${(file.id % 3) + 1}_${(file.id % 4) + 1}`, barcode: `NCM-A${String(file.id).padStart(2, "0")}`, batch: "B2026-12",
+      channel: file.channel ?? `00${(file.id % 3) + 1}`, barcode: `NCM-A${String(file.id).padStart(2, "0")}`, batch: "B2026-12",
       startTime: file.startTime, endTime: localDateTimeDaysAgo(0),
       massMg, totalCycles, excludeLastCycle: excludeLast, lastCycleExcluded: excludeLast,
       lastCycleMayBeRunning: endCycle === totalCycles && !isNoDischarge, cutoffCycle, cutoffNote,
@@ -285,6 +321,15 @@ function buildMockOverviewItem(file: DemoFile, rootPath: string, opts: Partial<O
       activationCycles,
       programType,
       programTypeLabel: PROGRAM_LABELS[programType],
+      plannedRateC: file.plannedRateC ?? null,
+      plannedRateLabel: file.plannedRateLabel ?? "",
+      plannedVoltageMinV: file.voltageWindow === "2.5–4.7V" ? 2.5 : (file.voltageWindow ? 2.7 : null),
+      plannedVoltageMaxV: file.voltageWindow === "2.5–4.7V" ? 4.7 : (file.voltageWindow ? 4.3 : null),
+      voltageWindow: file.voltageWindow ?? "",
+      measuredVoltageWindow: file.measuredVoltageWindow ?? (file.voltageWindow ? file.voltageWindow : ""),
+      clockSuspicious: file.clockSuspicious ?? false,
+      healthFlag: file.healthFlag ?? (isNoDischarge ? "no_discharge" : isDeadDemo ? "dead" : "ok"),
+      healthReasons: file.healthReasons ?? [],
       baseSqDischarge: isNoDischarge ? null : base.sqDischarge, baseQDischarge: isNoDischarge ? null : base.qDischarge,
       endSqDischarge: end?.sqDischarge ?? null, endQDischarge: end?.qDischarge ?? null,
       retention: formal.length && end && base.qDischarge > 0 ? end.qDischarge / base.qDischarge * 100 : null,
@@ -420,8 +465,374 @@ function buildMockChiDoc(file: DemoFile, path: string) {
 function ok(data: unknown): EngineResponse<unknown> { return { ok: true, data }; }
 function fail(error: string): EngineResponse<unknown> { return { ok: false, error, detail: "" }; }
 
+// ---------- Item 15 平行电池统计 Mock（localStorage: xrd-mock-ec-replicates） ----------
+
+const REP_STORE_KEY = "xrd-mock-ec-replicates";
+
+interface MockReplicateStore {
+  nextGroupId: number;
+  annotationsByDigest: Record<string, CellAnnotation>;
+  groups: CustomReplicateGroup[];
+  groupPrefs: Record<string, GroupPref>;
+}
+
+function defaultMockReplicateStore(): MockReplicateStore {
+  const now = new Date().toISOString();
+  const badDigest = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f05";
+  return {
+    nextGroupId: 1,
+    annotationsByDigest: {
+      [badDigest]: {
+        digest: badDigest,
+        starred: false,
+        starredAt: null,
+        excluded: true,
+        excludeReason: "首圈短路，充进去放不出电",
+        excludedAt: now,
+        restoredAt: null,
+        excludeHistory: [{ action: "exclude", reason: "首圈短路，充进去放不出电", at: now }],
+        note: "浏览器演示预置异常电池",
+        canonicalRelPath: null,
+        lastRelPath: "循环/AM10-10_0.5C_异常短路.cex",
+        lastFileName: "AM10-10_0.5C_异常短路.cex",
+        updatedAt: now,
+      },
+    },
+    groups: [],
+    groupPrefs: {},
+  };
+}
+
+function loadMockRep(): MockReplicateStore {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(REP_STORE_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<MockReplicateStore>;
+      if (parsed && typeof parsed === "object" && parsed.annotationsByDigest && Array.isArray(parsed.groups) && parsed.groupPrefs) {
+        return {
+          nextGroupId: Number(parsed.nextGroupId) || 1,
+          annotationsByDigest: parsed.annotationsByDigest,
+          groups: parsed.groups,
+          groupPrefs: parsed.groupPrefs,
+        };
+      }
+    }
+  } catch { /* ignore */ }
+  return defaultMockReplicateStore();
+}
+
+function saveMockRep(data: MockReplicateStore) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(REP_STORE_KEY, JSON.stringify(data));
+    }
+  } catch { /* ignore */ }
+}
+
+function findDigestGroupId(rep: MockReplicateStore, digest: string): number | null {
+  const g = rep.groups.find((item) => item.memberDigests.includes(digest));
+  return g ? g.id : null;
+}
+
+function handleMockReplicate(cmd: string, payload: Record<string, unknown>): EngineResponse<unknown> | undefined {
+  switch (cmd) {
+    case "ec.replicate_meta_load": {
+      const rep = loadMockRep();
+      const rootId = payload.rootId == null ? null : Number(payload.rootId);
+      const scope = String(payload.scopeKey ?? "");
+      if (rootId != null && (!active || active.root.id !== rootId)) {
+        return fail("跟踪文件夹不存在");
+      }
+      const resolvedByFileId: Record<number, ResolvedCellMeta> = {};
+      if (rootId != null) {
+        for (const file of demo) {
+          if (scope && file.key !== scope && !file.key.startsWith(`${scope}/`)) continue;
+          resolvedByFileId[file.id] = {
+            fileId: file.id,
+            digest: file.digest,
+            matchedDigest: file.digest,
+            matchSource: "digest",
+            annotation: rep.annotationsByDigest[file.digest] ?? null,
+            customGroupId: findDigestGroupId(rep, file.digest),
+          };
+        }
+      }
+      return ok({
+        rootId,
+        rootKey: active?.root.path.toLowerCase() ?? "",
+        annotationsByDigest: rep.annotationsByDigest,
+        resolvedByFileId,
+        groups: rep.groups,
+        groupPrefs: rep.groupPrefs,
+      });
+    }
+    case "ec.replicate_annotate": {
+      const items = Array.isArray(payload.items) ? (payload.items as ReplicateAnnotateItemInput[]) : [];
+      if (items.length > 500) return fail("单批最多 500 条标注");
+      const rep = loadMockRep();
+      const now = new Date().toISOString();
+      const updated: CellAnnotation[] = [];
+      for (const item of items) {
+        const digest = String(item.digest ?? "").trim();
+        if (!digest) return fail("无效的文件指纹");
+        if ((item.excludeReason ?? "").length > 1000 || (item.note ?? "").length > 1000) {
+          return fail("原因或备注过长（最多 1000 字）");
+        }
+        const inheritFrom = typeof item.inheritFromDigest === "string" ? item.inheritFromDigest.trim() : "";
+        const prev = rep.annotationsByDigest[digest];
+        const inheritSrc = !prev && inheritFrom && inheritFrom !== digest
+          ? rep.annotationsByDigest[inheritFrom]
+          : undefined;
+        const next: CellAnnotation = prev
+          ? { ...prev, excludeHistory: [...prev.excludeHistory] }
+          : inheritSrc
+            ? {
+                ...inheritSrc,
+                digest,
+                excludeHistory: [...inheritSrc.excludeHistory],
+                lastRelPath: item.relativePath ?? inheritSrc.lastRelPath,
+                lastFileName: item.fileName ?? inheritSrc.lastFileName,
+                updatedAt: now,
+              }
+            : {
+                digest,
+                starred: false,
+                starredAt: null,
+                excluded: false,
+                excludeReason: "",
+                excludedAt: null,
+                restoredAt: null,
+                excludeHistory: [],
+                note: "",
+                canonicalRelPath: null,
+                lastRelPath: item.relativePath ?? "",
+                lastFileName: item.fileName ?? "",
+                updatedAt: now,
+              };
+        // 若传入 inheritFromDigest 且新指纹尚未归入任何自定义组，则继承原指纹所在自定义组成员关系（不改旧记录）
+        if (inheritFrom && inheritFrom !== digest && findDigestGroupId(rep, digest) == null) {
+          const oldGroupId = findDigestGroupId(rep, inheritFrom);
+          if (oldGroupId != null) {
+            const oldGroup = rep.groups.find((g) => g.id === oldGroupId);
+            if (oldGroup && !oldGroup.memberDigests.includes(digest)) {
+              oldGroup.memberDigests.push(digest);
+              oldGroup.updatedAt = now;
+            }
+          }
+        }
+        if (item.relativePath !== undefined) next.lastRelPath = item.relativePath;
+        if (item.fileName !== undefined) next.lastFileName = item.fileName;
+        if (Object.prototype.hasOwnProperty.call(item, "starred") && typeof item.starred === "boolean") {
+          next.starred = item.starred;
+          next.starredAt = item.starred ? now : null;
+        }
+        if (Object.prototype.hasOwnProperty.call(item, "excluded") && typeof item.excluded === "boolean") {
+          if (item.excluded) {
+            next.excluded = true;
+            next.excludedAt = now;
+            if (Object.prototype.hasOwnProperty.call(item, "excludeReason")) {
+              next.excludeReason = String(item.excludeReason ?? "");
+            }
+            next.excludeHistory.push({ action: "exclude", reason: next.excludeReason, at: now });
+          } else {
+            next.excluded = false;
+            next.restoredAt = now;
+            // 恢复时绝不清空 excludeReason
+            next.excludeHistory.push({ action: "restore", reason: next.excludeReason, at: now });
+          }
+        } else if (Object.prototype.hasOwnProperty.call(item, "excludeReason")) {
+          next.excludeReason = String(item.excludeReason ?? "");
+        }
+        if (Object.prototype.hasOwnProperty.call(item, "note")) {
+          next.note = String(item.note ?? "");
+        }
+        if (Object.prototype.hasOwnProperty.call(item, "canonicalRelPath")) {
+          next.canonicalRelPath = item.canonicalRelPath ?? null;
+        }
+        next.updatedAt = now;
+        rep.annotationsByDigest[digest] = next;
+        updated.push(next);
+      }
+      saveMockRep(rep);
+      return ok({ updated });
+    }
+    case "ec.replicate_group_save": {
+      const rep = loadMockRep();
+      const now = new Date().toISOString();
+      const id = payload.id == null ? null : Number(payload.id);
+      const rawColor = payload.color;
+      if (rawColor != null && rawColor !== "" && !/^#[0-9a-fA-F]{6}$/.test(String(rawColor))) {
+        return fail("颜色格式无效");
+      }
+      const members = Array.isArray(payload.members)
+        ? (payload.members as { digest: string }[]).map((m) => String(m.digest)).filter(Boolean)
+        : null;
+      let group: CustomReplicateGroup | undefined;
+      if (id == null) {
+        const name = String(payload.name ?? "").trim();
+        if (!name || name.length > 80) return fail("配方组名称须为 1–80 个字符");
+        const newId = rep.nextGroupId++;
+        group = {
+          id: newId,
+          uuid: `mock-grp-${newId}-${Date.now()}`,
+          originRootKey: active?.root.path.toLowerCase() ?? "",
+          name,
+          color: rawColor ? String(rawColor) : null,
+          note: String(payload.note ?? ""),
+          sortOrder: rep.groups.length,
+          memberDigests: [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        rep.groups.push(group);
+      } else {
+        group = rep.groups.find((g) => g.id === id);
+        if (!group) return fail("自定义配方组不存在");
+        if (Object.prototype.hasOwnProperty.call(payload, "name")) {
+          const name = String(payload.name ?? "").trim();
+          if (!name || name.length > 80) return fail("配方组名称须为 1–80 个字符");
+          group.name = name;
+        }
+        if (Object.prototype.hasOwnProperty.call(payload, "color")) {
+          group.color = rawColor ? String(rawColor) : null;
+        }
+        if (Object.prototype.hasOwnProperty.call(payload, "note")) {
+          group.note = String(payload.note ?? "");
+        }
+        group.updatedAt = now;
+      }
+      const evictedFromGroups: number[] = [];
+      if (members && members.length) {
+        const memberSet = new Set(members);
+        for (const other of rep.groups) {
+          if (other.id === group.id) continue;
+          const before = other.memberDigests.length;
+          other.memberDigests = other.memberDigests.filter((d) => !memberSet.has(d));
+          if (other.memberDigests.length !== before) evictedFromGroups.push(other.id);
+        }
+        group.memberDigests = [...new Set([...group.memberDigests, ...members])];
+      }
+      saveMockRep(rep);
+      return ok({ group, evictedFromGroups });
+    }
+    case "ec.replicate_group_delete": {
+      const rep = loadMockRep();
+      const id = Number(payload.id);
+      const mode = String(payload.mode ?? "revert");
+      const targetGroupId = payload.targetGroupId == null ? null : Number(payload.targetGroupId);
+      const idx = rep.groups.findIndex((g) => g.id === id);
+      if (idx < 0) return fail("自定义配方组不存在");
+      const src = rep.groups[idx];
+      let movedCount = src.memberDigests.length;
+      if (mode === "merge") {
+        if (targetGroupId == null || targetGroupId === id) return fail("请选择有效的合并目标组");
+        const dst = rep.groups.find((g) => g.id === targetGroupId);
+        if (!dst) return fail("合并目标组不存在");
+        dst.memberDigests = [...new Set([...dst.memberDigests, ...src.memberDigests])];
+        if (!rep.groupPrefs[`custom:${targetGroupId}`]?.repDigest && rep.groupPrefs[`custom:${id}`]?.repDigest) {
+          rep.groupPrefs[`custom:${targetGroupId}`] = {
+            groupKey: `custom:${targetGroupId}`,
+            repDigest: rep.groupPrefs[`custom:${id}`].repDigest,
+            note: rep.groupPrefs[`custom:${targetGroupId}`]?.note ?? "",
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      }
+      rep.groups.splice(idx, 1);
+      delete rep.groupPrefs[`custom:${id}`];
+      saveMockRep(rep);
+      return ok({ deletedId: id, movedCount, targetGroupId: mode === "merge" ? targetGroupId : null });
+    }
+    case "ec.replicate_group_assign": {
+      const rep = loadMockRep();
+      const groupId = payload.groupId == null ? null : Number(payload.groupId);
+      const resetAll = Boolean(payload.resetAll);
+      const pruneEmpty = Boolean(payload.pruneEmptyGroups);
+      const members = Array.isArray(payload.members)
+        ? (payload.members as { digest: string }[]).map((m) => String(m.digest)).filter(Boolean)
+        : [];
+      let affectedDigests: string[] = [];
+      const prunedGroupIds: number[] = [];
+      if (resetAll) {
+        const targetSet = members.length ? new Set(members) : null;
+        for (const g of rep.groups) {
+          if (targetSet) {
+            const removed = g.memberDigests.filter((d) => targetSet.has(d));
+            affectedDigests.push(...removed);
+            g.memberDigests = g.memberDigests.filter((d) => !targetSet.has(d));
+          } else {
+            affectedDigests.push(...g.memberDigests);
+            g.memberDigests = [];
+          }
+        }
+        affectedDigests = [...new Set(affectedDigests)];
+      } else {
+        const memberSet = new Set(members);
+        for (const g of rep.groups) {
+          g.memberDigests = g.memberDigests.filter((d) => !memberSet.has(d));
+        }
+        if (groupId != null) {
+          const dst = rep.groups.find((g) => g.id === groupId);
+          if (!dst) return fail("自定义配方组不存在");
+          dst.memberDigests = [...new Set([...dst.memberDigests, ...members])];
+        }
+        affectedDigests = [...memberSet];
+      }
+      if (pruneEmpty) {
+        rep.groups = rep.groups.filter((g) => {
+          if (g.memberDigests.length === 0) {
+            prunedGroupIds.push(g.id);
+            delete rep.groupPrefs[`custom:${g.id}`];
+            return false;
+          }
+          return true;
+        });
+      }
+      saveMockRep(rep);
+      return ok({ affectedDigests, prunedGroupIds });
+    }
+    case "ec.replicate_group_rep": {
+      const rep = loadMockRep();
+      const groupKey = String(payload.groupKey ?? "").trim();
+      if (!groupKey) return fail("组标识不能为空");
+      const now = new Date().toISOString();
+      const prev = rep.groupPrefs[groupKey];
+      const pref: GroupPref = {
+        groupKey,
+        repDigest: Object.prototype.hasOwnProperty.call(payload, "repDigest")
+          ? (payload.repDigest ? String(payload.repDigest) : null)
+          : (prev?.repDigest ?? null),
+        note: Object.prototype.hasOwnProperty.call(payload, "note")
+          ? String(payload.note ?? "")
+          : (prev?.note ?? ""),
+        updatedAt: now,
+      };
+      rep.groupPrefs[groupKey] = pref;
+      saveMockRep(rep);
+      return ok({ pref });
+    }
+    case "ec.replicate_export": {
+      const fmt = String(payload.format ?? "xlsx").toLowerCase();
+      if (fmt !== "xlsx" && fmt !== "csv") return fail("仅支持导出 xlsx 或 csv 格式");
+      const summarySheet = payload.summarySheet as { rows?: unknown[] } | undefined;
+      const detailSheet = payload.detailSheet as { rows?: unknown[] } | undefined;
+      const path = String(payload.path || `平行电池统计报告.${fmt}`);
+      const extraPaths = fmt === "csv" ? [path.replace(/\.csv$/i, "_明细与淘汰清单.csv")] : [];
+      return ok({
+        path,
+        extraPaths,
+        summaryRows: Array.isArray(summarySheet?.rows) ? summarySheet.rows.length : 0,
+        detailRows: Array.isArray(detailSheet?.rows) ? detailSheet.rows.length : 0,
+      });
+    }
+  }
+  return undefined;
+}
+
 /** A small synthetic tree for the browser preview. Desktop always uses the Python engine. */
 export function mockEcFolder(cmd: string, payload: Record<string, unknown>): EngineResponse<unknown> | undefined {
+  const repRes = handleMockReplicate(cmd, payload);
+  if (repRes) return repRes;
   switch (cmd) {
     case "ec.watch_state": return ok(state());
     case "ec.watch_select": {

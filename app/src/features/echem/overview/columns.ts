@@ -224,6 +224,18 @@ export const CEX_STATIC_COLUMNS: OverviewColumnDef[] = [
   textCol("startTime", "基础信息", "开始时间", false, (r) => isCexSummary(r) ? r.summary.startTime : null, 138),
   textCol("endTime", "基础信息", "结束时间", false, (r) => isCexSummary(r) ? r.summary.endTime : null, 138),
   textCol("programTypeLabel", "基础信息", "测试类型", false, (r) => isCexSummary(r) ? (r.summary.programTypeLabel ?? null) : null, 88),
+  textCol("plannedRateLabel", "基础信息", "程序设定倍率", false, (r) => isCexSummary(r) ? (r.summary.plannedRateLabel || null) : null, 98),
+  textCol("voltageWindow", "基础信息", "电压窗口", false, (r) => isCexSummary(r) ? (r.summary.voltageWindow || null) : null, 92),
+  textCol("measuredVoltageWindow", "基础信息", "实测电压范围", false, (r) => isCexSummary(r) ? (r.summary.measuredVoltageWindow || null) : null, 102),
+  textCol("healthFlag", "基础信息", "健康状态", false, (r) => {
+    if (!isCexSummary(r)) return null;
+    const hf = r.summary.healthFlag;
+    if (hf === "no_discharge") return "未放电";
+    if (hf === "dead") return "疑为废电池";
+    if (hf === "warning") return "需复核";
+    if (hf === "ok") return "正常";
+    return null;
+  }, 88),
   textCol("plannedSummary", "基础信息", "计划程序", false, (r) => isCexSummary(r) ? (r.summary.plannedSummary || null) : null, 180),
   textCol("warnings", "基础信息", "警告", false, (r) => (
     isCexSummary(r) && r.summary.warnings.length ? r.summary.warnings.join("；") : null

@@ -1,0 +1,1437 @@
+/** 总样品库 Zustand Store：档案 CRUD、跨方案对照、收件箱分拣、快捷样品槽、吸铁石模式与多步撤销。 */
+
+import { create } from "zustand";
+import {
+  hubBatchCreateAndLink,
+  hubCreateAndLink,
+  hubEcLinkByFiles,
+  hubInboxIgnoreByFiles,
+  hubUndoBatch,
+  hubEcLink,
+  hubEcUnlink,
+  hubEcUpdate,
+  hubInboxIgnore,
+  hubInboxLoad,
+  hubInboxRestore,
+  hubLoad,
+  hubRefSet,
+  hubSampleDelete,
+  hubSampleMove,
+  hubSampleSave,
+  hubSchemeDelete,
+  hubSchemeReorder,
+  hubSchemeSave,
+  hubUnlinkedCount,
+  hubXrdLink,
+  hubXrdUnlink,
+  hubXrdUpdate,
+} from "../../services/hubApi";
+import { useEcFolderWatchStore } from "../echem/folderWatch";
+import { useSelectionStore, useUiStore } from "../../stores";
+import type {
+  HubBatchCreateGroupInput,
+  HubBatchCreateResult,
+  HubCreateAndLinkInput,
+  HubCreateAndLinkResult,
+  HubIgnoreByFilesInput,
+  HubIgnoreByFilesResult,
+  HubInboxFilter,
+  HubInboxFilterByView,
+  HubLinkByFilesInput,
+  HubLinkByFilesResult,
+  HubUndoBatchResult,
+  HubUndoEntry,
+  HubUndoOp,
+  HubEcLink,
+  HubEcLinkInput,
+  HubEcRole,
+  HubIgnoreReasonCode,
+  HubInboxEcItem,
+  HubInboxIgnore,
+  HubInboxIgnoreInput,
+  HubInboxPayload,
+  HubInboxPool,
+  HubInboxState,
+  HubSample,
+  HubScheme,
+  HubSchemeSampleRef,
+  HubUnlinkedCountPayload,
+  HubViewTab,
+  HubXrdLink,
+  HubXrdRole,
+  HubXrdTag,
+} from "../../types/hub";
+import { HUB_COPY } from "./copy";
+
+export const HUB_DRAG_MIME = "application/x-rusalka-hub";
+export const MAX_TRAY_SLOTS = 9;
+export const DEFAULT_TRAY_SLOTS = 3;
+const UNDO_TTL_MS = 5000;
+
+export interface BoundTraySlot {
+  slotIndex: number;
+  keyNumber: number;
+  sampleId: number;
+  sample: HubSample;
+}
+
+/** 保留原始 1–9 快捷键号（slotIndex 0..8 -> keyNumber 1..9），过滤空槽与失效 sampleId，绝不重新挤压编号。 */
+export function getBoundTraySlots(
+  traySlots: Array<number | null>,
+  samples: HubSample[],
+): BoundTraySlot[] {
+  const byId = new Map(samples.map((s) => [s.id, s]));
+  const bound: BoundTraySlot[] = [];
+  for (let i = 0; i < Math.min(traySlots.length, MAX_TRAY_SLOTS); i++) {
+    const sampleId = traySlots[i];
+    if (sampleId == null) continue;
+    const sample = byId.get(sampleId);
+    if (!sample) continue;
+    bound.push({
+      slotIndex: i,
+      keyNumber: i + 1,
+      sampleId,
+      sample,
+    });
+  }
+  return bound;
+}
+
+export interface HubDockFeedback {
+  id: number;
+  tone: "success" | "warn" | "error";
+  text: string;
+  undoEntryId?: string | null;
+}
+
+export interface HubDragData {
+  pool: HubInboxPool;
+  itemKeys: string[];
+}
+
+export function serializeHubDrag(data: HubDragData): string {
+  return JSON.stringify(data);
+}
+
+export function parseHubDrag(raw: string | null | undefined): HubDragData | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<HubDragData>;
+    if (
+      (parsed.pool === "ec" || parsed.pool === "xrd") &&
+      Array.isArray(parsed.itemKeys) &&
+      parsed.itemKeys.every((k) => typeof k === "string")
+    ) {
+      return { pool: parsed.pool, itemKeys: parsed.itemKeys };
+    }
+  } catch {
+    /* ignore invalid drag data */
+  }
+  return null;
+}
+
+export type InboxShortcutAction =
+  | { type: "stamp"; slotIndex: number }
+  | { type: "ignore" }
+  | { type: "toggle_expand" }
+  | { type: "exit_magnet" }
+  | null;
+
+/** 纯函数：根据按键与当前焦点元素判断是否触发收件箱快捷键。 */
+export function resolveInboxShortcut(
+  key: string,
+  tagName?: string | null,
+  modifiers?: { ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean },
+): InboxShortcutAction {
+  if (modifiers?.ctrlKey || modifiers?.metaKey || modifiers?.altKey) return null;
+  const tag = (tagName ?? "").toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") {
+    return key === "Escape" ? { type: "exit_magnet" } : null;
+  }
+  if (key === "Escape") return { type: "exit_magnet" };
+  if (/^[1-9]$/.test(key)) return { type: "stamp", slotIndex: Number(key) - 1 };
+  if (key === "i" || key === "I") return { type: "ignore" };
+  if (key === " " || key === "Spacebar") return { type: "toggle_expand" };
+  return null;
+}
+
+export type { HubUndoEntry, HubUndoOp } from "../../types/hub";
+
+/** Local inbox callers may supply visible keys instead of reconstructing IPC items. */
+export type InboxCreateInput = HubCreateAndLinkInput & { itemKeys?: string[] };
+export type InboxBatchGroupInput = HubBatchCreateGroupInput & { itemKeys?: string[] };
+
+export interface HubState {
+  rootId: number | null;
+  rootKey: string;
+  inboxScopeKey: string;
+  schemes: HubScheme[];
+  samples: HubSample[];
+  refs: HubSchemeSampleRef[];
+  xrdLinks: HubXrdLink[];
+  ecLinks: HubEcLink[];
+  ignores: HubInboxIgnore[];
+  xrdTagsByDatasetId: Record<number, HubXrdTag[]>;
+  unlinkedCount: HubUnlinkedCountPayload;
+
+  loaded: boolean;
+  loading: boolean;
+  error: string | null;
+
+  viewTab: HubViewTab;
+  selectedSchemeId: number | null;
+  selectedSampleId: number | null;
+
+  inbox: HubInboxPayload | null;
+  inboxLoading: boolean;
+  inboxError: string | null;
+  inboxPool: HubInboxPool;
+  inboxState: HubInboxState;
+  inboxViewMode: "cluster" | "file";
+  selectedItemKeys: string[];
+  selectionAnchorKey: string | null;
+  drawerClusterKey: string | null;
+  inboxTargetSampleId: number | null;
+  inboxFilterByView: HubInboxFilterByView;
+  submitting: boolean;
+  inboxSearch: string;
+  inboxOnlyConflict: boolean;
+  inboxOnlyValid: boolean;
+
+  focusedClusterKey: string | null;
+  focusedItemKey: string | null;
+  expandedClusterKeys: string[];
+
+  traySlots: (number | null)[];
+  traySlotsCustomized: boolean;
+  magnetSampleId: number | null;
+
+  dockFeedback: HubDockFeedback | null;
+  _dockFeedbackTimer: number | null;
+
+  undoStack: HubUndoEntry[];
+  undoBanner: HubUndoEntry | null;
+  _undoTimer: number | null;
+
+  // Data loading
+  loadHub: (rootId?: number | null) => Promise<void>;
+  loadInbox: (rootId?: number | null, scopeKey?: string) => Promise<void>;
+  refreshUnlinkedCount: (rootId?: number | null, scopeKey?: string) => Promise<void>;
+  syncAfterMutation: (opts?: { reloadInbox?: boolean }) => Promise<void>;
+  refreshAfterXrdMutation: () => Promise<void>;
+  setWatchRoot: (rootId: number | null, opts?: { reload?: boolean }) => void;
+  clearInboxScope: () => void;
+
+  // Navigation
+  setViewTab: (tab: HubViewTab) => void;
+  openInbox: (
+    pool?: HubInboxPool,
+    state?: HubInboxState,
+    opts?: { rootId?: number | null; scopeKey?: string; targetSampleId?: number | null },
+  ) => void;
+  openSample: (sampleId: number) => void;
+  selectScheme: (schemeId: number | null) => void;
+  selectSample: (sampleId: number | null) => void;
+
+  // Inbox controls
+  setInboxViewMode: (mode: "cluster" | "file") => void;
+  setDrawerClusterKey: (key: string | null) => void;
+  setInboxTargetSampleId: (id: number | null) => void;
+  toggleSelectItemKeys: (keys: string[], anchorKey?: string | null) => void;
+  selectRangeItemKeys: (orderedKeys: string[], targetKey: string) => void;
+  setSelectedItemKeys: (keys: string[], anchorKey?: string | null) => void;
+  selectAllVisible: (visibleKeys: string[]) => void;
+  invertVisibleSelection: (visibleKeys: string[]) => void;
+  clearSelection: () => void;
+  reconcileSelection: (visibleKeys: string[]) => number;
+  assignItemKeysToSample: (itemKeys: string[], sampleId: number) => Promise<boolean>;
+  ignoreExplicitItemKeys: (itemKeys: string[], reason?: string) => Promise<number>;
+  createAndLinkItems: (input: InboxCreateInput) => Promise<HubCreateAndLinkResult | null>;
+  batchCreateAndLinkGroups: (groups: InboxBatchGroupInput[]) => Promise<HubBatchCreateResult | null>;
+  linkEcByFileIds: (input: HubLinkByFilesInput) => Promise<HubLinkByFilesResult | null>;
+  ignoreEcByFileIds: (input: HubIgnoreByFilesInput) => Promise<HubIgnoreByFilesResult | null>;
+  linkXrdBatch: (datasetIds: number[], sampleId: number, role?: HubXrdRole) => Promise<boolean>;
+  setInboxPool: (pool: HubInboxPool) => void;
+  setInboxState: (state: HubInboxState) => void;
+  setInboxSearch: (q: string) => number;
+  setInboxOnlyConflict: (v: boolean) => number;
+  setInboxOnlyValid: (v: boolean) => number;
+  setFocus: (opts: { clusterKey?: string | null; itemKey?: string | null }) => void;
+  toggleClusterExpanded: (clusterKey: string) => void;
+  advanceFocus: () => void;
+
+  // Tray & magnet
+  setSlotSample: (index: number, sampleId: number | null) => void;
+  setTraySlot: (index: number, sampleId: number | null) => void;
+  addTraySlot: () => void;
+  removeTraySlot: (index: number) => void;
+  toggleMagnet: (sampleId: number) => void;
+  exitMagnet: () => void;
+
+  // Dock feedback (inline completion island)
+  setDockFeedback: (feedback: Omit<HubDockFeedback, "id"> & { id?: number }, ttlMs?: number) => number;
+  clearDockFeedback: () => void;
+  dismissDockFeedback: () => void;
+
+  // Undo
+  pushUndo: (entry: HubUndoEntry) => void;
+  undoEntry: (entryId: string) => Promise<HubUndoBatchResult | null>;
+  undoLatest: () => Promise<HubUndoBatchResult | null>;
+  dismissUndo: () => void;
+  undoLastAction: () => Promise<void>;
+
+  // Scheme CRUD
+  saveScheme: (params: { id?: number | null; name: string; color?: string | null; note?: string }) => Promise<HubScheme | null>;
+  deleteScheme: (id: number) => Promise<boolean>;
+  reorderSchemes: (schemeIds: number[]) => Promise<boolean>;
+
+  // Sample CRUD
+  saveSample: (params: {
+    id?: number | null;
+    schemeId: number;
+    name: string;
+    formula?: string;
+    processNote?: string;
+    color?: string | null;
+  }) => Promise<HubSample | null>;
+  deleteSample: (id: number) => Promise<boolean>;
+  moveSample: (id: number, targetSchemeId: number) => Promise<boolean>;
+
+  // Cross-scheme refs
+  setRef: (params: { schemeId: number; sampleId: number; active: boolean; refLabel?: string }) => Promise<boolean>;
+
+  // XRD links
+  linkXrd: (params: {
+    sampleId: number;
+    datasetIds: number[];
+    role?: HubXrdRole;
+    setPrimary?: boolean;
+    withUndo?: boolean;
+  }) => Promise<boolean>;
+  updateXrdLink: (params: { id: number; role?: HubXrdRole; isPrimary?: boolean; note?: string }) => Promise<boolean>;
+  unlinkXrd: (sampleId: number, datasetId: number) => Promise<boolean>;
+
+  // EC links
+  linkEcByKeys: (sampleId: number, itemKeys: string[], withUndo?: boolean) => Promise<boolean>;
+  updateEcLink: (params: { digest: string; role?: HubEcRole; isPrimary?: boolean; note?: string }) => Promise<boolean>;
+  unlinkEc: (digest: string) => Promise<boolean>;
+
+  // Inbox ignore/restore
+  ignoreByKeys: (itemKeys: string[], reasonCode?: HubIgnoreReasonCode, reason?: string, withUndo?: boolean) => Promise<number>;
+  restoreByKeys: (itemKeys: string[]) => Promise<number>;
+  assignFocusedToSlot: (slotIndex: number) => Promise<boolean>;
+  ignoreFocused: () => Promise<number>;
+}
+
+const DEFAULT_UNLINKED: HubUnlinkedCountPayload = {
+  rootId: null,
+  rootPath: "",
+  physicalPendingEcCount: 0,
+  shaDupSkippedCount: 0,
+  totalPendingEcCount: 0,
+  noDischargePendingCount: 0,
+  deadPendingCount: 0,
+  snapshotDupPendingCount: 0,
+  snapshotDupAllPendingCount: 0,
+  strictValidPendingEcCount: 0,
+  validPendingEcCount: 0,
+  pendingXrdCount: 0,
+  ignoredEcCount: 0,
+};
+
+let hubLoadReqId = 0;
+let inboxLoadReqId = 0;
+let unlinkedCountReqId = 0;
+let openInboxGen = 0;
+
+function isInvalidRootError(error: string | null | undefined): boolean {
+  if (!error) return false;
+  return error.includes("跟踪文件夹不存在");
+}
+
+function readFolderWatchRootId(): number | null {
+  try {
+    return useEcFolderWatchStore.getState().root?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function notify(kind: "success" | "error", text: string) {
+  try {
+    useUiStore.getState().showToast(kind, text);
+  } catch {
+    /* headless unit test fallback */
+  }
+}
+
+function bumpRevision() {
+  try {
+    useSelectionStore.getState().bumpHubRevision();
+  } catch {
+    /* headless unit test fallback */
+  }
+}
+
+function scheduleTimer(fn: () => void, ms: number): number | null {
+  if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
+    return window.setTimeout(fn, ms);
+  }
+  return null;
+}
+
+function clearTimer(id: number | null) {
+  if (id != null && typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+    window.clearTimeout(id);
+  }
+}
+
+function initDefaultTraySlots(
+  existing: (number | null)[],
+  samples: HubSample[],
+  customized: boolean,
+): (number | null)[] {
+  const validIds = new Set(samples.map((s) => s.id));
+  const cleaned = existing.map((id) => (id != null && validIds.has(id) ? id : null));
+  if (customized || cleaned.some((id) => id != null)) return cleaned;
+  const next = cleaned.length >= DEFAULT_TRAY_SLOTS ? [...cleaned] : Array<number | null>(DEFAULT_TRAY_SLOTS).fill(null);
+  for (let i = 0; i < Math.min(next.length, samples.length); i++) {
+    next[i] = samples[i].id;
+  }
+  return next;
+}
+
+function ecItemToLinkInput(item: HubInboxEcItem): HubEcLinkInput {
+  return {
+    digest: item.digest,
+    kind: item.kind,
+    role: "auto",
+    relativePath: item.relativePath,
+    fileName: item.fileName,
+    size: item.size,
+    mtimeNs: item.mtimeNs,
+    summary: item.summary ?? undefined,
+  };
+}
+
+const emptyFilter: HubInboxFilter = { search: "", onlyConflict: false, onlyValid: false };
+const resetSelection = () => ({
+  selectedItemKeys: [] as string[], selectionAnchorKey: null, drawerClusterKey: null,
+  focusedClusterKey: null, focusedItemKey: null,
+});
+
+function viewFilter(s: HubState, pool: HubInboxPool, state: HubInboxState, patch?: Partial<HubInboxFilter>) {
+  const key = `${pool}:${state}` as const;
+  const filter = { ...(s.inboxFilterByView[key] ?? emptyFilter), ...patch };
+  if (pool !== "ec" || state !== "pending") filter.onlyValid = filter.onlyConflict = false;
+  return {
+    inboxPool: pool, inboxState: state, inboxFilterByView: { ...s.inboxFilterByView, [key]: filter },
+    inboxSearch: filter.search, inboxOnlyValid: filter.onlyValid, inboxOnlyConflict: filter.onlyConflict,
+    ...(patch ? {} : resetSelection()),
+  };
+}
+
+/** Never expand a submitted key back into its cluster. */
+export function visibleInboxItemKeys(s: HubState): string[] {
+  const { inbox, inboxState, inboxPool } = s;
+  if (!inbox) return [];
+  const q = s.inboxSearch.trim().toLowerCase();
+  const matches = (...parts: string[]) => !q || parts.some((part) => part.toLowerCase().includes(q));
+  if (inboxPool === "xrd") {
+    return inbox.xrdItems.filter((i) => i.state === inboxState && matches(i.name, i.legacyProjectName, i.legacySampleName))
+      .map((i) => i.itemKey);
+  }
+  const clusters = new Map(inbox.ecClusters.map((c) => [c.clusterKey, c]));
+  return inbox.ecItems.filter((i) => {
+    if (i.state !== inboxState) return false;
+    const cluster = clusters.get(i.clusterKey);
+    if (s.inboxOnlyConflict && !cluster?.hasConflictHint) return false;
+    const health = i.summary?.healthFlag;
+    if (s.inboxOnlyValid && (health === "dead" || health === "no_discharge" || i.snapshotRole === "duplicate")) return false;
+    return matches(i.fileName, i.relativePath, i.summary?.channel ?? "", cluster?.title ?? "");
+  }).map((i) => i.itemKey);
+}
+
+function explicitKeys(s: HubState, keys: string[]) {
+  const visible = new Set(visibleInboxItemKeys(s));
+  return [...new Set(keys)].filter((k) => visible.has(k));
+}
+
+function creationParams<T extends InboxCreateInput>(s: HubState, input: T) {
+  const { itemKeys, ...params } = input;
+  if (itemKeys === undefined) return params;
+  const keys = new Set(input.pool === s.inboxPool ? explicitKeys(s, itemKeys) : []);
+  // If the selection became invisible, submit an empty list so the group fails
+  // without falling back to unrelated IDs or creating a blank sample.
+  if (input.pool === "xrd") {
+    params.datasetIds = [...keys].map((k) => Number(k.slice(4)));
+  } else {
+    delete params.fileIds;
+    params.items = (s.inbox?.ecItems ?? []).filter((i) => keys.has(i.itemKey)).map(ecItemToLinkInput);
+  }
+  return params;
+}
+
+let undoSequence = 0;
+let dockFeedbackSequence = 0;
+
+export const useHubStore = create<HubState>((set, get) => {
+  async function submit<T>(fallback: T, work: () => Promise<T>): Promise<T> {
+    if (get().submitting) return fallback;
+    set({ submitting: true });
+    try {
+      return await work();
+    } finally {
+      set({ submitting: false });
+    }
+  }
+
+  function record(
+    message: string,
+    count: number,
+    undoOps: HubUndoOp[],
+    rootId = get().rootId,
+    opts?: {
+      feedbackTone?: HubDockFeedback["tone"];
+      feedbackText?: string;
+      emitDockFeedback?: boolean;
+    },
+  ): HubUndoEntry | null {
+    if (!undoOps.length) return null;
+    const timestamp = Date.now();
+    const entry: HubUndoEntry = {
+      id: `${timestamp}-${++undoSequence}`,
+      timestamp,
+      message,
+      count,
+      rootId,
+      undoOps,
+    };
+    get().pushUndo(entry);
+    if (opts?.emitDockFeedback !== false) {
+      get().setDockFeedback({
+        tone: opts?.feedbackTone ?? "success",
+        text: opts?.feedbackText ?? message,
+        undoEntryId: entry.id,
+      });
+    }
+    return entry;
+  }
+
+  function sampleName(id: number) {
+    return get().samples.find((s) => s.id === id)?.name ?? "";
+  }
+
+  function updateFilter(patch: Partial<HubInboxFilter>) {
+    set((s) => viewFilter(s, s.inboxPool, s.inboxState, patch));
+    if (!get().selectedItemKeys.length && get().selectionAnchorKey == null) return 0;
+    return get().reconcileSelection(visibleInboxItemKeys(get()));
+  }
+
+  const currentRoot = () => get().rootId ?? readFolderWatchRootId();
+
+  return {
+  rootId: null,
+  rootKey: "",
+  inboxScopeKey: "",
+  schemes: [],
+  samples: [],
+  refs: [],
+  xrdLinks: [],
+  ecLinks: [],
+  ignores: [],
+  xrdTagsByDatasetId: {},
+  unlinkedCount: DEFAULT_UNLINKED,
+
+  loaded: false,
+  loading: false,
+  error: null,
+
+  viewTab: "archive",
+  selectedSchemeId: null,
+  selectedSampleId: null,
+
+  inbox: null,
+  inboxLoading: false,
+  inboxError: null,
+  inboxPool: "ec",
+  inboxViewMode: "cluster",
+  inboxFilterByView: {},
+  selectedItemKeys: [],
+  selectionAnchorKey: null,
+  drawerClusterKey: null,
+  inboxTargetSampleId: null,
+  submitting: false,
+  undoStack: [],
+  inboxState: "pending",
+  inboxSearch: "",
+  inboxOnlyConflict: false,
+  inboxOnlyValid: false,
+
+  focusedClusterKey: null,
+  focusedItemKey: null,
+  expandedClusterKeys: [],
+
+  traySlots: Array<number | null>(DEFAULT_TRAY_SLOTS).fill(null),
+  traySlotsCustomized: false,
+  magnetSampleId: null,
+
+  dockFeedback: null,
+  _dockFeedbackTimer: null,
+
+  undoBanner: null,
+  _undoTimer: null,
+
+  loadHub: async (rootIdArg) => {
+    const reqId = ++hubLoadReqId;
+    const rootId =
+      rootIdArg !== undefined ? rootIdArg : (get().rootId ?? readFolderWatchRootId());
+    set({ loading: true, error: null });
+    const res = await hubLoad({ rootId });
+    if (reqId !== hubLoadReqId) return;
+    if (!res.ok) {
+      if (isInvalidRootError(res.error)) {
+        inboxLoadReqId++;
+        unlinkedCountReqId++;
+        openInboxGen++;
+        set({
+          rootId: null,
+          rootKey: "",
+          inboxScopeKey: "",
+          inbox: null,
+          inboxLoading: false,
+          ...resetSelection(),
+          expandedClusterKeys: [],
+          unlinkedCount: DEFAULT_UNLINKED,
+          loading: false,
+          error: res.error,
+        });
+        return;
+      }
+      set({ loading: false, error: res.error });
+      return;
+    }
+    const data = res.data;
+    const resolvedRootId = data.rootId ?? null;
+    const lostRoot = rootId != null && resolvedRootId == null;
+    if (lostRoot) {
+      inboxLoadReqId++;
+      unlinkedCountReqId++;
+      openInboxGen++;
+    }
+    const prevScheme = get().selectedSchemeId;
+    const prevSample = get().selectedSampleId;
+    const schemeStillThere = prevScheme != null && data.schemes.some((s) => s.id === prevScheme);
+    const sampleStillThere = prevSample != null && data.samples.some((s) => s.id === prevSample);
+    const selectedSchemeId = schemeStillThere ? prevScheme : (data.schemes[0]?.id ?? null);
+    const selectedSampleId = sampleStillThere
+      ? prevSample
+      : (data.samples.find((s) => s.schemeId === selectedSchemeId)?.id ?? data.samples[0]?.id ?? null);
+    const traySlots = initDefaultTraySlots(get().traySlots, data.samples, get().traySlotsCustomized);
+    const magnetSampleId =
+      get().magnetSampleId != null && data.samples.some((s) => s.id === get().magnetSampleId)
+        ? get().magnetSampleId
+        : null;
+
+    set({
+      rootId: resolvedRootId,
+      rootKey: data.rootKey,
+      ...(lostRoot
+        ? {
+            inboxScopeKey: "",
+            inbox: null,
+            inboxLoading: false,
+            ...resetSelection(),
+            expandedClusterKeys: [],
+            unlinkedCount: DEFAULT_UNLINKED,
+          }
+        : {}),
+      schemes: data.schemes,
+      samples: data.samples,
+      refs: data.refs,
+      xrdLinks: data.xrdLinks,
+      ecLinks: data.ecLinks,
+      ignores: data.ignores,
+      xrdTagsByDatasetId: data.xrdTagsByDatasetId,
+      selectedSchemeId,
+      selectedSampleId,
+      traySlots,
+      magnetSampleId,
+      inboxTargetSampleId: data.samples.some((s) => s.id === get().inboxTargetSampleId) ? get().inboxTargetSampleId : null,
+      loaded: true,
+      loading: false,
+      error: null,
+    });
+    if (reqId !== hubLoadReqId) return;
+    await get().refreshUnlinkedCount(resolvedRootId, lostRoot ? "" : get().inboxScopeKey);
+  },
+
+  loadInbox: async (rootIdArg, scopeKeyArg) => {
+    const reqId = ++inboxLoadReqId;
+    const rootId =
+      rootIdArg !== undefined ? rootIdArg : (get().rootId ?? readFolderWatchRootId());
+    const scopeKey = scopeKeyArg === undefined ? get().inboxScopeKey : scopeKeyArg;
+    set({ inboxLoading: true, inboxError: null, error: null });
+    const res = await hubInboxLoad({ rootId, scopeKey });
+    if (reqId !== inboxLoadReqId) return;
+    if (!res.ok) {
+      if (isInvalidRootError(res.error)) {
+        hubLoadReqId++;
+        unlinkedCountReqId++;
+        openInboxGen++;
+        set({
+          rootId: null,
+          rootKey: "",
+          inboxScopeKey: "",
+          inbox: null,
+          loading: false,
+          inboxLoading: false,
+          inboxError: res.error,
+          ...resetSelection(),
+          expandedClusterKeys: [],
+          unlinkedCount: DEFAULT_UNLINKED,
+        });
+      } else {
+        set({ inboxLoading: false, inboxError: res.error });
+      }
+      notify("error", res.error);
+      return;
+    }
+    const inbox = res.data;
+    const resolvedRootId = inbox.rootId ?? null;
+    const lostRoot = rootId != null && resolvedRootId == null;
+    const visible = new Set(visibleInboxItemKeys({ ...get(), inbox }));
+    const { focusedClusterKey, focusedItemKey, drawerClusterKey } = get();
+    const hasCluster = (key: string | null) => inbox.ecClusters.some((c) =>
+      c.clusterKey === key && c.itemKeys.some((k) => visible.has(k)));
+
+    set({
+      rootId: resolvedRootId,
+      ...(lostRoot ? { rootKey: "", inboxScopeKey: "", expandedClusterKeys: [] } : {}),
+      inbox,
+      inboxLoading: false,
+      inboxError: null,
+      focusedClusterKey: hasCluster(focusedClusterKey) ? focusedClusterKey : null,
+      drawerClusterKey: hasCluster(drawerClusterKey) ? drawerClusterKey : null,
+      focusedItemKey: focusedItemKey && visible.has(focusedItemKey) ? focusedItemKey : null,
+      unlinkedCount: {
+        rootId: resolvedRootId,
+        rootPath: inbox.rootPath,
+        physicalPendingEcCount: inbox.counts.ecPhysicalPending,
+        shaDupSkippedCount: inbox.counts.ecShaDupSkipped,
+        totalPendingEcCount: inbox.counts.ecPending,
+        noDischargePendingCount: inbox.counts.ecNoDischargePending,
+        deadPendingCount: inbox.counts.ecDeadPending,
+        snapshotDupPendingCount: inbox.counts.ecSnapshotDupPending,
+        snapshotDupAllPendingCount: inbox.counts.ecSnapshotDupAllPending,
+        strictValidPendingEcCount: inbox.counts.ecValidPending,
+        validPendingEcCount: inbox.counts.ecValidPending,
+        pendingXrdCount: inbox.counts.xrdPending,
+        ignoredEcCount: inbox.counts.ecIgnored,
+      },
+    });
+    get().reconcileSelection([...visible]);
+  },
+
+  refreshUnlinkedCount: async (rootIdArg, scopeKeyArg) => {
+    const reqId = ++unlinkedCountReqId;
+    const rootId =
+      rootIdArg !== undefined ? rootIdArg : (get().rootId ?? readFolderWatchRootId());
+    const scopeKey = scopeKeyArg === undefined ? get().inboxScopeKey : scopeKeyArg;
+    const res = await hubUnlinkedCount({ rootId, scopeKey });
+    if (reqId !== unlinkedCountReqId) return;
+    if (!res.ok) {
+      if (isInvalidRootError(res.error)) {
+        hubLoadReqId++;
+        inboxLoadReqId++;
+        openInboxGen++;
+        set({
+          rootId: null,
+          rootKey: "",
+          inboxScopeKey: "",
+          inbox: null,
+          loading: false,
+          inboxLoading: false,
+          ...resetSelection(),
+          expandedClusterKeys: [],
+          unlinkedCount: DEFAULT_UNLINKED,
+        });
+      }
+      return;
+    }
+    const nextRootId = res.data.rootId ?? null;
+    const lostRoot = rootId != null && nextRootId == null;
+    set({
+      ...(lostRoot
+        ? {
+            rootId: null,
+            rootKey: "",
+            inboxScopeKey: "",
+            inbox: null,
+            inboxLoading: false,
+            ...resetSelection(),
+            expandedClusterKeys: [],
+          }
+        : nextRootId !== get().rootId
+          ? { rootId: nextRootId }
+          : {}),
+      unlinkedCount: res.data,
+    });
+  },
+
+  syncAfterMutation: async (opts) => {
+    bumpRevision();
+    const effectiveRootId = get().rootId ?? readFolderWatchRootId();
+    await get().loadHub(effectiveRootId);
+    if (opts?.reloadInbox || get().viewTab === "inbox" || get().inbox != null) {
+      await get().loadInbox(get().rootId ?? effectiveRootId, get().inboxScopeKey);
+    }
+  },
+
+  refreshAfterXrdMutation: async () => {
+    bumpRevision();
+    const effectiveRootId = get().rootId ?? readFolderWatchRootId();
+    await get().loadHub(effectiveRootId);
+    if (get().viewTab === "inbox" || get().inbox != null) {
+      await get().loadInbox(get().rootId ?? effectiveRootId, get().inboxScopeKey);
+    }
+  },
+
+  setWatchRoot: (nextRootId, opts) => {
+    const prevRootId = get().rootId;
+    const changed = prevRootId !== nextRootId;
+    const hadInboxVisible = get().viewTab === "inbox" || get().inbox != null;
+    if (changed) {
+      hubLoadReqId++;
+      inboxLoadReqId++;
+      unlinkedCountReqId++;
+      openInboxGen++;
+      set({
+        rootId: nextRootId,
+        rootKey: "",
+        inboxScopeKey: "",
+        inbox: null,
+        loading: false,
+        inboxLoading: false,
+        ...resetSelection(),
+        expandedClusterKeys: [],
+        unlinkedCount: DEFAULT_UNLINKED,
+      });
+    }
+    if (opts?.reload || changed) {
+      const scope = changed ? "" : get().inboxScopeKey;
+      void get().loadHub(nextRootId);
+      if (hadInboxVisible) {
+        void get().loadInbox(nextRootId, scope);
+      }
+    }
+  },
+
+  clearInboxScope: () => {
+    openInboxGen++;
+    set({ inboxScopeKey: "", ...resetSelection() });
+    const effectiveRootId = get().rootId ?? readFolderWatchRootId();
+    void get().loadInbox(effectiveRootId, "");
+    void get().refreshUnlinkedCount(effectiveRootId, "");
+  },
+
+  setViewTab: (viewTab) => {
+    set({ viewTab });
+    if (viewTab === "inbox") {
+      const effectiveRootId = get().rootId ?? readFolderWatchRootId();
+      void get().loadInbox(effectiveRootId, get().inboxScopeKey);
+    }
+  },
+
+  openInbox: (pool, state, opts) => {
+    const gen = ++openInboxGen;
+    const explicitRoot = opts?.rootId;
+    const prevRootId = get().rootId;
+    const nextRootId =
+      explicitRoot !== undefined ? explicitRoot : (prevRootId ?? readFolderWatchRootId());
+    const rootChanged = prevRootId !== nextRootId;
+    const nextScopeKey =
+      opts?.scopeKey !== undefined ? opts.scopeKey : (rootChanged ? "" : get().inboxScopeKey);
+    if (rootChanged) {
+      hubLoadReqId++;
+      inboxLoadReqId++;
+      unlinkedCountReqId++;
+    }
+    set((s) => ({
+      viewTab: "inbox",
+      ...viewFilter(s, pool ?? s.inboxPool, state ?? s.inboxState),
+      inboxTargetSampleId: opts?.targetSampleId ?? null,
+      magnetSampleId: null,
+      rootId: nextRootId,
+      inboxScopeKey: nextScopeKey,
+      inboxLoading: true,
+      inboxError: null,
+      error: null,
+      ...(rootChanged
+        ? {
+            rootKey: "",
+            inbox: null,
+            focusedClusterKey: null,
+            focusedItemKey: null,
+            expandedClusterKeys: [],
+            unlinkedCount: DEFAULT_UNLINKED,
+          }
+        : {}),
+    }));
+    void (async () => {
+      await get().loadHub(nextRootId);
+      if (gen !== openInboxGen) return;
+      const latestRootId = get().rootId;
+      const latestScopeKey = get().inboxScopeKey;
+      await get().loadInbox(latestRootId, latestScopeKey);
+    })();
+  },
+
+  openSample: (sampleId) => {
+    const sample = get().samples.find((s) => s.id === sampleId);
+    set((s) => ({
+      viewTab: "archive",
+      selectedSampleId: sampleId,
+      selectedSchemeId: sample?.schemeId ?? s.selectedSchemeId,
+    }));
+    if (!get().loaded) void get().loadHub();
+  },
+
+  selectScheme: (selectedSchemeId) => set({ selectedSchemeId }),
+  selectSample: (selectedSampleId) => {
+    const sample = get().samples.find((s) => s.id === selectedSampleId);
+    set((s) => ({
+      selectedSampleId,
+      selectedSchemeId: sample?.schemeId ?? s.selectedSchemeId,
+    }));
+  },
+
+  setInboxPool: (pool) => set((s) => viewFilter(s, pool, s.inboxState)),
+  setInboxState: (state) => set((s) => viewFilter(s, s.inboxPool, state)),
+  setInboxSearch: (search) => updateFilter({ search }),
+  setInboxOnlyConflict: (onlyConflict) => updateFilter({ onlyConflict }),
+  setInboxOnlyValid: (onlyValid) => updateFilter({ onlyValid }),
+  setInboxViewMode: (inboxViewMode) => set({ inboxViewMode, drawerClusterKey: null }),
+  setDrawerClusterKey: (drawerClusterKey) => set({ drawerClusterKey }),
+  setInboxTargetSampleId: (inboxTargetSampleId) => set({ inboxTargetSampleId }),
+  setSelectedItemKeys: (keys, anchorKey) => {
+    const selectedItemKeys = [...new Set(keys)];
+    const selectionAnchorKey = anchorKey === undefined ? selectedItemKeys[selectedItemKeys.length - 1] ?? null : anchorKey;
+    if (selectedItemKeys.length > 0 && get().dockFeedback) {
+      get().clearDockFeedback();
+    }
+    set({ selectedItemKeys, selectionAnchorKey });
+  },
+  toggleSelectItemKeys: (keys, anchorKey) => {
+    if (!keys.length) return;
+    const next = new Set(get().selectedItemKeys);
+    const remove = keys.every((key) => next.has(key));
+    for (const key of keys) remove ? next.delete(key) : next.add(key);
+    get().setSelectedItemKeys([...next], anchorKey === undefined ? keys[keys.length - 1] : anchorKey);
+  },
+  selectRangeItemKeys: (orderedKeys, targetKey) => {
+    const anchor = get().selectionAnchorKey;
+    const start = anchor == null ? -1 : orderedKeys.indexOf(anchor);
+    const end = orderedKeys.indexOf(targetKey);
+    if (end < 0) return;
+    if (start < 0) get().setSelectedItemKeys([targetKey]);
+    else get().setSelectedItemKeys(orderedKeys.slice(Math.min(start, end), Math.max(start, end) + 1), anchor);
+  },
+  selectAllVisible: (keys) => get().setSelectedItemKeys(keys),
+  invertVisibleSelection: (keys) => {
+    const selected = new Set(get().selectedItemKeys);
+    get().setSelectedItemKeys(keys.filter((k) => !selected.has(k)));
+  },
+  clearSelection: () => get().setSelectedItemKeys([]),
+  reconcileSelection: (visibleKeys) => {
+    const visible = new Set(visibleKeys);
+    const { selectedItemKeys, selectionAnchorKey } = get();
+    const next = selectedItemKeys.filter((k) => visible.has(k));
+    const removed = selectedItemKeys.length - next.length;
+    const anchor = selectionAnchorKey && visible.has(selectionAnchorKey) ? selectionAnchorKey : null;
+    if (removed || anchor !== selectionAnchorKey) set({ selectedItemKeys: next, selectionAnchorKey: anchor });
+    return removed;
+  },
+
+  setFocus: ({ clusterKey, itemKey }) =>
+    set((s) => ({
+      focusedClusterKey: clusterKey === undefined ? s.focusedClusterKey : clusterKey,
+      focusedItemKey: itemKey === undefined ? s.focusedItemKey : itemKey,
+    })),
+
+  toggleClusterExpanded: (clusterKey) =>
+    set((s) => {
+      const exists = s.expandedClusterKeys.includes(clusterKey);
+      return {
+        expandedClusterKeys: exists
+          ? s.expandedClusterKeys.filter((k) => k !== clusterKey)
+          : [...s.expandedClusterKeys, clusterKey],
+      };
+    }),
+
+  advanceFocus: () => {
+    const { inbox, inboxPool, inboxState, focusedClusterKey, focusedItemKey } = get();
+    if (!inbox) return;
+    if (inboxPool === "ec") {
+      const visible = inbox.ecClusters.filter((c) =>
+        c.itemKeys.some((k) => inbox.ecItems.find((i) => i.itemKey === k)?.state === inboxState),
+      );
+      if (!visible.length) {
+        set({ focusedClusterKey: null });
+        return;
+      }
+      const idx = visible.findIndex((c) => c.clusterKey === focusedClusterKey);
+      const next = visible[idx >= 0 && idx + 1 < visible.length ? idx + 1 : 0];
+      set({ focusedClusterKey: next?.clusterKey ?? null, focusedItemKey: null });
+    } else {
+      const visible = inbox.xrdItems.filter((i) => i.state === inboxState);
+      if (!visible.length) {
+        set({ focusedItemKey: null });
+        return;
+      }
+      const idx = visible.findIndex((i) => i.itemKey === focusedItemKey);
+      const next = visible[idx >= 0 && idx + 1 < visible.length ? idx + 1 : 0];
+      set({ focusedItemKey: next?.itemKey ?? null });
+    }
+  },
+
+  setSlotSample: (index, sampleId) => get().setTraySlot(index, sampleId),
+  setTraySlot: (index, sampleId) =>
+    set((s) => {
+      const next = [...s.traySlots];
+      if (index < 0 || index >= MAX_TRAY_SLOTS) return s;
+      while (next.length <= index) next.push(null);
+      const exit = s.magnetSampleId != null && next[index] === s.magnetSampleId && next[index] !== sampleId;
+      next[index] = sampleId;
+      return { traySlots: next, traySlotsCustomized: true, magnetSampleId: exit ? null : s.magnetSampleId };
+    }),
+
+  addTraySlot: () =>
+    set((s) => (s.traySlots.length >= MAX_TRAY_SLOTS ? s : { traySlots: [...s.traySlots, null] })),
+
+  removeTraySlot: (index) =>
+    set((s) => {
+      const next = [...s.traySlots];
+      if (index < 0 || index >= next.length) return s;
+      next[index] = null;
+      return {
+        traySlots: next,
+        traySlotsCustomized: true,
+        magnetSampleId: s.traySlots[index] === s.magnetSampleId ? null : s.magnetSampleId,
+      };
+    }),
+
+  toggleMagnet: (sampleId) =>
+    set((s) => ({ magnetSampleId: s.magnetSampleId === sampleId ? null : sampleId })),
+
+  exitMagnet: () => set({ magnetSampleId: null }),
+
+  setDockFeedback: (feedback, ttlMs = UNDO_TTL_MS) => {
+    clearTimer(get()._dockFeedbackTimer);
+    const id = feedback.id ?? ++dockFeedbackSequence;
+    const nextFeedback: HubDockFeedback = {
+      id,
+      tone: feedback.tone,
+      text: feedback.text,
+      undoEntryId: feedback.undoEntryId ?? null,
+    };
+    const timer =
+      ttlMs > 0
+        ? scheduleTimer(() => {
+            if (get().dockFeedback?.id === id) {
+              set({ dockFeedback: null, _dockFeedbackTimer: null });
+            }
+          }, ttlMs)
+        : null;
+    set({ dockFeedback: nextFeedback, _dockFeedbackTimer: timer });
+    return id;
+  },
+
+  clearDockFeedback: () => {
+    clearTimer(get()._dockFeedbackTimer);
+    set({ dockFeedback: null, _dockFeedbackTimer: null });
+  },
+
+  dismissDockFeedback: () => {
+    get().clearDockFeedback();
+  },
+
+  pushUndo: (entry) => {
+    clearTimer(get()._undoTimer);
+    const timer = scheduleTimer(() => {
+      set({ undoBanner: null, _undoTimer: null });
+    }, UNDO_TTL_MS);
+    set((s) => ({ undoBanner: entry, _undoTimer: timer, undoStack: [...s.undoStack, entry].slice(-20) }));
+  },
+
+  dismissUndo: () => {
+    clearTimer(get()._undoTimer);
+    set({ undoBanner: null, _undoTimer: null });
+  },
+
+  undoEntry: (id) => submit<HubUndoBatchResult | null>(null, async () => {
+    const entry = get().undoStack.find((e) => e.id === id);
+    if (!entry) return null;
+    const res = await hubUndoBatch({ rootId: entry.rootId, ops: entry.undoOps });
+    if (!res.ok) {
+      notify("error", res.error);
+      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      return null;
+    }
+    const { failed, succeededCount } = res.data;
+    const indices = new Set(failed.map((f) => f.index));
+    const remaining = entry.undoOps.filter((_, index) => indices.has(index));
+    const updated = remaining.length ? { ...entry, count: remaining.length, undoOps: remaining, failed } : null;
+    set((s) => ({
+      undoStack: s.undoStack.flatMap((e) => e.id !== id ? [e] : updated ? [updated] : []),
+      undoBanner: s.undoBanner?.id === id ? updated : s.undoBanner,
+    }));
+    if (failed.length) {
+      const text = failed.map((f) => `#${f.index + 1} ${f.reason}`).join(" · ");
+      notify("error", text);
+      get().setDockFeedback({ tone: "warn", text, undoEntryId: updated?.id ?? null });
+    } else {
+      notify("success", HUB_COPY.inbox.undoneToast);
+      get().setDockFeedback({ tone: "success", text: HUB_COPY.inbox.undoneToast, undoEntryId: null });
+    }
+    if (succeededCount) await get().syncAfterMutation();
+    return res.data;
+  }),
+  undoLatest: async () => {
+    const stack = get().undoStack;
+    return stack.length ? get().undoEntry(stack[stack.length - 1].id) : null;
+  },
+  undoLastAction: async () => { await get().undoLatest(); },
+
+  saveScheme: async (params) => {
+    const res = await hubSchemeSave(params);
+    if (!res.ok) {
+      notify("error", res.error);
+      return null;
+    }
+    await get().syncAfterMutation();
+    set({ selectedSchemeId: res.data.scheme.id });
+    return res.data.scheme;
+  },
+
+  deleteScheme: async (id) => {
+    const res = await hubSchemeDelete({ id });
+    if (!res.ok) {
+      notify("error", res.error);
+      return false;
+    }
+    await get().syncAfterMutation();
+    return true;
+  },
+
+  reorderSchemes: async (schemeIds) => {
+    const res = await hubSchemeReorder({ schemeIds });
+    if (!res.ok) {
+      notify("error", res.error);
+      return false;
+    }
+    await get().syncAfterMutation();
+    return true;
+  },
+
+  saveSample: async (params) => {
+    const res = await hubSampleSave(params);
+    if (!res.ok) {
+      notify("error", res.error);
+      return null;
+    }
+    await get().syncAfterMutation();
+    set({ selectedSampleId: res.data.sample.id, selectedSchemeId: res.data.sample.schemeId });
+    return res.data.sample;
+  },
+
+  deleteSample: async (id) => {
+    const res = await hubSampleDelete({ id });
+    if (!res.ok) {
+      notify("error", res.error);
+      return false;
+    }
+    await get().syncAfterMutation();
+    return true;
+  },
+
+  moveSample: async (id, targetSchemeId) => {
+    const res = await hubSampleMove({ id, targetSchemeId });
+    if (!res.ok) {
+      notify("error", res.error);
+      return false;
+    }
+    await get().syncAfterMutation();
+    set({ selectedSchemeId: targetSchemeId, selectedSampleId: id });
+    return true;
+  },
+
+  setRef: async (params) => {
+    const res = await hubRefSet(params);
+    if (!res.ok) {
+      notify("error", res.error);
+      return false;
+    }
+    await get().syncAfterMutation();
+    return true;
+  },
+
+  linkXrdBatch: (datasetIds, sampleId, role) => get().linkXrd({ datasetIds, sampleId, role, withUndo: true }),
+  linkXrd: ({ sampleId, datasetIds, role = "as_prepared", setPrimary = false, withUndo = false }) =>
+    submit(false, async () => {
+      if (!datasetIds.length) return false;
+      const res = await hubXrdLink({
+        sampleId, datasetIds: [...new Set(datasetIds)], role, setPrimary, skipExisting: withUndo && !setPrimary,
+      });
+      if (!res.ok) {
+        notify("error", res.error);
+        get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+        return false;
+      }
+      const count = res.data.undoOps.filter((op) => op.kind === "unlink_xrd").length;
+      if (withUndo) {
+        record(HUB_COPY.inbox.assignedToast(count, sampleName(sampleId)), count, res.data.undoOps);
+      } else {
+        const msg = HUB_COPY.inbox.assignedToast(res.data.links.length, sampleName(sampleId));
+        notify("success", msg);
+        if (res.data.links.length > 0) {
+          get().setDockFeedback({ tone: "success", text: msg, undoEntryId: null });
+        }
+      }
+      await get().syncAfterMutation();
+      return true;
+    }),
+
+  updateXrdLink: async (params) => {
+    const res = await hubXrdUpdate(params);
+    if (!res.ok) {
+      notify("error", res.error);
+      return false;
+    }
+    await get().syncAfterMutation();
+    return true;
+  },
+
+  unlinkXrd: async (sampleId, datasetId) => {
+    const res = await hubXrdUnlink({ sampleId, datasetId });
+    if (!res.ok) {
+      notify("error", res.error);
+      return false;
+    }
+    await get().syncAfterMutation();
+    return true;
+  },
+
+  linkEcByKeys: (sampleId, itemKeys, withUndo = true) => submit(false, async () => {
+    const state = get();
+    // Legacy direct calls may explicitly unignore a known item without opening the ignored tab.
+    const direct = !withUndo && !state.inboxSearch && !state.inboxOnlyValid && !state.inboxOnlyConflict;
+    const keys = new Set(direct ? itemKeys : explicitKeys(state, itemKeys));
+    const items = (state.inbox?.ecItems ?? [])
+      .filter((i) => keys.has(i.itemKey) && i.linkedSampleId !== sampleId)
+      .map(ecItemToLinkInput);
+    if (!items.length) return false;
+    const rootId = currentRoot();
+    const res = await hubEcLink({ sampleId, rootId, items });
+    if (!res.ok) {
+      notify("error", res.error);
+      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      return false;
+    }
+    const msg = HUB_COPY.inbox.assignedToast(items.length, sampleName(sampleId));
+    if (withUndo) {
+      record(msg, items.length, res.data.undoOps, rootId);
+    } else {
+      notify("success", msg);
+      get().setDockFeedback({ tone: "success", text: msg, undoEntryId: null });
+    }
+    await get().syncAfterMutation({ reloadInbox: true });
+    return true;
+  }),
+
+  updateEcLink: async (params) => {
+    const res = await hubEcUpdate({
+      ...params,
+      rootId: get().rootId ?? readFolderWatchRootId(),
+    });
+    if (!res.ok) {
+      notify("error", res.error);
+      return false;
+    }
+    await get().syncAfterMutation();
+    return true;
+  },
+
+  unlinkEc: async (digest) => {
+    const res = await hubEcUnlink({ digest });
+    if (!res.ok) {
+      notify("error", res.error);
+      return false;
+    }
+    await get().syncAfterMutation();
+    return true;
+  },
+
+  ignoreByKeys: (itemKeys, reasonCode = "manual", reason = "", withUndo = true) => submit(0, async () => {
+    const inbox = get().inbox;
+    if (!inbox) return 0;
+    const keys = new Set(reasonCode === "manual" ? explicitKeys(get(), itemKeys) : itemKeys);
+    const items: HubInboxIgnoreInput[] = [];
+    for (const item of inbox.ecItems) {
+      if (keys.has(item.itemKey)) items.push({ itemKind: "ec", digest: item.digest, reasonCode, reason,
+        relativePath: item.relativePath, fileName: item.fileName });
+    }
+    for (const item of inbox.xrdItems) {
+      if (keys.has(item.itemKey)) items.push({ itemKind: "xrd", datasetId: item.datasetId, reasonCode, reason, fileName: item.name });
+    }
+    if (!items.length) return 0;
+    const rootId = currentRoot();
+    const res = await hubInboxIgnore({ rootId, items });
+    if (!res.ok) {
+      notify("error", res.error);
+      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      return 0;
+    }
+    const count = res.data.ignored.length;
+    if (count) {
+      const message = HUB_COPY.inbox.prescreen.ignoredToast(count);
+      if (withUndo) {
+        record(message, count, res.data.undoOps, rootId);
+      } else {
+        notify("success", message);
+        get().setDockFeedback({ tone: "success", text: message, undoEntryId: null });
+      }
+      await get().syncAfterMutation({ reloadInbox: true });
+    }
+    return count;
+  }),
+
+  restoreByKeys: (itemKeys) => submit(0, async () => {
+    const keys = [...new Set(itemKeys)];
+    if (!keys.length) return 0;
+    const res = await hubInboxRestore({ itemKeys: keys });
+    if (!res.ok) {
+      notify("error", res.error);
+      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      return 0;
+    }
+    const count = res.data.restored.length;
+    if (count) {
+      record(HUB_COPY.inbox.restoredToast(count), count, res.data.undoOps);
+      await get().syncAfterMutation({ reloadInbox: true });
+    }
+    return count;
+  }),
+
+  assignItemKeysToSample: async (itemKeys, sampleId) => {
+    const keys = explicitKeys(get(), itemKeys);
+    if (!keys.length) return false;
+    if (get().inboxPool === "ec") return get().linkEcByKeys(sampleId, keys);
+    return get().linkXrdBatch(keys.map((k) => Number(k.slice(4))), sampleId);
+  },
+  ignoreExplicitItemKeys: (keys, reason) => get().ignoreByKeys(keys, "manual", reason),
+  assignFocusedToSlot: async (slotIndex) => {
+    const { traySlots, selectedItemKeys } = get();
+    const target = traySlots[slotIndex];
+    return target != null && selectedItemKeys.length > 0 && get().assignItemKeysToSample(selectedItemKeys, target);
+  },
+  ignoreFocused: async () => {
+    const { selectedItemKeys, inboxState } = get();
+    return inboxState === "pending" ? get().ignoreExplicitItemKeys(selectedItemKeys) : 0;
+  },
+
+  createAndLinkItems: (input) => submit<HubCreateAndLinkResult | null>(null, async () => {
+    const params = { rootId: currentRoot(), ...creationParams(get(), input) };
+    const res = await hubCreateAndLink(params);
+    if (!res.ok) {
+      notify("error", res.error);
+      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      return null;
+    }
+    const data = res.data;
+    if (data.ok && data.sample) {
+      record(HUB_COPY.inbox.assignedToast(data.linkedCount, data.sample.name), data.linkedCount, data.undoOps, params.rootId);
+      await get().syncAfterMutation();
+    }
+    return data;
+  }),
+  batchCreateAndLinkGroups: (groups) => submit<HubBatchCreateResult | null>(null, async () => {
+    const rootId = currentRoot();
+    const res = await hubBatchCreateAndLink({ groups: groups.map((group) => creationParams(get(), group)), rootId });
+    if (!res.ok) {
+      notify("error", res.error);
+      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      return null;
+    }
+    const successes = res.data.results.filter((r) => r.ok);
+    const failedCount = res.data.failedCount;
+    if (successes.length) {
+      const count = successes.reduce((n, r) => n + r.linkedCount, 0);
+      const names = successes.map((r) => r.sample?.name).join("、");
+      const baseText = HUB_COPY.inbox.assignedToast(count, names);
+      record(
+        baseText,
+        count,
+        successes.flatMap((r) => r.undoOps),
+        rootId,
+        failedCount > 0
+          ? { feedbackTone: "warn", feedbackText: `${baseText}（${failedCount} 组未完成）` }
+          : undefined,
+      );
+      await get().syncAfterMutation();
+    } else if (failedCount > 0) {
+      get().setDockFeedback({ tone: "error", text: `${failedCount} 组新建并归入失败`, undoEntryId: null });
+    }
+    return res.data;
+  }),
+  linkEcByFileIds: (input) => submit<HubLinkByFilesResult | null>(null, async () => {
+    const params = { rootId: currentRoot(), ...input };
+    const res = await hubEcLinkByFiles(params);
+    if (!res.ok) {
+      // 跨页（性能总览）调用：不要写入收件箱专属 dockFeedback，避免隐藏保活态吞掉错误 Toast
+      notify("error", res.error);
+      return null;
+    }
+    const { linked, reassigned, conflicts, undoOps } = res.data;
+    const count = linked + reassigned;
+    if (count) {
+      const baseText = HUB_COPY.inbox.assignedToast(count, sampleName(input.sampleId));
+      record(
+        baseText,
+        count,
+        undoOps,
+        params.rootId,
+        {
+          emitDockFeedback: false,
+          ...(conflicts.length > 0
+            ? { feedbackTone: "warn", feedbackText: `${baseText}（${conflicts.length} 份冲突）` }
+            : {}),
+        },
+      );
+      await get().syncAfterMutation();
+    }
+    return res.data;
+  }),
+  ignoreEcByFileIds: (input) => submit<HubIgnoreByFilesResult | null>(null, async () => {
+    const params = { rootId: currentRoot(), ...input };
+    const res = await hubInboxIgnoreByFiles(params);
+    if (!res.ok) {
+      // 跨页（性能总览）调用：不要写入收件箱专属 dockFeedback，避免隐藏保活态吞掉错误 Toast
+      notify("error", res.error);
+      return null;
+    }
+    const { ignored, undoOps } = res.data;
+    if (ignored) {
+      record(
+        HUB_COPY.inbox.prescreen.ignoredToast(ignored),
+        ignored,
+        undoOps,
+        params.rootId,
+        { emitDockFeedback: false },
+      );
+      await get().syncAfterMutation();
+    }
+    return res.data;
+  }),
+  };
+});

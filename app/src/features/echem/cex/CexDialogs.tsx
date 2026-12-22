@@ -499,6 +499,7 @@ export function CexInfoDialog({
 export function CexMassDialog({ doc, onClose }: { doc: CexDocument; onClose: () => void }) {
   const [value, setValue] = useState(doc.massMg != null ? String(Number(doc.massMg.toFixed(6))) : "");
   const [busy, setBusy] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState("");
   const parsed = Number(value.trim());
   const valid = value.trim() !== "" && Number.isFinite(parsed) && parsed > 0;
@@ -526,46 +527,77 @@ export function CexMassDialog({ doc, onClose }: { doc: CexDocument; onClose: () 
 
   return (
     <CexDialog title="修改活性物质质量" description={doc.path} onClose={onClose} busy={busy}>
-      <div className="mt-4 flex flex-col gap-1.5 text-[12px]">
-        <label htmlFor="cex-mass-input" className="text-[var(--text-secondary)]">
-          活性物质质量 (mg)
-        </label>
-        <div className="flex items-center gap-2">
-          <input
-            id="cex-mass-input"
-            autoFocus
-            type="number"
-            min="0"
-            step="any"
-            placeholder="例如 1.8"
-            className="cex-input min-w-0 flex-1 tabular-nums"
-            value={value}
-            disabled={busy}
-            onChange={(event) => setValue(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing && valid) {
-                void save(parsed);
-              }
-            }}
-          />
-          <span aria-hidden="true" className="shrink-0 text-[var(--text-secondary)]">mg</span>
+      {confirmClear && doc.massMg != null ? (
+        <div className="mt-4 space-y-3 text-[12px]">
+          <div className="flex items-start gap-2 rounded-[var(--radius-input)] border border-[color-mix(in_srgb,var(--danger)_38%,var(--divider))] bg-[color-mix(in_srgb,var(--danger)_8%,transparent)] p-3">
+            <AlertTriangle size={16} className="mt-0.5 shrink-0 text-[var(--danger)]" />
+            <div className="min-w-0 space-y-1">
+              <div className="font-semibold text-[var(--text-primary)]">
+                确认清空当前文件的活性物质质量？
+              </div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                原质量：<span className="font-semibold tabular-nums text-[var(--text-primary)]">{Number(doc.massMg.toFixed(6))} mg</span>
+              </div>
+              <div className="break-all text-[11px] text-[var(--text-secondary)]">
+                目标文件：<span className="text-[var(--text-primary)]">{doc.path}</span>
+              </div>
+              <div className="text-[11px] text-[var(--text-tertiary)]">
+                清空后将直接写回原文件头，比容量曲线和总览摘要将不再有比容量数据。
+              </div>
+            </div>
+          </div>
+          {error && <p role="alert" className="break-all text-[var(--danger)]">{error}</p>}
+          <div className="flex justify-end gap-2">
+            <Button kind="ghost" disabled={busy} onClick={() => setConfirmClear(false)}>返回</Button>
+            <Button kind="danger" disabled={busy} onClick={() => void save(null)}>
+              {busy ? "正在清空…" : "确认清空"}
+            </Button>
+          </div>
         </div>
-        <p className="text-[11px] text-[var(--text-secondary)]">
-          保存后将直接写入当前 .cex 文件头并刷新比容量曲线与数据表。
-        </p>
-        {error && <p role="alert" className="mt-1 break-all text-[var(--danger)]">{error}</p>}
-      </div>
-      <div className="mt-5 flex flex-wrap justify-end gap-2">
-        <Button kind="ghost" disabled={busy} onClick={onClose}>取消</Button>
-        {doc.massMg != null && (
-          <Button kind="secondary" disabled={busy} onClick={() => void save(null)}>
-            清空质量
-          </Button>
-        )}
-        <Button kind="primary" disabled={busy || !valid} onClick={() => void save(parsed)}>
-          {busy ? "正在保存…" : "保存到当前文件"}
-        </Button>
-      </div>
+      ) : (
+        <>
+          <div className="mt-4 flex flex-col gap-1.5 text-[12px]">
+            <label htmlFor="cex-mass-input" className="text-[var(--text-secondary)]">
+              活性物质质量 (mg)
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="cex-mass-input"
+                autoFocus
+                type="number"
+                min="0"
+                step="any"
+                placeholder="例如 1.8"
+                className="cex-input min-w-0 flex-1 tabular-nums"
+                value={value}
+                disabled={busy}
+                onChange={(event) => setValue(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && valid) {
+                    void save(parsed);
+                  }
+                }}
+              />
+              <span aria-hidden="true" className="shrink-0 text-[var(--text-secondary)]">mg</span>
+            </div>
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              保存后将直接写入当前 .cex 文件头并刷新比容量曲线与数据表。
+            </p>
+            {error && <p role="alert" className="mt-1 break-all text-[var(--danger)]">{error}</p>}
+          </div>
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
+            <Button kind="ghost" disabled={busy} onClick={onClose}>取消</Button>
+            {doc.massMg != null && (
+              <Button kind="secondary" disabled={busy} onClick={() => setConfirmClear(true)}>
+                清空质量
+              </Button>
+            )}
+            <Button kind="primary" disabled={busy || !valid} onClick={() => void save(parsed)}>
+              {busy ? "正在保存…" : "保存到当前文件"}
+            </Button>
+          </div>
+        </>
+      )}
     </CexDialog>
   );
 }

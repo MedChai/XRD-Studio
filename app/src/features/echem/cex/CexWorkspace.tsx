@@ -1,10 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import * as Popover from "@radix-ui/react-popover";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
-import { Activity, ArrowLeft, BatteryCharging, Download, FolderOpen, Info, Layers, Loader2, Pencil, Table2, X } from "lucide-react";
+import {
+  Activity, ArrowLeft, BatteryCharging, ChevronDown, Download, FolderOpen,
+  Info, Layers, Loader2, Pencil, Search, Table2, X,
+} from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
 import { cn } from "../../../components/cn";
 import { COMPARE_COLORS } from "../../../services/engine";
 import { useSelectionStore, useUiStore } from "../../../stores";
+import { useHubStore } from "../../hub/store";
 import { beginLoadingToast } from "../../../stores/loadingToast";
 import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
 import { CexDataPane, CexTable } from "./CexDataPane";
@@ -24,8 +29,17 @@ import { ChiCompareView, ChiDocumentView } from "../chi/ChiWorkspace";
 import { useChiSession } from "../chi/session";
 import { ChiLegacyPanel } from "../ChiLegacyPanel";
 import { ElectrochemOverviewPanel } from "../overview/Panel";
+import { OverviewQuickAssignPopover } from "../overview/QuickAssignPopover";
+import { useOverviewStore } from "../overview/store";
 import { cexArchiveItem, useEcArchive } from "../EcArchiveDialog";
-import { chooseEcFiles, openEcFiles } from "../open";
+import {
+  chooseEcFiles,
+  isGittHintPath,
+  jumpToHubInbox,
+  jumpToHubSample,
+  openEcFiles,
+  returnFromWorkspace,
+} from "../open";
 import { useCexPlot } from "./useCexPlot";
 
 const PLOT_AXES: Record<CexPlotKind, { x: string; y: string; u?: Unit; second?: string; secondUnit?: Unit }> = {
@@ -328,7 +342,15 @@ function OverlayBar({
   );
 }
 
-function CexDocumentView({ doc, active }: { doc: CexDocument; active: boolean }) {
+function CexDocumentView({
+  doc,
+  active,
+  onOpenGitt,
+}: {
+  doc: CexDocument;
+  active: boolean;
+  onOpenGitt?: () => void;
+}) {
   const size = doc.counts.cycles;
   const [range, setRange] = useState({ first: 1, last: size || 1 });
   const [dragRange, setDragRange] = useState<typeof range | null>(null);
@@ -360,6 +382,30 @@ function CexDocumentView({ doc, active }: { doc: CexDocument; active: boolean })
   }, [layout.defaultLayout, chartId, tableId]);
   const lastSeek = useRef(0);
   const current = useSelectionStore((s) => s.sampleId);
+  const hubSamples = useHubStore((s) => s.samples);
+  const hubSchemes = useHubStore((s) => s.schemes);
+  const hubEcLinks = useHubStore((s) => s.ecLinks);
+  const overviewRows = useOverviewStore((s) => s.rows);
+  const overviewTarget = useOverviewStore((s) => s.target);
+  const hubResolvedRow = useMemo(
+    () => overviewRows.find((r) => samePath(r.path, doc.path)) ?? null,
+    [overviewRows, doc.path],
+  );
+  const hubSampleInfo = useMemo(() => {
+    const link = hubEcLinks.find((l) =>
+      (doc.sha256 && (l.digest === doc.sha256 || l.currentDigest === doc.sha256))
+      || (l.currentPath && samePath(l.currentPath, doc.path)),
+    );
+    if (!link) return null;
+    const sample = hubSamples.find((s) => s.id === link.sampleId);
+    if (!sample) return null;
+    const scheme = hubSchemes.find((sc) => sc.id === sample.schemeId);
+    return { sample, scheme, link };
+  }, [hubEcLinks, hubSamples, hubSchemes, doc.sha256, doc.path]);
+  const isGittDoc = useMemo(
+    () => isGittHintPath(doc.path) || /gitt/i.test(doc.filename) || /gitt/i.test(doc.name),
+    [doc.path, doc.filename, doc.name],
+  );
   const activeRange = dragRange ?? range;
   const recordStart = kind === "time" && !dragRange ? recordWindow?.first : undefined;
   const recordEnd = kind === "time" && !dragRange ? recordWindow?.end : undefined;
@@ -449,9 +495,51 @@ function CexDocumentView({ doc, active }: { doc: CexDocument; active: boolean })
 
   return (
     <>
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-[var(--divider)] px-4 py-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--divider)] px-4 py-2.5">
         <div className="min-w-36 flex-1">
-          <div className="truncate text-[15px] font-semibold" title={doc.filename}>{doc.name}</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="truncate text-[15px] font-semibold" title={doc.filename}>{doc.name}</span>
+            {hubSampleInfo ? (
+              <button
+                type="button"
+                onClick={() => jumpToHubSample(hubSampleInfo.sample.id)}
+                title={`所属总样品：${hubSampleInfo.scheme ? `${hubSampleInfo.scheme.name} / ` : ""}${hubSampleInfo.sample.name}（点击前往档案）`}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:opacity-85"
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{ backgroundColor: hubSampleInfo.sample.color ?? hubSampleInfo.scheme?.color ?? "var(--accent)" }}
+                />
+                总样品 · {hubSampleInfo.sample.name}
+              </button>
+            ) : hubResolvedRow && overviewTarget ? (
+              <OverviewQuickAssignPopover
+                fileIds={[hubResolvedRow.fileId]}
+                digests={[hubResolvedRow.digest]}
+                rootId={overviewTarget.rootId}
+                align="start"
+                title="将此文件归入总样品库"
+                trigger={
+                  <button
+                    type="button"
+                    title="尚未归入总样品库，点击快速归入"
+                    className="inline-flex shrink-0 items-center rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                  >
+                    未归类 · 点击归入
+                  </button>
+                }
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => jumpToHubInbox("ec")}
+                title="尚未归入总样品库，点击前往收件箱归类"
+                className="inline-flex shrink-0 items-center rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+              >
+                未归类
+              </button>
+            )}
+          </div>
           <div className="flex flex-wrap gap-x-2 text-[11px] text-[var(--text-secondary)]">
             {doc.channel && <span>通道 {doc.channel}</span>}
             <span>{size.toLocaleString()} 圈</span>
@@ -459,6 +547,11 @@ function CexDocumentView({ doc, active }: { doc: CexDocument; active: boolean })
             <span>{doc.counts.records.toLocaleString()} 条记录</span>
           </div>
         </div>
+        {isGittDoc && doc.counts.steps > 0 && onOpenGitt && (
+          <Button kind="secondary" onClick={onOpenGitt} title="切换到 GITT 扩散分析视图">
+            <Activity size={13} /> 打开 GITT 分析
+          </Button>
+        )}
         <Button kind="ghost" onClick={() => setMassOpen(true)} title="修改并保存活性物质质量到当前文件">
           <Pencil size={13} />
           {doc.massMg != null ? "活性物质 " + Number(doc.massMg.toFixed(4)) + " mg" : "设置活性物质"}
@@ -466,8 +559,12 @@ function CexDocumentView({ doc, active }: { doc: CexDocument; active: boolean })
         <Button kind="ghost" onClick={() => setInfoOpen(true)}><Info size={14} />工作信息</Button>
         <Button kind="ghost" onClick={() => setExportOpen(true)}><Download size={14} />导出数据</Button>
         {doc.cellId == null && (
-          <Button kind="primary" onClick={() => useEcArchive.getState().open({ items: [cexArchiveItem(doc)], sampleId: current })}>
-            添加到样品
+          <Button
+            kind="primary"
+            title="会复制一份到项目实验，区别于总样品库的轻量关联"
+            onClick={() => useEcArchive.getState().open({ items: [cexArchiveItem(doc)], sampleId: current })}
+          >
+            归档到项目实验
           </Button>
         )}
       </div>
@@ -1061,13 +1158,13 @@ function KeepView({ visible, children }: { visible: boolean; children: ReactNode
   return <div hidden={!visible} className="flex min-h-0 flex-1 flex-col">{children}</div>;
 }
 
-const CexTab = memo(function CexTab({ doc, docs, active, tool }: {
-  doc: CexDocument; docs: CexDocument[]; active: boolean; tool: CexTool;
+const CexTab = memo(function CexTab({ doc, docs, active, tool, onOpenGitt }: {
+  doc: CexDocument; docs: CexDocument[]; active: boolean; tool: CexTool; onOpenGitt: () => void;
 }) {
   return (
     <>
       <div hidden={tool !== "browse"} className="flex min-h-0 flex-1 flex-col">
-        <CexDocumentView doc={doc} active={active && tool === "browse"} />
+        <CexDocumentView doc={doc} active={active && tool === "browse"} onOpenGitt={onOpenGitt} />
       </div>
       <KeepView visible={tool === "dqdv"}><CexDqdvView primary={doc} docs={docs} /></KeepView>
       <KeepView visible={tool === "gitt"}><CexGittView primary={doc} docs={docs} /></KeepView>
@@ -1077,7 +1174,11 @@ const CexTab = memo(function CexTab({ doc, docs, active, tool }: {
 
 export function CexWorkspace() {
   const workspaceActive = useSelectionStore((s) => s.cexActive);
+  const workspaceReturnContext = useSelectionStore((s) => s.workspaceReturnContext);
   const [memory, setMemory] = useState<TabMemory>({ mounted: [], views: {} });
+  const [tabMenuOpen, setTabMenuOpen] = useState(false);
+  const [tabQuery, setTabQuery] = useState("");
+  const tabNavRef = useRef<HTMLElement | null>(null);
   const docs = useCexSession((s) => s.documents);
   const active = useCexSession((s) => s.active);
   const comparing = useCexSession((s) => s.comparing);
@@ -1124,10 +1225,40 @@ export function CexWorkspace() {
     void openEcFiles([path]);
   }
   const opening = pending + chiPending > 0;
+  const totalOpenTabs = docs.length + chiDocs.length;
   const tabClass = (current: boolean) => cn(
     "flex shrink-0 items-center rounded-[var(--radius-control)] border border-transparent",
     current && "border-[var(--divider)] bg-[var(--selected)]",
   );
+
+  // 选中标签变化时自动滚入视野，避免长文件名需要手动横向拖滚动条
+  useEffect(() => {
+    const activeBtn = tabNavRef.current?.querySelector<HTMLElement>("[aria-current='page']");
+    activeBtn?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [active, chiActive, showingCex, showingChi, comparing, chiComparing]);
+
+  const filteredOpenTabs = useMemo(() => {
+    const q = tabQuery.trim().toLowerCase();
+    const cexItems = docs.map((d) => ({
+      kind: "cex" as const,
+      id: d.id,
+      filename: d.filename,
+      path: d.path,
+      badge: "CEX",
+      current: showingCex && !comparing && d.id === active,
+    }));
+    const chiItems = chiDocs.map((d) => ({
+      kind: "chi" as const,
+      id: d.id,
+      filename: d.filename,
+      path: d.path,
+      badge: d.kind,
+      current: showingChi && !chiComparing && d.id === chiActive,
+    }));
+    return [...cexItems, ...chiItems].filter(
+      (item) => !q || item.filename.toLowerCase().includes(q) || item.path.toLowerCase().includes(q),
+    );
+  }, [docs, chiDocs, tabQuery, showingCex, comparing, active, showingChi, chiComparing, chiActive]);
 
   const empty = (
     <div className="flex flex-1 flex-col items-center justify-center gap-3 overflow-y-auto p-4 text-center text-[var(--text-secondary)]">
@@ -1144,7 +1275,91 @@ export function CexWorkspace() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex min-w-0 items-center gap-2 border-b border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 py-1.5">
-        <nav aria-label="已打开的电化学数据" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
+        {workspaceReturnContext && workspaceReturnContext.fromWorkspace === "hub" && (
+          <Button
+            kind="ghost"
+            className="h-7 shrink-0 px-2 text-[12px] font-medium text-[var(--accent)]"
+            title="返回来源样品（Alt+←）"
+            onClick={() => returnFromWorkspace()}
+          >
+            <ArrowLeft size={13} />
+            <span className="max-w-40 truncate">{workspaceReturnContext.label}</span>
+          </Button>
+        )}
+        {totalOpenTabs >= 2 && (
+          <Popover.Root open={tabMenuOpen} onOpenChange={(o) => { setTabMenuOpen(o); if (o) setTabQuery(""); }}>
+            <Popover.Trigger asChild>
+              <button
+                type="button"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium tabular-nums text-[var(--text-primary)] hover:bg-[var(--hover)]"
+                title="查看并搜索所有已打开的文件标签"
+              >
+                已打开 {totalOpenTabs} <ChevronDown size={12} />
+              </button>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Content
+                align="start"
+                sideOffset={6}
+                className="z-50 w-80 max-w-[92vw] rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-2 text-[12px] shadow-[var(--shadow-dialog)] backdrop-blur-2xl"
+              >
+                <div className="mb-1.5 flex items-center gap-1.5 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 py-1">
+                  <Search size={12} className="shrink-0 text-[var(--text-tertiary)]" />
+                  <input
+                    autoFocus
+                    value={tabQuery}
+                    onChange={(e) => setTabQuery(e.target.value)}
+                    placeholder="搜索已打开的文件…"
+                    className="w-full bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+                  />
+                </div>
+                <div className="max-h-60 overflow-y-auto">
+                  {filteredOpenTabs.length === 0 ? (
+                    <div className="px-2 py-3 text-center text-[11px] text-[var(--text-tertiary)]">
+                      没有匹配的文件
+                    </div>
+                  ) : (
+                    filteredOpenTabs.map((item) => (
+                      <div
+                        key={`${item.kind}:${item.id}`}
+                        className={cn(
+                          "flex items-center gap-1.5 rounded-[var(--radius-control)] px-2 py-1.5 hover:bg-[var(--hover)]",
+                          item.current && "bg-[var(--selected)]",
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (item.kind === "cex") select(item.id);
+                            else selectChi(item.id);
+                            setTabMenuOpen(false);
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                        >
+                          <span className="shrink-0 rounded bg-[var(--bg-sidebar)] px-1 py-0 text-[10px] font-medium text-[var(--text-secondary)]">
+                            {item.badge}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text-primary)]" title={item.path}>
+                            {item.filename}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`关闭 ${item.filename}`}
+                          onClick={() => (item.kind === "cex" ? close(item.id) : closeChi(item.id))}
+                          className="rounded p-0.5 text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+        )}
+        <nav ref={tabNavRef} aria-label="已打开的电化学数据" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
           {docs.map((item) => {
             const current = showingCex && item.id === active && !comparing;
             return (
@@ -1219,8 +1434,16 @@ export function CexWorkspace() {
       )}
       {docs.map((item) => memory.mounted.includes(item.id) && (
         <div key={item.id} hidden={currentId !== item.id} className="flex min-h-0 flex-1 flex-col">
-          <CexTab doc={item} docs={docs} active={workspaceActive && currentId === item.id}
-            tool={memory.views[item.id] ?? "browse"} />
+          <CexTab
+            doc={item}
+            docs={docs}
+            active={workspaceActive && currentId === item.id}
+            tool={memory.views[item.id] ?? "browse"}
+            onOpenGitt={() => {
+              if (currentId !== item.id) select(item.id);
+              setMemory((prev) => ({ ...prev, views: { ...prev.views, [item.id]: "gitt" } }));
+            }}
+          />
         </div>
       ))}
       {chiDocs.map((item) => memory.mounted.includes(item.id) && (

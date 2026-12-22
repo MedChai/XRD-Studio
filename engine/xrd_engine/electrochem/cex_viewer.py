@@ -56,7 +56,7 @@ from .ec_cache import (
 )
 from .folder_scan import path_key
 
-PROTOCOL_ALGO_VERSION = "cex-protocol-1"
+PROTOCOL_ALGO_VERSION = "cex-protocol-2"
 
 EXPORT_COLUMNS = {
     "cycles": {"number": "循环序号", **{key: c.heading for key, c in CYCLE_COLUMNS.items()}},

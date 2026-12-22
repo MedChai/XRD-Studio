@@ -9,7 +9,15 @@ import { Button, Segmented } from "../../../components/controls";
 import { t } from "../../../i18n";
 import { MenuSection, OverviewMenu, menuInput, menuRow } from "./Controls";
 import { useOverviewStore } from "./store";
+import { overviewItem17Copy as copy } from "./copy";
 import { columnHeader, defaultChartMetrics, type OverviewColumnDef } from "./columns";
+import { ReplicateChart } from "./ReplicateChart";
+import {
+  REPLICATE_TABLE_METRICS,
+  type ReplicateBucket,
+  type ReplicateMetricKey,
+  type ReplicateViewMode,
+} from "./replicates";
 import {
   barCategories,
   buildBarHighlightIndex,
@@ -58,6 +66,11 @@ export const OverviewChart = memo(function OverviewChart({
   highlightedId: _highlightedId,
   onHover,
   onSelect,
+  replicateBuckets,
+  includeExcluded = false,
+  cutoffCycle = null,
+  viewMode = "cell",
+  onSelectGroup,
 }: {
   kind: OverviewKind;
   visibleRows: OverviewRow[];
@@ -71,21 +84,59 @@ export const OverviewChart = memo(function OverviewChart({
   highlightedId?: number | null;
   onHover: (fileId: number | null) => void;
   onSelect: (fileId: number) => void;
+  replicateBuckets?: ReplicateBucket[];
+  includeExcluded?: boolean;
+  cutoffCycle?: number | null;
+  viewMode?: ReplicateViewMode;
+  onSelectGroup?: (bucketId: string) => void;
 }) {
   const numericCols = useMemo(() => columns.filter((col) => col.chartable), [columns]);
   const defaults = useMemo(() => defaultChartMetrics(kind), [kind]);
-  const [mode, setMode] = useState<ChartMode>("hbar");
-  const [barMetric, setBarMetric] = useState<string>(defaults.bar);
-  const [xMetric, setXMetric] = useState<string>(defaults.x);
-  const [yMetric, setYMetric] = useState<string>(defaults.y);
+  const storedChartMode = useOverviewStore((s) => s.chartMode);
+  const setStoredChartMode = useOverviewStore((s) => s.setChartMode);
+  const storedRepMetric = useOverviewStore((s) => s.repMetric);
+  const setStoredRepMetric = useOverviewStore((s) => s.setRepMetric);
+  const storedBarMetric = useOverviewStore((s) => s.chartBarMetric);
+  const storedXMetric = useOverviewStore((s) => s.chartXMetric);
+  const storedYMetric = useOverviewStore((s) => s.chartYMetric);
+  const setStoredChartMetrics = useOverviewStore((s) => s.setChartMetrics);
+
+  const mode: ChartMode = kind !== "cex" && storedChartMode === "replicate" ? "hbar" : storedChartMode;
+  const setMode = setStoredChartMode;
+  const repMetric = (REPLICATE_TABLE_METRICS.some((m) => m.key === storedRepMetric)
+    ? storedRepMetric
+    : "endSqDischarge") as ReplicateMetricKey;
+  const setRepMetric = (m: ReplicateMetricKey) => setStoredRepMetric(m);
+  const [barMetric, setBarMetric] = useState<string>(storedBarMetric ?? defaults.bar);
+  const [xMetric, setXMetric] = useState<string>(storedXMetric ?? defaults.x);
+  const [yMetric, setYMetric] = useState<string>(storedYMetric ?? defaults.y);
+  useEffect(() => {
+    const patch: { barMetric?: string; xMetric?: string; yMetric?: string } = {};
+    if (barMetric !== storedBarMetric) patch.barMetric = barMetric;
+    if (xMetric !== storedXMetric) patch.xMetric = xMetric;
+    if (yMetric !== storedYMetric) patch.yMetric = yMetric;
+    if (patch.barMetric !== undefined || patch.xMetric !== undefined || patch.yMetric !== undefined) {
+      setStoredChartMetrics(patch);
+    }
+  }, [barMetric, xMetric, yMetric, storedBarMetric, storedXMetric, storedYMetric, setStoredChartMetrics]);
   const [preferredMetric, setPreferredMetric] = useState<string | null>(null);
   const [pinnedAxis, setPinnedAxis] = useState<ScatterAxis | null>(null);
   const autoAxis = scatterRankAxis(xMetric, yMetric, preferredMetric);
   const axis = pinnedAxis ?? autoAxis;
+  const prevViewModeRef = useRef<ReplicateViewMode>(viewMode);
   useEffect(() => {
     setPreferredMetric(null);
     setPinnedAxis(null);
-  }, [kind]);
+    if (kind !== "cex" && storedChartMode === "replicate") setStoredChartMode("hbar");
+  }, [kind, storedChartMode, setStoredChartMode]);
+  useEffect(() => {
+    if (prevViewModeRef.current !== viewMode) {
+      prevViewModeRef.current = viewMode;
+      if (kind === "cex") {
+        setStoredChartMode(viewMode === "replicate" ? "replicate" : "hbar");
+      }
+    }
+  }, [viewMode, kind, setStoredChartMode]);
   const [sortMode, setSortMode] = useState<ChartSortMode>("desc");
   const [rangeMode, setRangeMode] = useState<ChartRangeMode>("auto");
   const [legendEnabled, setLegendEnabled] = useState(true);
@@ -309,7 +360,7 @@ export const OverviewChart = memo(function OverviewChart({
 
   useLayoutEffect(() => {
     const instance = chartRef.current;
-    if (!instance || !height) return;
+    if (!instance || !height || mode === "replicate") return;
     const { textSecondary, textPrimary, gridColor, panelBg, divider, plotBg } = themeColors;
 
     const { points } = prepared;
@@ -652,8 +703,28 @@ export const OverviewChart = memo(function OverviewChart({
     <div className={collapsed ? "hidden" : "flex h-full min-h-0 flex-col overflow-hidden bg-[var(--bg-panel)]"}>
       <div className="flex shrink-0 items-center gap-2 overflow-x-auto whitespace-nowrap border-b border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 py-1 text-[12px]">
         <Segmented<ChartMode> value={mode} onChange={setMode}
-          options={Object.entries(text.chartModes).map(([value, label]) => ({ value: value as ChartMode, label }))} />
-        {mode === "scatter" ? <>
+          options={Object.entries(text.chartModes)
+            .filter(([value]) => kind === "cex" || value !== "replicate")
+            .map(([value, label]) => ({ value: value as ChartMode, label }))} />
+        {mode === "replicate" ? (
+          <>
+            <label className="flex min-w-24 items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+              {text.chartMetric}
+              <select
+                className="cex-input max-w-64"
+                value={repMetric}
+                onChange={(event) => setRepMetric(event.target.value as ReplicateMetricKey)}
+              >
+                {REPLICATE_TABLE_METRICS.map((m) => (
+                  <option key={m.key} value={m.key}>{m.label}{m.unit ? ` (${m.unit})` : ""}</option>
+                ))}
+              </select>
+            </label>
+            <span className="shrink-0 text-[11px] text-[var(--text-tertiary)]">
+              {copy.replicateChartHint}
+            </span>
+          </>
+        ) : mode === "scatter" ? <>
           {metricSelect(text.scatterX, xCol, id => changeScatterMetric("x", id))}
           {metricSelect(text.scatterY, yCol, id => changeScatterMetric("y", id))}
           {scatter && rangeMode === "top15" && (
@@ -728,8 +799,18 @@ export const OverviewChart = memo(function OverviewChart({
         {scatter.missingRank > 0 && <span>{text.scatterMissing(scatter.missingRank, rankCol.label)}</span>}
       </div>}
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        <div ref={containerRef} className="h-full w-full" />
-        {prepared.points.length === 0 && (
+        <div ref={containerRef} className={mode === "replicate" ? "hidden h-full w-full" : "h-full w-full"} />
+        {mode === "replicate" ? (
+          <ReplicateChart
+            buckets={replicateBuckets ?? []}
+            metricKey={repMetric}
+            includeExcluded={includeExcluded}
+            cutoffCycle={cutoffCycle}
+            collapsed={collapsed}
+            onSelectGroup={(bucketId) => onSelectGroup?.(bucketId)}
+            onSelectCell={onSelect}
+          />
+        ) : prepared.points.length === 0 && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[12px] text-[var(--text-secondary)]">
             {text.noPlot}
           </div>

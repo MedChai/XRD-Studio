@@ -5,19 +5,33 @@ import * as Popover from "@radix-ui/react-popover";
 import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import {
   AlertTriangle, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronUp, Check,
-  Download, Layers, Loader2, RefreshCw, RotateCcw, Square, Table2, X,
+  Download, EyeOff, FolderPlus, Layers, Loader2, RefreshCw, RotateCcw, Square, Star, Table2, X,
 } from "lucide-react";
+import { CapsuleButton, CapsuleDivider, CapsuleIsland } from "../../../components/CapsuleIsland";
 import { cn } from "../../../components/cn";
 import { Button, Segmented } from "../../../components/controls";
-import { ecOverviewExport } from "../../../services/engine";
+import { FloatingCapsuleDock } from "../../../components/FloatingCapsuleDock";
+import { clearGlobalToastSuppression, suppressGlobalToast } from "../../../components/Toast";
+import { ecOverviewExport, ecReplicateExport } from "../../../services/engine";
 import { useSelectionStore, useUiStore } from "../../../stores";
+import { useHubStore } from "../../hub/store";
 import { openCexFiles, useCexSession } from "../cex/session";
 import { openChiFiles, useChiSession } from "../chi/session";
 import { scanInProgress, useEcFolderWatch } from "../folderWatch";
 import { t } from "../../../i18n";
+import { jumpToHubInbox } from "../open";
 import { CycleEditor, MenuSection, OverviewMenu, RateSelect } from "./Controls";
+import { overviewItem17Copy as copy } from "./copy";
+import { OverviewQuickAssignPopover, summarizeIgnoreResult } from "./QuickAssignPopover";
 import { OverviewToolbar } from "./Toolbar";
 import { OverviewChart } from "./Chart";
+import { CellMetaPopover, ReplicateGroupManageMenu } from "./ReplicateControls";
+import { ReplicateTable } from "./ReplicateTable";
+import {
+  buildReplicateExportPayload,
+  computeReplicateStats,
+  type ReplicateMemberInfo,
+} from "./replicates";
 import {
   columnHeader,
   detectActivePreset,
@@ -34,7 +48,7 @@ import {
 } from "./columns";
 import {
   buildExportPayload,
-  buildRateIndex,
+  buildRateIndexByMode,
   centerOverviewRow,
   chartSplitState,
   COLLAPSED_CHART_HEIGHT,
@@ -48,6 +62,7 @@ import {
   formatNum,
   groupOverviewRowsByFolder,
   isCexSummary,
+  resolveCellHealth,
   rowCountByKind,
   sortOverviewRows,
   validateBatchSize,
@@ -55,11 +70,42 @@ import {
   type OverviewRow,
   type OverviewTarget,
 } from "./model";
-import { shouldLoadOverviewTarget, useOverviewStore } from "./store";
+import {
+  overviewScopePrefKey,
+  shouldLoadOverviewTarget,
+  useOverviewStore,
+  type OverviewTableDensity,
+} from "./store";
 
 const text = t.ecOverview;
 const isTauri = "__TAURI_INTERNALS__" in window;
 const MAX_COMPARE_SESSIONS = 64;
+export const OVERVIEW_COMPACT_FALLBACK_HEIGHT = 150;
+const OVERVIEW_BULK_FEEDBACK_TTL_MS = 2600;
+const OVERVIEW_BULK_TOAST_SOURCE = "overview-bulk-dock";
+
+/** 当上方表格可视区被拉矮到 < 150px 时回退到标题行紧凑批量条，避免浮岛挡住表格。 */
+export function shouldUseOverviewCompactFallback(heightPx: number | null | undefined): boolean {
+  return heightPx != null && heightPx > 0 && heightPx < OVERVIEW_COMPACT_FALLBACK_HEIGHT;
+}
+
+/** 根据当前标签页决定浮空批量胶囊岛展示的动作集合（CV/EIS 隐藏不适用的 CEX 归入与忽略）。 */
+export function resolveOverviewBulkActions(tab: OverviewKind): {
+  assign: boolean;
+  compare: boolean;
+  exportSelected: boolean;
+  ignore: boolean;
+  clear: boolean;
+} {
+  const isCex = tab === "cex";
+  return {
+    assign: isCex,
+    compare: true,
+    exportSelected: true,
+    ignore: isCex,
+    clear: true,
+  };
+}
 
 function ActivationDetailButton({ row, compact = false }: { row: OverviewRow; compact?: boolean }) {
   if (!isCexSummary(row)) return <span>-</span>;
@@ -191,6 +237,9 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   onOpenDetail: (path: string) => void;
 }) {
   const notify = useUiStore((s) => s.showToast);
+  const activeWorkspace = useSelectionStore((s) => s.activeWorkspace);
+  const ecDocKind = useSelectionStore((s) => s.ecDocKind);
+  const overviewVisible = Boolean(target) && activeWorkspace === "ec" && ecDocKind === "overview";
   const { root: watchRoot, task: watchTask, refreshAndWait: watchRefreshAndWait, cancel: watchCancel } = useEcFolderWatch();
 
   const rows = useOverviewStore((s) => s.rows);
@@ -216,6 +265,26 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   const terminalStatusFilter = useOverviewStore((s) => s.terminalStatusFilter);
   const hideMissingMass = useOverviewStore((s) => s.hideMissingMass);
   const warningsOnly = useOverviewStore((s) => s.warningsOnly);
+  const includeExcluded = useOverviewStore((s) => s.includeExcluded);
+  const isolateProgramInReplicate = useOverviewStore((s) => s.isolateProgramInReplicate);
+  const splitReplicateByRate = useOverviewStore((s) => s.splitReplicateByRate);
+  const rateBucketMode = useOverviewStore((s) => s.rateBucketMode);
+  const hubSchemeFilter = useOverviewStore((s) => s.hubSchemeFilter);
+  const hubSampleFilter = useOverviewStore((s) => s.hubSampleFilter);
+  const hideNoDischarge = useOverviewStore((s) => s.hideNoDischarge);
+  const hideDeadCells = useOverviewStore((s) => s.hideDeadCells);
+  const collapseSnapshotDups = useOverviewStore((s) => s.collapseSnapshotDups);
+  const viewMode = useOverviewStore((s) => s.viewMode);
+  const tableDensity = useOverviewStore((s) => s.tableDensity);
+  const splitByScope = useOverviewStore((s) => s.splitByScope);
+  const setTableDensity = useOverviewStore((s) => s.setTableDensity);
+  const setSplitPref = useOverviewStore((s) => s.setSplitPref);
+  const clearSelectedIds = useOverviewStore((s) => s.clearSelectedIds);
+  const replicateMeta = useOverviewStore((s) => s.replicateMeta);
+  const hubContext = useOverviewStore((s) => s.hubContext);
+  const unlinkedCount = useOverviewStore((s) => s.unlinkedCount);
+  const hubRevision = useSelectionStore((s) => s.hubRevision);
+  const options = useOverviewStore((s) => s.options);
   const baseCycleOverrides = useOverviewStore((s) => s.options.baseCycleOverrides);
   const isGlobalBaseNull = useOverviewStore((s) => s.options.baseCycle == null);
   const loadingList = useOverviewStore((s) => s.loadingList);
@@ -243,7 +312,12 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   const setSelectedForIds = useOverviewStore((s) => s.setSelectedForIds);
   const setHighlightedId = useOverviewStore((s) => s.setHighlightedId);
   const adjustBase = useOverviewStore((s) => s.adjustBase);
+  const annotateCells = useOverviewStore((s) => s.annotateCells);
+  const focusBucket = useOverviewStore((s) => s.focusBucket);
+  const setViewMode = useOverviewStore((s) => s.setViewMode);
   const loadTarget = useOverviewStore((s) => s.loadTarget);
+  const loadHubContext = useOverviewStore((s) => s.loadHubContext);
+  const loadUnlinkedCount = useOverviewStore((s) => s.loadUnlinkedCount);
   const cancelLoading = useOverviewStore((s) => s.cancelLoading);
   const dismissCancelled = useOverviewStore((s) => s.dismissCancelled);
 
@@ -260,10 +334,116 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   });
   const [exporting, setExporting] = useState(false);
   const [comparingBusy, setComparingBusy] = useState(false);
+  const [ignoringBusy, setIgnoringBusy] = useState(false);
+  const [tablePaneHeight, setTablePaneHeight] = useState<number | null>(null);
+  const [bulkDockHeight, setBulkDockHeight] = useState(0);
+  const [replicateDockHeight, setReplicateDockHeight] = useState(0);
+  const [dockHostEl, setDockHostEl] = useState<HTMLDivElement | null>(null);
+  const [bulkFeedback, setBulkFeedback] = useState<{
+    tone: "success" | "warn" | "error";
+    text: string;
+  } | null>(null);
+  const bulkFeedbackTimerRef = useRef<number | null>(null);
+  const tablePaneRef = useRef<HTMLDivElement>(null);
 
+  const dismissBulkFeedback = useCallback(() => {
+    if (bulkFeedbackTimerRef.current != null && typeof window !== "undefined") {
+      window.clearTimeout(bulkFeedbackTimerRef.current);
+      bulkFeedbackTimerRef.current = null;
+    }
+    setBulkFeedback(null);
+  }, []);
+
+  const showBulkFeedback = useCallback((message: string, tone: "success" | "warn" | "error" = "success") => {
+    if (bulkFeedbackTimerRef.current != null && typeof window !== "undefined") {
+      window.clearTimeout(bulkFeedbackTimerRef.current);
+      bulkFeedbackTimerRef.current = null;
+    }
+    if (tone === "error") {
+      notify("error", message);
+      return;
+    }
+    setBulkFeedback({ tone, text: message });
+    if (typeof window !== "undefined") {
+      bulkFeedbackTimerRef.current = window.setTimeout(() => {
+        setBulkFeedback(null);
+        bulkFeedbackTimerRef.current = null;
+      }, OVERVIEW_BULK_FEEDBACK_TTL_MS);
+    }
+  }, [notify]);
+
+  const isReplicateMode = tab === "cex" && viewMode === "replicate";
+  const compactBulkFallback = shouldUseOverviewCompactFallback(tablePaneHeight);
+
+  useEffect(() => {
+    if (!overviewVisible) {
+      clearGlobalToastSuppression(OVERVIEW_BULK_TOAST_SOURCE);
+      if (bulkFeedback) dismissBulkFeedback();
+      return undefined;
+    }
+    if (bulkFeedback && !isReplicateMode && !compactBulkFallback) {
+      const feedbackText = bulkFeedback.text;
+      return suppressGlobalToast(OVERVIEW_BULK_TOAST_SOURCE, {
+        kinds: ["success"],
+        matchText: (msg) => msg === feedbackText,
+      });
+    }
+    clearGlobalToastSuppression(OVERVIEW_BULK_TOAST_SOURCE);
+    return undefined;
+  }, [overviewVisible, bulkFeedback, isReplicateMode, compactBulkFallback, dismissBulkFeedback]);
+
+  useEffect(() => {
+    if (!overviewVisible) return;
+    if (compactBulkFallback && bulkFeedback) {
+      dismissBulkFeedback();
+    }
+  }, [overviewVisible, compactBulkFallback, bulkFeedback, dismissBulkFeedback]);
+
+  useEffect(() => {
+    return () => {
+      if (bulkFeedbackTimerRef.current != null && typeof window !== "undefined") {
+        window.clearTimeout(bulkFeedbackTimerRef.current);
+      }
+      clearGlobalToastSuppression(OVERVIEW_BULK_TOAST_SOURCE);
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = tablePaneRef.current;
+    if (!el) return;
+    const read = (entry?: ResizeObserverEntry) => {
+      const h =
+        entry?.contentRect?.height ??
+        el.getBoundingClientRect().height;
+      setTablePaneHeight(Math.round(h));
+    };
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => read(entries[0]));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [target?.rootId]);
+
+  const scopePrefKey = overviewScopePrefKey(target);
+  const savedSplit = splitByScope[scopePrefKey];
   const chartPanel = usePanelRef();
-  const chartSize = useRef({ collapsed: false, percentage: 42 });
-  const [collapsed, setCollapsed] = useState(false);
+  const chartSize = useRef({
+    collapsed: savedSplit?.collapsed ?? false,
+    percentage: savedSplit?.percentage ?? 42,
+  });
+  const [collapsed, setCollapsed] = useState(savedSplit?.collapsed ?? false);
+  const prevScopePrefRef = useRef(scopePrefKey);
+  useEffect(() => {
+    if (prevScopePrefRef.current === scopePrefKey) return;
+    prevScopePrefRef.current = scopePrefKey;
+    const pref = splitByScope[scopePrefKey];
+    const nextCollapsed = pref?.collapsed ?? false;
+    const nextPct = pref?.percentage ?? 42;
+    chartSize.current = { collapsed: nextCollapsed, percentage: nextPct };
+    setCollapsed(nextCollapsed);
+    if (nextCollapsed) chartPanel.current?.collapse();
+    else chartPanel.current?.resize(`${nextPct}%`);
+  }, [scopePrefKey, splitByScope, chartPanel]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef<Map<number, HTMLTableRowElement>>(new Map());
   const rowByIdRef = useRef<Map<number, OverviewRow>>(new Map());
@@ -318,6 +498,20 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
     loadedTargetKey, hasLoaded, snapshotVersion, loadedRootId, loadedScopeKey, loadTarget,
   ]);
 
+  // 监测总样品库变更（hubRevision）、目录变化与扫描版本变化，自动刷新分组上下文与未归类账本
+  const watchRootVersion = watchRoot && watchRoot.id === targetRootId ? watchRoot.version : null;
+  useEffect(() => {
+    if (targetRootId == null) return;
+    const reqTarget: OverviewTarget = {
+      rootId: targetRootId,
+      scopeKey: targetScopeKey,
+      scopeName: targetScopeName,
+      version: watchRootVersion ?? targetVersion ?? 1,
+    };
+    void loadHubContext(reqTarget);
+    void loadUnlinkedCount(reqTarget);
+  }, [hubRevision, targetRootId, targetScopeKey, targetScopeName, targetVersion, watchRootVersion, loadHubContext, loadUnlinkedCount]);
+
   // 监测侧栏根目录重新扫描完成后，提示已过期或同步更新
   const watchVersionMismatch = Boolean(
     target && watchRoot && watchRoot.id === target.rootId && snapshotVersion != null && watchRoot.version !== snapshotVersion,
@@ -341,16 +535,50 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
       terminalStatusFilter,
       hideMissingMass,
       warningsOnly,
+      hubSchemeFilter,
+      hubSampleFilter,
+      hubContext,
+      hideNoDischarge,
+      hideDeadCells,
     }),
     [
       rows, tab, folderFilter, search, minCycles,
       changeFilter, timeField, timePreset, timeFrom, timeTo,
       programTypeFilter, terminalStatusFilter, hideMissingMass, warningsOnly,
+      hubSchemeFilter, hubSampleFilter, hubContext, hideNoDischarge, hideDeadCells,
     ],
   );
   const filteredRows = useMemo(() => hideErrors ? matchingRows.filter((r) => r.state !== "error") : matchingRows,
     [matchingRows, hideErrors]);
-  const rateIndex = useMemo(() => buildRateIndex(rows), [rows]);
+  const rateBuilt = useMemo(
+    () => buildRateIndexByMode(rows, rateBucketMode, options.rateTolerancePct),
+    [rows, rateBucketMode, options.rateTolerancePct],
+  );
+  const rateIndex = rateBuilt.index;
+  const replicateStats = useMemo(
+    () => (tab === "cex"
+      ? computeReplicateStats(filteredRows, replicateMeta, {
+          options,
+          hubContext,
+          hubSchemeFilter,
+          hubSampleFilter,
+          rateBucketMode,
+          collapseSnapshotDups,
+          rateIndex,
+          rateFallbackIds: rateBuilt.fallbackIds,
+          tableRate,
+          programTypeFilter,
+          isolateProgramInReplicate,
+          splitByRate: splitReplicateByRate,
+          includeExcluded,
+        })
+      : null),
+    [
+      tab, filteredRows, replicateMeta, options, hubContext, hubSchemeFilter, hubSampleFilter,
+      rateBucketMode, collapseSnapshotDups, rateIndex, rateBuilt.fallbackIds, tableRate,
+      programTypeFilter, isolateProgramInReplicate, splitReplicateByRate, includeExcluded,
+    ],
+  );
   const rates = useMemo(() => rateCounts(filteredRows, rateIndex), [filteredRows, rateIndex]);
   const rateColumns = useMemo(
     () => (tab === "cex" ? collectRateColumns(filteredRows) : []),
@@ -418,9 +646,37 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   );
   const allVisibleSelected = visibleIds.length > 0 && selectedVisibleRows.length === visibleIds.length;
   const someVisibleSelected = selectedVisibleRows.length > 0 && !allVisibleSelected;
+  const selectedFileIds = useMemo(() => selectedVisibleRows.map((r) => r.fileId), [selectedVisibleRows]);
+  const selectedDigests = useMemo(() => selectedVisibleRows.map((r) => r.digest), [selectedVisibleRows]);
+  const selectedUniqueCount = useMemo(() => {
+    const seen = new Set<string>();
+    let fallback = 0;
+    for (const r of selectedVisibleRows) {
+      if (r.digest) seen.add(r.digest);
+      else fallback += 1;
+    }
+    return seen.size + fallback;
+  }, [selectedVisibleRows]);
   useEffect(() => {
     if (selectAllRef.current) selectAllRef.current.indeterminate = someVisibleSelected;
   }, [someVisibleSelected]);
+
+  // 零分组时自动收起底部空白统计图，给待归类列表与指引留出更多空间
+  const replicateBucketCount = replicateStats?.buckets.length ?? 0;
+  const autoCollapsedRef = useRef(false);
+  useEffect(() => {
+    if (tab !== "cex" || viewMode !== "replicate") {
+      autoCollapsedRef.current = false;
+      return;
+    }
+    if (replicateBucketCount === 0 && !chartSize.current.collapsed) {
+      autoCollapsedRef.current = true;
+      chartPanel.current?.collapse();
+    } else if (replicateBucketCount > 0 && autoCollapsedRef.current) {
+      autoCollapsedRef.current = false;
+      chartPanel.current?.resize(`${chartSize.current.percentage || 42}%`);
+    }
+  }, [tab, viewMode, replicateBucketCount, chartPanel]);
 
   // Synchronously maintain O(1) row lookup for delegated tbody events.
   rowByIdRef.current = useMemo(() => {
@@ -472,8 +728,39 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   }, [onOpenDetail]);
 
   const handleCollapseChart = useCallback(() => {
+    autoCollapsedRef.current = false;
     chartPanel.current?.collapse();
-  }, [chartPanel]);
+    if (target) {
+      setSplitPref(scopePrefKey, { percentage: chartSize.current.percentage, collapsed: true });
+    }
+  }, [chartPanel, target, setSplitPref, scopePrefKey]);
+
+  const applySplitPreset = useCallback((mode: "table" | "chart") => {
+    autoCollapsedRef.current = false;
+    const pct = mode === "table" ? 26 : 56;
+    chartSize.current = { collapsed: false, percentage: pct };
+    setCollapsed(false);
+    chartPanel.current?.resize(`${pct}%`);
+    if (target) setSplitPref(scopePrefKey, { percentage: pct, collapsed: false });
+  }, [chartPanel, target, setSplitPref, scopePrefKey]);
+
+  async function handleBulkIgnore() {
+    if (!target || !selectedFileIds.length) return;
+    setIgnoringBusy(true);
+    try {
+      const res = await useHubStore.getState().ignoreEcByFileIds({
+        rootId: target.rootId,
+        fileIds: selectedFileIds,
+      });
+      if (!res) return;
+      const msg = summarizeIgnoreResult(res, selectedFileIds.length);
+      if (shouldUseOverviewCompactFallback(tablePaneHeight)) notify("success", msg);
+      else showBulkFeedback(msg, "success");
+      clearSelectedIds(selectedFileIds);
+    } finally {
+      setIgnoringBusy(false);
+    }
+  }
 
   const chartRateControl = useMemo(
     () => (tab === "cex" ? <RateSelect side="chart" counts={rates} total={filteredRows.length} /> : false),
@@ -482,9 +769,14 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
 
   useLayoutEffect(() => {
     if (!focus) return;
+    if (tab === "cex" && viewMode === "replicate") {
+      const el = scrollRef.current?.querySelector<HTMLElement>(`tr[data-file-id="${focus.fileId}"]`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
     const row = rowRefs.current.get(focus.fileId);
     if (row && scrollRef.current) centerOverviewRow(scrollRef.current, row);
-  }, [focus]);
+  }, [focus, tab, viewMode]);
 
   function applyPreset(presetId: OverviewColumnPresetId) {
     const nextIds = resolvePresetColumnIds(tab, presetId, rateColumns);
@@ -612,14 +904,113 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
     }
   }
 
+  const handleSelectBucketFromChart = useCallback((bucketId: string) => {
+    focusBucket(bucketId);
+    const el = scrollRef.current?.querySelector<HTMLElement>(`tr[data-bucket-id="${CSS.escape(bucketId)}"]`);
+    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [focusBucket]);
+
+  const handleSelectCellFromChart = useCallback((fileId: number) => {
+    if (tab === "cex" && viewMode === "replicate") {
+      const ownerBucket = replicateStats?.buckets.find((b) =>
+        b.members.some((m) => m.row.fileId === fileId),
+      );
+      if (ownerBucket) {
+        focusBucket(ownerBucket.bucketId);
+        locate(fileId);
+        return;
+      }
+      setViewMode("cell");
+      locate(fileId);
+      return;
+    }
+    locate(fileId);
+  }, [tab, viewMode, replicateStats, focusBucket, locate, setViewMode]);
+
+  const handleToggleStar = useCallback(async (row: OverviewRow, member?: ReplicateMemberInfo) => {
+    const digest = member?.digest || row.digest;
+    if (!digest) return;
+    const next = !(member?.annotation?.starred === true);
+    const inheritFromDigest =
+      member && member.matchSource !== "digest" && member.matchedDigest && member.matchedDigest !== digest
+        ? member.matchedDigest
+        : undefined;
+    const res = await annotateCells([{
+      digest,
+      ...(inheritFromDigest ? { inheritFromDigest } : {}),
+      relativePath: row.relativePath,
+      fileName: row.fileName,
+      size: row.size,
+      mtimeNs: row.mtimeNs,
+      starred: next,
+    }]);
+    if (!res.ok) notify("error", res.error || "更新星标失败");
+  }, [annotateCells, notify]);
+
+  async function handleReplicateExport(fmt: "xlsx" | "csv") {
+    if (!replicateStats || !replicateStats.buckets.length) {
+      notify("error", "当前没有可导出的平行电池统计组");
+      return;
+    }
+    const defaultName = `平行电池统计_${target?.scopeName || "root"}.${fmt}`;
+    let savePath: string | undefined;
+    if (isTauri) {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const chosen = await save({
+        defaultPath: defaultName,
+        filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }],
+      });
+      if (!chosen) return;
+      savePath = chosen;
+    }
+    setExporting(true);
+    try {
+      const schemeFilterLabel = hubSchemeFilter === "all"
+        ? "全部方案"
+        : hubSchemeFilter === "unlinked"
+          ? "仅看未归类"
+          : (hubContext.schemes.find((sc) => sc.id === hubSchemeFilter)?.name ?? `方案#${hubSchemeFilter}`);
+      const sheets = buildReplicateExportPayload(replicateStats, {
+        scopeName: target?.scopeName || "根目录",
+        tableRate,
+        programTypeFilter,
+        isolateProgramInReplicate,
+        splitByRate: splitReplicateByRate,
+        includeExcluded,
+        rateBucketMode,
+        collapseSnapshotDups,
+        schemeFilterLabel,
+        options,
+      });
+      const res = await ecReplicateExport({
+        format: fmt,
+        path: savePath,
+        overwrite: Boolean(savePath),
+        ...sheets,
+      });
+      if (!res.ok) {
+        notify("error", res.error || "导出失败");
+        return;
+      }
+      const filename = res.data.path.split(/[\\/]/).pop() ?? res.data.path;
+      const extraHint = res.data.extraPaths.length ? `（另含 ${res.data.extraPaths.length} 份明细 CSV）` : "";
+      notify("success", `已导出 ${res.data.summaryRows} 组 / ${res.data.detailRows} 条明细 · ${filename}${extraHint}`);
+    } finally {
+      setExporting(false);
+    }
+  }
+
   function renderDataRow(row: OverviewRow) {
     const isFocus = focus?.fileId === row.fileId;
+    const member = replicateStats?.byFileId.get(row.fileId);
     return (
       <OverviewTableRow
         key={row.fileId}
         row={row}
+        member={member}
         visibleColumns={visibleColumns}
         checked={selectedIds.has(row.fileId)}
+        density={tableDensity}
         isFocus={isFocus}
         focusSeq={isFocus ? focus!.seq : 0}
         isPreview={preview?.fileId === row.fileId}
@@ -628,10 +1019,41 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
         isGlobalBaseNull={isGlobalBaseNull}
         onToggleSelected={toggleSelected}
         onAdjustBase={adjustBase}
+        onToggleStar={handleToggleStar}
         registerRowRef={registerRowRef}
       />
     );
   }
+
+  const bulkActions = resolveOverviewBulkActions(tab);
+  const showDetailBulkDock =
+    Boolean(target)
+    && !isReplicateMode
+    && !compactBulkFallback
+    && (selectedVisibleRows.length > 0 || Boolean(bulkFeedback));
+  const showHeaderBulkFallback =
+    Boolean(target)
+    && !isReplicateMode
+    && compactBulkFallback
+    && selectedVisibleRows.length > 0;
+  const reservedBottomPx = isReplicateMode
+    ? (replicateDockHeight > 0 ? Math.max(64, replicateDockHeight + 24) : 0)
+    : (showDetailBulkDock ? Math.max(64, bulkDockHeight + 24) : 0);
+
+  useEffect(() => {
+    if (selectedVisibleRows.length > 0 && bulkFeedback) {
+      dismissBulkFeedback();
+    }
+  }, [selectedVisibleRows.length, bulkFeedback, dismissBulkFeedback]);
+
+  useEffect(() => {
+    if (isReplicateMode && bulkFeedback) {
+      dismissBulkFeedback();
+    }
+    if (isReplicateMode && bulkDockHeight !== 0) {
+      setBulkDockHeight(0);
+    }
+  }, [isReplicateMode, bulkFeedback, bulkDockHeight, dismissBulkFeedback]);
 
   if (!target) {
     return (
@@ -670,19 +1092,135 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-panel)]">
-      {/* 顶部标题、Tab 与主操作 */}
+      {/* 顶部标题、Tab、精简账本芯片 / 矮屏降级紧凑批量条 */}
       <div className="flex shrink-0 items-center gap-2 overflow-x-auto whitespace-nowrap border-b border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 py-1.5 text-[12px]">
-        <div className="flex min-w-24 items-center gap-1.5" title={`${target.scopeKey || target.scopeName} · v${snapshotVersion ?? target.version}`}>
+        <div className="flex min-w-20 items-center gap-1.5" title={`${target.scopeKey || target.scopeName} · v${snapshotVersion ?? target.version}`}>
           <Table2 size={15} className="shrink-0 text-[var(--accent)]" />
           <span className="truncate font-semibold">{text.title} · {target.scopeName}</span>
         </div>
         <Segmented<OverviewKind> value={tab} onChange={setTab}
           options={([ "cex", "CV", "EIS" ] as const).map(value => ({ value, label: `${text.tabs[value]} (${counts[value]})` }))} />
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          <Button kind="primary" className="px-2 text-[12px]" disabled={comparingBusy || !compareCount}
-            onClick={() => void handleCompare()} title={text.compareHint}>
-            <Layers size={13} /> {text.compare} ({compareCount})
-          </Button>
+          {showHeaderBulkFallback ? (
+            <div
+              data-overview-bulk-bar="true"
+              data-overview-bulk-fallback="true"
+              className="flex shrink-0 items-center gap-1.5 rounded-[var(--radius-button)] border border-[color-mix(in_srgb,var(--accent)_35%,var(--divider))] bg-[color-mix(in_srgb,var(--accent)_8%,var(--bg-panel))] px-2 py-0.5"
+            >
+              <span className="text-[11px] font-medium tabular-nums text-[var(--accent)]">
+                {copy.bulkSelectedSummary(selectedVisibleRows.length, selectedUniqueCount)}
+              </span>
+              {bulkActions.assign && (
+                <OverviewQuickAssignPopover
+                  fileIds={selectedFileIds}
+                  digests={selectedDigests}
+                  rootId={target.rootId}
+                  title="将所选文件归入总样品库"
+                  onDone={(doneIds) => clearSelectedIds(doneIds)}
+                  trigger={
+                    <Button kind="primary" className="h-6 px-2 text-[11px]">
+                      <FolderPlus size={12} /> {copy.bulkAssign}
+                    </Button>
+                  }
+                />
+              )}
+              {bulkActions.ignore && (
+                <Button
+                  kind="secondary"
+                  className="h-6 px-2 text-[11px]"
+                  disabled={ignoringBusy}
+                  onClick={() => void handleBulkIgnore()}
+                >
+                  <EyeOff size={12} /> {copy.bulkIgnore}
+                </Button>
+              )}
+              <Button kind="secondary" className="h-6 px-2 text-[11px]" disabled={comparingBusy || !compareCount}
+                onClick={() => void handleCompare()} title={text.compareHint}>
+                <Layers size={12} /> {text.compare} ({compareCount})
+              </Button>
+              <button
+                type="button"
+                aria-label="取消勾选"
+                title="取消当前勾选"
+                onClick={() => clearSelectedIds(selectedFileIds)}
+                className="rounded p-0.5 text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ) : (
+            <>
+              {unlinkedCount.totalPendingEcCount > 0 && (
+                <div
+                  data-hub-unlinked-chip="true"
+                  className="inline-flex shrink-0 items-center overflow-hidden rounded-full border border-[color-mix(in_srgb,var(--accent)_32%,var(--divider))] bg-[color-mix(in_srgb,var(--accent)_8%,var(--bg-panel))] text-[11px]"
+                >
+                  <Popover.Root>
+                    <Popover.Trigger asChild>
+                      <button
+                        type="button"
+                        className="px-2 py-0.5 font-medium tabular-nums text-[var(--text-primary)] hover:bg-[color-mix(in_srgb,var(--accent)_14%,transparent)]"
+                        title="点击查看完整待归类账本明细"
+                      >
+                        {copy.unlinkedChip(
+                          unlinkedCount.totalPendingEcCount,
+                          unlinkedCount.strictValidPendingEcCount ?? unlinkedCount.validPendingEcCount ?? 0,
+                        )}
+                      </button>
+                    </Popover.Trigger>
+                    <Popover.Portal>
+                      <Popover.Content
+                        align="end"
+                        sideOffset={6}
+                        className="z-50 w-80 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-3 text-[12px] shadow-[var(--shadow-dialog)] backdrop-blur-2xl"
+                      >
+                        <div className="mb-1.5 font-semibold text-[var(--text-primary)]">{copy.unlinkedLedgerTitle}</div>
+                        <div className="rounded-[var(--radius-input)] bg-[var(--bg-panel)] px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
+                          {copy.unlinkedLedgerFormula(unlinkedCount)}
+                        </div>
+                        <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                          {copy.formatUnlinkedBannerText(unlinkedCount)}
+                          {unlinkedCount.ignoredEcCount > 0 && (
+                            <span className="ml-1">{copy.unlinkedBannerIgnoredHint(unlinkedCount.ignoredEcCount)}</span>
+                          )}
+                        </p>
+                        <div className="mt-2.5 flex justify-end">
+                          <Button
+                            kind="primary"
+                            className="h-6 px-2.5 text-[11px]"
+                            onClick={() => jumpToHubInbox("ec", {
+                              rootId: target.rootId,
+                              scopeKey: target.scopeKey,
+                              scopeName: target.scopeName,
+                            })}
+                          >
+                            {copy.unlinkedBannerButton}
+                          </Button>
+                        </div>
+                      </Popover.Content>
+                    </Popover.Portal>
+                  </Popover.Root>
+                  <button
+                    type="button"
+                    onClick={() => jumpToHubInbox("ec", {
+                      rootId: target.rootId,
+                      scopeKey: target.scopeKey,
+                      scopeName: target.scopeName,
+                    })}
+                    className="border-l border-[color-mix(in_srgb,var(--accent)_28%,var(--divider))] bg-[var(--accent)] px-2 py-0.5 font-medium text-white hover:opacity-90"
+                  >
+                    {copy.unlinkedGoLink}
+                  </button>
+                </div>
+              )}
+              {!(showDetailBulkDock && selectedVisibleRows.length > 0) && (
+                <Button kind="primary" className="px-2 text-[12px]" disabled={comparingBusy || !compareCount}
+                  onClick={() => void handleCompare()} title={text.compareHint}>
+                  <Layers size={13} /> {text.compare} ({compareCount})
+                </Button>
+              )}
+            </>
+          )}
           <OverviewMenu align="end" disabled={exporting || !sortedRows.length}
             label={<><Download size={13} /> {text.exportMenu}</>}>
             {[false, true].map(onlySelected => {
@@ -700,6 +1238,30 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
                 </MenuSection>
               );
             })}
+            {tab === "cex" && (
+              <MenuSection title={text.exportReplicateSection}>
+                <Popover.Close asChild>
+                  <button
+                    type="button"
+                    disabled={!replicateStats?.buckets.length}
+                    onClick={() => void handleReplicateExport("xlsx")}
+                    className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)] disabled:opacity-40"
+                  >
+                    {text.exportReplicateXlsx}
+                  </button>
+                </Popover.Close>
+                <Popover.Close asChild>
+                  <button
+                    type="button"
+                    disabled={!replicateStats?.buckets.length}
+                    onClick={() => void handleReplicateExport("csv")}
+                    className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)] disabled:opacity-40"
+                  >
+                    {text.exportReplicateCsv}
+                  </button>
+                </Popover.Close>
+              </MenuSection>
+            )}
           </OverviewMenu>
           <Button className="px-2 text-[12px]" onClick={() => void handleRefresh(isStale)} disabled={loadingList || watchScanning}>
             <RefreshCw size={13} className={watchScanning ? "animate-spin" : undefined} /> {isStale ? text.rescan : text.refresh}
@@ -718,7 +1280,13 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
 
       <OverviewToolbar folders={folders} rates={rates} total={counts[tab]} visible={sortedRows.length}
         errors={matchingRows.filter(row => row.state === "error").length} filtered={filteredRows.length}>
-        <OverviewMenu wide label={`${text.views} · ${activeName} (${visibleColumns.length})`}>
+        {tab === "cex" && viewMode === "replicate" ? (
+          <ReplicateGroupManageMenu
+            allBucketIds={(replicateStats?.buckets ?? []).map((b) => b.bucketId)}
+          />
+        ) : (
+          <>
+            <OverviewMenu wide label={`${text.views} · ${activeName} (${visibleColumns.length})`}>
           <MenuSection title={text.presets}>
             {columnPresets.map(preset => (
               <button key={preset.id} type="button" title={preset.description} aria-pressed={preset.id === activePresetId}
@@ -764,6 +1332,34 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
             })}
           </div>
         </OverviewMenu>
+          </>
+        )}
+        <div className="ml-1 flex shrink-0 items-center gap-1 border-l border-[var(--divider)] pl-2">
+          <button
+            type="button"
+            onClick={() => setTableDensity(tableDensity === "compact" ? "comfortable" : "compact")}
+            className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
+            title="切换表格行高密度"
+          >
+            {tableDensity === "compact" ? copy.densityCompact : copy.densityComfortable}
+          </button>
+          <button
+            type="button"
+            onClick={() => applySplitPreset("table")}
+            className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
+            title="压缩图表区域，多看表格行"
+          >
+            {copy.layoutTableFirst}
+          </button>
+          <button
+            type="button"
+            onClick={() => applySplitPreset("chart")}
+            className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
+            title="放大图表区域"
+          >
+            {copy.layoutChartFirst}
+          </button>
+        </div>
       </OverviewToolbar>
 
       {/* 醒目进度横幅（扫描 / 汇总解析 / 口径重算 / 已取消） */}
@@ -856,98 +1452,293 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
       <div className="min-h-0 flex-1">
         <Group orientation="vertical" id="ec-overview-split">
           <Panel defaultSize="58%" minSize="20%">
-            <div ref={scrollRef} className="h-full overflow-auto [container-type:inline-size]">
-              <table className="w-max min-w-full border-separate border-spacing-0 text-[12px] [&_tbody_td]:border-b [&_tbody_td]:border-[var(--divider)]">
-                <thead className="sticky top-0 z-20 bg-[var(--bg-app)] text-[11px] text-[var(--text-secondary)] [&_th]:border-b [&_th]:border-[var(--divider)] [&_th]:bg-[var(--bg-app)]">
-                  <tr className="border-b border-[var(--divider)]">
-                    <th className="sticky left-0 z-30 w-8 bg-[var(--bg-app)] px-2 py-1.5 text-center">
-                      <input
-                        ref={selectAllRef}
-                        type="checkbox"
-                        aria-label="全选当前可见行"
-                        checked={allVisibleSelected}
-                        onChange={(event) => setSelectedForIds(visibleIds, event.target.checked)}
-                      />
-                    </th>
-                    {visibleColumns.map((col) => {
-                      const activeSort = sort?.columnId === col.id ? sort.direction : null;
-                      return (
-                        <th
-                          key={col.id}
-                          style={{ minWidth: col.minWidth }}
-                          className={cn(
-                            "select-none whitespace-nowrap px-2 py-1.5 font-medium",
-                            col.align === "right" ? "text-right" : "text-left",
-                          )}
-                        >
-                          <button
-                            type="button"
-                            title={col.id === "retention" ? text.retentionTip : columnHeader(col)}
-                            onClick={() => toggleSort(col.id)}
-                            className={cn(
-                              "inline-flex items-center gap-1 hover:text-[var(--text-primary)]",
-                              col.align === "right" && "ml-auto flex-row-reverse",
-                            )}
-                          >
-                            <span>{col.shortLabel ?? col.label}{col.unit ? ` (${col.unit})` : ""}</span>
-                            {activeSort === "asc" && <ArrowUp size={11} />}
-                            {activeSort === "desc" && <ArrowDown size={11} />}
-                          </button>
-                        </th>
-                      );
-                    })}
-                  </tr>
-                </thead>
-                <tbody
-                  onMouseOver={handleTableMouseOver}
-                  onMouseLeave={handleTableMouseLeave}
-                  onClick={handleTableClick}
-                  onDoubleClick={handleTableDoubleClick}
-                >
-                  {focus && <tr data-pad="before" aria-hidden="true" />}
-                  {preview && renderDataRow(preview)}
-                  {sortedRows.length === 0 ? (
-                    <tr>
-                      <td colSpan={visibleColumns.length + 1} className="py-10 text-center text-[12px] text-[var(--text-secondary)]">
-                        {loadingList ? "正在扫描目录快照…" : "当前筛选条件下没有文件"}
-                      </td>
-                    </tr>
-                  ) : groupByFolder ? (
-                    groups.map((group) => {
-                      const collapsed = collapsedFolders.has(group.key);
-                      const Chevron = collapsed ? ChevronRight : ChevronDown;
-                      return (
-                        <GroupRows
-                          key={group.key}
-                          groupKey={group.key}
-                          label={group.label}
-                          count={group.rows.length}
-                          colSpan={visibleColumns.length + 1}
-                          collapsed={collapsed}
-                          onToggle={toggleFolderCollapsed}
-                          Chevron={Chevron}
-                        >
-                          {!collapsed && group.rows.map(renderDataRow)}
-                        </GroupRows>
-                      );
-                    })
+            <div ref={tablePaneRef} className="relative h-full min-h-0">
+              <div ref={scrollRef} className="h-full overflow-auto [container-type:inline-size]">
+                <div style={reservedBottomPx > 0 ? { paddingBottom: reservedBottomPx } : undefined}>
+                  {isReplicateMode ? (
+                    <ReplicateTable
+                      buckets={replicateStats?.buckets ?? []}
+                      nonCyclingSamples={replicateStats?.nonCyclingSamples ?? []}
+                      unlinkedMembers={replicateStats?.unlinkedMembers ?? []}
+                      cutoffCycle={options.cutoffCycle}
+                      focus={focus}
+                      totalCexRows={counts.cex}
+                      hasActiveFilters={Boolean(
+                        search.trim()
+                        || folderFilter
+                        || tableRate
+                        || minCycles > 0
+                        || changeFilter !== "all"
+                        || timePreset !== "all"
+                        || programTypeFilter !== "all"
+                        || terminalStatusFilter !== "all"
+                        || hideMissingMass
+                        || warningsOnly
+                        || hubSchemeFilter !== "all"
+                        || hubSampleFilter !== "all"
+                        || hideDeadCells,
+                      )}
+                      onClearFilters={() => useOverviewStore.getState().resetCondition("filters")}
+                      onSwitchToCells={() => setViewMode("cell")}
+                      onOpenDetail={onOpenDetail}
+                      onLocateCell={handleSelectCellFromChart}
+                      dockHost={dockHostEl}
+                      dockActive={overviewVisible && isReplicateMode}
+                      compactFallback={compactBulkFallback}
+                      onReserveBottom={setReplicateDockHeight}
+                    />
                   ) : (
-                    sortedRows.map(renderDataRow)
+                  <table className="w-max min-w-full border-separate border-spacing-0 text-[12px] [&_tbody_td]:border-b [&_tbody_td]:border-[var(--divider)]">
+                    <thead className="sticky top-0 z-20 bg-[var(--bg-app)] text-[11px] text-[var(--text-secondary)] [&_th]:border-b [&_th]:border-[var(--divider)] [&_th]:bg-[var(--bg-app)]">
+                      <tr className="border-b border-[var(--divider)]">
+                        <th className="sticky left-0 z-30 w-8 bg-[var(--bg-app)] px-2 py-1.5 text-center">
+                          <input
+                            ref={selectAllRef}
+                            type="checkbox"
+                            aria-label="全选当前可见行"
+                            checked={allVisibleSelected}
+                            onChange={(event) => setSelectedForIds(visibleIds, event.target.checked)}
+                          />
+                        </th>
+                        {visibleColumns.map((col) => {
+                          const activeSort = sort?.columnId === col.id ? sort.direction : null;
+                          return (
+                            <th
+                              key={col.id}
+                              style={{ minWidth: col.minWidth }}
+                              className={cn(
+                                "select-none whitespace-nowrap px-2 py-1.5 font-medium",
+                                col.align === "right" ? "text-right" : "text-left",
+                              )}
+                            >
+                              <button
+                                type="button"
+                                title={col.id === "retention" ? text.retentionTip : columnHeader(col)}
+                                onClick={() => toggleSort(col.id)}
+                                className={cn(
+                                  "inline-flex items-center gap-1 hover:text-[var(--text-primary)]",
+                                  col.align === "right" && "ml-auto flex-row-reverse",
+                                )}
+                              >
+                                <span>{col.shortLabel ?? col.label}{col.unit ? ` (${col.unit})` : ""}</span>
+                                {activeSort === "asc" && <ArrowUp size={11} />}
+                                {activeSort === "desc" && <ArrowDown size={11} />}
+                              </button>
+                            </th>
+                          );
+                        })}
+                      </tr>
+                    </thead>
+                    <tbody
+                      onMouseOver={handleTableMouseOver}
+                      onMouseLeave={handleTableMouseLeave}
+                      onClick={handleTableClick}
+                      onDoubleClick={handleTableDoubleClick}
+                    >
+                      {focus && <tr data-pad="before" aria-hidden="true" />}
+                      {preview && renderDataRow(preview)}
+                      {sortedRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={visibleColumns.length + 1} className="py-10 text-center text-[12px] text-[var(--text-secondary)]">
+                            {loadingList ? "正在扫描目录快照…" : "当前筛选条件下没有文件"}
+                          </td>
+                        </tr>
+                      ) : groupByFolder ? (
+                        groups.map((group) => {
+                          const collapsed = collapsedFolders.has(group.key);
+                          const Chevron = collapsed ? ChevronRight : ChevronDown;
+                          return (
+                            <GroupRows
+                              key={group.key}
+                              groupKey={group.key}
+                              label={group.label}
+                              count={group.rows.length}
+                              colSpan={visibleColumns.length + 1}
+                              collapsed={collapsed}
+                              onToggle={toggleFolderCollapsed}
+                              Chevron={Chevron}
+                            >
+                              {!collapsed && group.rows.map(renderDataRow)}
+                            </GroupRows>
+                          );
+                        })
+                      ) : (
+                        sortedRows.map(renderDataRow)
+                      )}
+                      {focus && <tr data-pad="after" aria-hidden="true" />}
+                    </tbody>
+                  </table>
                   )}
-                  {focus && <tr data-pad="after" aria-hidden="true" />}
-                </tbody>
-              </table>
+                </div>
+              </div>
+
+              {/* 按样品统计 · 未归类浮空胶囊岛挂载宿主 */}
+              <div ref={setDockHostEl} className="pointer-events-none absolute inset-0 z-30" />
+
+              {/* 单颗明细表 · 底部中央深色灵动批量操作胶囊岛 */}
+              <FloatingCapsuleDock
+                position="bottom"
+                align="center"
+                offsetPx={14}
+                zIndex={30}
+                open={showDetailBulkDock}
+                onMeasureHeight={setBulkDockHeight}
+              >
+                {selectedVisibleRows.length > 0 ? (
+                  <CapsuleIsland
+                    tone="dark"
+                    size="md"
+                    data-overview-bulk-bar="true"
+                    data-overview-bulk-dock="true"
+                    role="region"
+                    aria-label="性能总览批量操作"
+                    className="gap-1 px-2.5 py-1"
+                  >
+                    <span className="shrink-0 pl-1 pr-1 text-[12px] font-medium tabular-nums text-white/95">
+                      {copy.bulkSelectedCompact(selectedVisibleRows.length, selectedUniqueCount)}
+                    </span>
+                    <CapsuleDivider tone="dark" />
+                    {bulkActions.assign && (
+                      <OverviewQuickAssignPopover
+                        fileIds={selectedFileIds}
+                        digests={selectedDigests}
+                        rootId={target.rootId}
+                        align="start"
+                        side="top"
+                        title="将所选文件归入总样品库"
+                        onFeedback={showBulkFeedback}
+                        onDone={(doneIds) => clearSelectedIds(doneIds)}
+                        trigger={
+                          <CapsuleButton tone="dark" size="sm" primary>
+                            <FolderPlus size={12} /> {copy.bulkAssign}
+                          </CapsuleButton>
+                        }
+                      />
+                    )}
+                    {bulkActions.compare && (
+                      <CapsuleButton
+                        tone="dark"
+                        size="sm"
+                        disabled={comparingBusy || !compareCount}
+                        onClick={() => void handleCompare()}
+                        title={text.compareHint}
+                      >
+                        <Layers size={12} /> {copy.bulkCompare(compareCount)}
+                      </CapsuleButton>
+                    )}
+                    {bulkActions.exportSelected && (
+                      <Popover.Root>
+                        <Popover.Trigger asChild>
+                          <CapsuleButton
+                            tone="dark"
+                            size="sm"
+                            disabled={exporting || !selectedVisibleRows.length}
+                            title="导出当前勾选的可见行"
+                          >
+                            <Download size={12} /> {copy.bulkExportSelected}
+                            <ChevronDown size={11} className="opacity-75" />
+                          </CapsuleButton>
+                        </Popover.Trigger>
+                        <Popover.Portal>
+                          <Popover.Content
+                            side="top"
+                            align="center"
+                            sideOffset={8}
+                            avoidCollisions
+                            collisionPadding={10}
+                            className="capsule-popover z-50 w-40 p-1 text-[12px] text-[var(--text-primary)]"
+                          >
+                            {(["xlsx", "csv"] as const).map((fmt) => (
+                              <Popover.Close asChild key={fmt}>
+                                <button
+                                  type="button"
+                                  disabled={!selectedVisibleRows.length}
+                                  onClick={() => void handleExport(fmt, true)}
+                                  className="block w-full rounded-[var(--radius-control)] px-2.5 py-1.5 text-left hover:bg-[var(--hover)] disabled:opacity-40"
+                                >
+                                  {fmt === "xlsx" ? "Excel (.xlsx)" : "CSV (.csv)"}
+                                </button>
+                              </Popover.Close>
+                            ))}
+                          </Popover.Content>
+                        </Popover.Portal>
+                      </Popover.Root>
+                    )}
+                    {bulkActions.ignore && (
+                      <CapsuleButton
+                        tone="dark"
+                        size="sm"
+                        disabled={ignoringBusy}
+                        onClick={() => void handleBulkIgnore()}
+                        title="在总样品库收件箱中标记忽略（自动跳过已归属文件）"
+                      >
+                        <EyeOff size={12} /> {copy.bulkIgnore}
+                      </CapsuleButton>
+                    )}
+                    <CapsuleDivider tone="dark" />
+                    {bulkActions.clear && (
+                      <CapsuleButton
+                        tone="dark"
+                        size="sm"
+                        aria-label="清空勾选"
+                        title="清空当前勾选"
+                        onClick={() => clearSelectedIds(selectedFileIds)}
+                      >
+                        <X size={12} /> {copy.bulkClear}
+                      </CapsuleButton>
+                    )}
+                  </CapsuleIsland>
+                ) : bulkFeedback ? (
+                  <CapsuleIsland
+                    tone={bulkFeedback.tone === "success" ? "success" : "dark"}
+                    size="sm"
+                    data-overview-bulk-feedback="true"
+                    role="status"
+                    aria-live="polite"
+                    className="px-3 py-1"
+                  >
+                    {bulkFeedback.tone === "success" ? (
+                      <Check size={13} className="shrink-0 text-[#a7f3d0]" />
+                    ) : (
+                      <AlertTriangle size={13} className="shrink-0 text-amber-300" />
+                    )}
+                    <span className="max-w-[min(70vw,420px)] truncate text-[12px]">
+                      {bulkFeedback.text}
+                    </span>
+                    <CapsuleButton
+                      tone={bulkFeedback.tone === "success" ? "success" : "dark"}
+                      size="sm"
+                      circle
+                      aria-label="关闭反馈"
+                      onClick={dismissBulkFeedback}
+                      className="h-5 w-5"
+                    >
+                      <X size={11} />
+                    </CapsuleButton>
+                  </CapsuleIsland>
+                ) : null}
+              </FloatingCapsuleDock>
             </div>
           </Panel>
           <Separator disabled={collapsed} className={collapsed ? "hidden" : "h-1.5 cursor-row-resize border-y border-[var(--divider)] bg-[var(--bg-sidebar)] hover:bg-[var(--accent)]/30"} />
-          <Panel panelRef={chartPanel} defaultSize="42%" minSize={160} collapsible collapsedSize={COLLAPSED_CHART_HEIGHT}
+          <Panel panelRef={chartPanel} defaultSize={`${savedSplit?.percentage ?? 42}%`} minSize={160} collapsible collapsedSize={COLLAPSED_CHART_HEIGHT}
             onResize={size => {
-              chartSize.current = chartSplitState(chartSize.current, size);
-              setCollapsed(chartSize.current.collapsed);
+              const prev = chartSize.current;
+              const next = chartSplitState(prev, size);
+              chartSize.current = next;
+              setCollapsed(next.collapsed);
+              if (target && !autoCollapsedRef.current && (prev.collapsed !== next.collapsed || Math.abs(prev.percentage - next.percentage) >= 1)) {
+                setSplitPref(scopePrefKey, next);
+              }
             }}>
             {collapsed && (
               <button type="button" className="flex h-full w-full items-center justify-center gap-1 border-t border-[var(--divider)] text-[12px] text-[var(--accent)] hover:bg-[var(--hover)]"
-                onClick={() => chartPanel.current?.resize(`${chartSize.current.percentage}%`)}>
+                onClick={() => {
+                  autoCollapsedRef.current = false;
+                  const pct = chartSize.current.percentage || 42;
+                  chartPanel.current?.resize(`${pct}%`);
+                  if (target) setSplitPref(scopePrefKey, { percentage: pct, collapsed: false });
+                }}>
                 <ChevronUp size={14} /> {text.expandChart}
               </button>
             )}
@@ -961,7 +1752,12 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
               selectedIds={selectedIds}
               columns={allColumns}
               onHover={handleHoverFromChart}
-              onSelect={locate}
+              onSelect={handleSelectCellFromChart}
+              replicateBuckets={replicateStats?.buckets}
+              includeExcluded={includeExcluded}
+              cutoffCycle={options.cutoffCycle}
+              viewMode={tab === "cex" ? viewMode : "cell"}
+              onSelectGroup={handleSelectBucketFromChart}
             />
           </Panel>
         </Group>
@@ -970,14 +1766,114 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
   );
 }
 
-function renderOverviewCell(row: OverviewRow, col: OverviewColumnDef, isPreview: boolean, rateText: string) {
+function renderOverviewCell(
+  row: OverviewRow,
+  col: OverviewColumnDef,
+  isPreview: boolean,
+  rateText: string,
+  member?: ReplicateMemberInfo,
+  onToggleStar?: (row: OverviewRow, member?: ReplicateMemberInfo) => void,
+) {
   if (col.id === "fileName") {
+    const isStarred = member?.annotation?.starred === true;
+    const isAutoRep = Boolean(member?.isRep && !isStarred);
+    const isExcluded = member?.annotation?.excluded === true;
+    const isDuplicate = member?.status === "duplicate";
+    const isSnapshotDup = member?.status === "snapshot_dup";
+    const isIgnored = member?.status === "ignored";
+    const isUnlinked = row.kind === "cex" && member?.status === "unlinked";
+    const health = row.kind === "cex" && isCexSummary(row) ? resolveCellHealth(row) : null;
+    // 副行仅显示所属样品名或相对目录，避免与行内「未归类 / 已忽略」徽标上下重复
+    const subGroupText = row.kind === "cex"
+      ? (member?.groupSource === "hub" ? member.groupName : (row.folderPath || "根目录"))
+      : (row.folderPath || "根目录");
     return (
-      <div className="min-w-0 max-w-[260px] leading-tight" title={`${row.relativePath || row.path}${row.state === "ok" ? ` · ${text.open}` : ""}`}>
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate font-medium text-[var(--text-primary)]">
+      <div className="min-w-0 max-w-[300px] leading-tight" title={`${row.relativePath || row.path}${row.state === "ok" ? ` · ${text.open}` : ""}`}>
+        <div className="flex min-w-0 items-center gap-1">
+          {row.kind === "cex" && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleStar?.(row, member);
+              }}
+              title={isStarred
+                ? copy.starPriorityActiveTip
+                : isAutoRep
+                  ? `自动推荐代表样${member?.distanceToMedian != null ? ` · 偏差=${member.distanceToMedian.toFixed(3)}` : ""}（点击标为优先候选）`
+                  : copy.starPriorityTip}
+              aria-label={`优先候选 ${row.fileName}`}
+              className={cn(
+                "shrink-0 rounded p-0.5 hover:bg-[var(--hover)]",
+                isStarred ? "text-amber-500" : isAutoRep ? "text-amber-500/70" : "text-[var(--text-tertiary)] opacity-45 hover:opacity-100",
+              )}
+            >
+              <Star size={11} fill={isStarred ? "currentColor" : "none"} />
+            </button>
+          )}
+          <span className={cn("truncate font-medium text-[var(--text-primary)]", isExcluded && "line-through text-[var(--text-secondary)]")}>
             {row.fileName}
           </span>
+          {isIgnored && (
+            <span className="shrink-0 rounded bg-zinc-500/15 px-1 py-0 text-[10px] text-zinc-600 dark:text-zinc-300" title={copy.tipIgnored}>
+              {copy.badgeIgnored}
+            </span>
+          )}
+          {isUnlinked && (
+            <span className="shrink-0 rounded bg-amber-500/12 px-1 py-0 text-[10px] text-amber-700 dark:text-amber-300" title={copy.tipUnlinked}>
+              {copy.badgeUnlinked}
+            </span>
+          )}
+          {health?.flag === "no_discharge" && (
+            <span className="shrink-0 rounded bg-zinc-500/15 px-1 py-0 text-[10px] font-medium text-zinc-600 dark:text-zinc-300" title={health.reasons.join("；") || copy.tipNoDischarge}>
+              {copy.badgeNoDischarge}
+            </span>
+          )}
+          {health?.flag === "dead" && (
+            <span
+              className="shrink-0 rounded px-1 py-0 text-[10px] font-semibold"
+              style={{ backgroundColor: "color-mix(in srgb, var(--danger) 14%, transparent)", color: "var(--danger)" }}
+              title={health.reasons.join("；") || copy.tipDead}
+            >
+              {copy.badgeDead}
+            </span>
+          )}
+          {isSnapshotDup && (
+            <span className="shrink-0 rounded bg-slate-500/15 px-1 py-0 text-[10px] text-slate-600 dark:text-slate-300" title={member?.excludedFromDenomReason}>
+              {copy.badgeSnapshotDup}
+            </span>
+          )}
+          {isExcluded && (
+            <span
+              className="shrink-0 rounded px-1 py-0 text-[10px] font-semibold"
+              style={{
+                backgroundColor: "color-mix(in srgb, var(--danger) 14%, transparent)",
+                color: "var(--danger)",
+              }}
+              title={[
+                member?.annotation?.excludeReason ? `剔除理由：${member.annotation.excludeReason}` : "已人工剔除",
+                member?.annotation?.note ? `备注：${member.annotation.note}` : "",
+              ].filter(Boolean).join("\n")}
+            >
+              已剔除
+            </span>
+          )}
+          {isDuplicate && (
+            <span
+              className="shrink-0 rounded bg-[var(--bg-sidebar)] px-1 py-0 text-[10px] text-[var(--text-secondary)]"
+              title={`同组重复文件，已保留：${member?.canonicalRelPath ?? ""}`}
+            >
+              重复
+            </span>
+          )}
+          {member && member.matchSource !== "digest" && (
+            <span
+              className="shrink-0 text-[var(--warning)]"
+              title="文件内容已变更，沿用原备注/剔除状态"
+            >
+              <AlertTriangle size={11} />
+            </span>
+          )}
           {row.changeKind === "new" && (
             <span
               className="shrink-0 rounded px-1.5 py-0 text-[10px] font-bold tracking-wide"
@@ -1024,10 +1920,11 @@ function renderOverviewCell(row: OverviewRow, col: OverviewColumnDef, isPreview:
               <AlertTriangle size={12} />
             </span>
           )}
+          {row.kind === "cex" && <CellMetaPopover row={row} member={member} align="start" />}
         </div>
         {isPreview && <div className="text-[var(--accent)]">{text.outsideRate}</div>}
         <div className="truncate text-[10px] text-[var(--text-tertiary)]">
-          {row.folderPath || "根目录"}{rateText && ` · ${rateText}`}
+          {subGroupText}{rateText && ` · ${rateText}`}
         </div>
       </div>
     );
@@ -1099,8 +1996,10 @@ function renderOverviewCell(row: OverviewRow, col: OverviewColumnDef, isPreview:
 
 const OverviewTableRow = memo(function OverviewTableRow({
   row,
+  member,
   visibleColumns,
   checked,
+  density = "compact",
   isFocus,
   focusSeq,
   isPreview,
@@ -1109,11 +2008,14 @@ const OverviewTableRow = memo(function OverviewTableRow({
   isGlobalBaseNull,
   onToggleSelected,
   onAdjustBase,
+  onToggleStar,
   registerRowRef,
 }: {
   row: OverviewRow;
+  member?: ReplicateMemberInfo;
   visibleColumns: OverviewColumnDef[];
   checked: boolean;
+  density?: OverviewTableDensity;
   isFocus: boolean;
   focusSeq: number;
   isPreview: boolean;
@@ -1122,6 +2024,7 @@ const OverviewTableRow = memo(function OverviewTableRow({
   isGlobalBaseNull: boolean;
   onToggleSelected: (fileId: number) => void;
   onAdjustBase: (row: OverviewRow, cycle: number | null) => Promise<void>;
+  onToggleStar: (row: OverviewRow, member?: ReplicateMemberInfo) => void;
   registerRowRef: (fileId: number, el: HTMLTableRowElement | null) => void;
 }) {
   const rowRef = useCallback((el: HTMLTableRowElement | null) => {
@@ -1136,12 +2039,17 @@ const OverviewTableRow = memo(function OverviewTableRow({
     void onAdjustBase(row, null);
   }, [onAdjustBase, row]);
 
+  const isExcludedRow = member?.annotation?.excluded === true;
+  const cellPadY = density === "compact" ? "py-0.5" : "py-1.5";
+
   return (
     <tr
       ref={rowRef}
       data-file-id={row.fileId}
       className={cn(
         "border-b border-[var(--divider)] text-[12px]",
+        density === "compact" ? "h-[33px]" : "h-[40px]",
+        isExcludedRow && "opacity-55",
         row.state === "error"
           ? "bg-[color-mix(in_srgb,var(--danger)_8%,var(--bg-panel))]"
           : checked
@@ -1149,7 +2057,7 @@ const OverviewTableRow = memo(function OverviewTableRow({
             : "bg-[var(--bg-panel)] hover:bg-[color-mix(in_srgb,var(--accent)_14%,var(--bg-panel))] data-[chart-hovered=true]:bg-[color-mix(in_srgb,var(--accent)_14%,var(--bg-panel))]",
       )}
     >
-      <td className="sticky left-0 z-10 w-8 bg-inherit px-2 py-1 text-center">
+      <td className={cn("sticky left-0 z-10 w-8 bg-inherit px-2 text-center", cellPadY)}>
         {isFocus && <span key={focusSeq} aria-hidden="true"
           className="pointer-events-none absolute inset-y-0 left-0 w-[100cqw] rounded border-2 border-[var(--accent)] motion-safe:animate-[pulse_0.6s_ease-in-out_2]" />}
         <input
@@ -1162,10 +2070,10 @@ const OverviewTableRow = memo(function OverviewTableRow({
       </td>
       {row.state === "error" ? (
         <>
-          <td className="px-2 py-1" style={{ minWidth: visibleColumns[0]?.minWidth ?? 150 }}>
-            {renderOverviewCell(row, visibleColumns[0], isPreview, rateText)}
+          <td className={cn("px-2", cellPadY)} style={{ minWidth: visibleColumns[0]?.minWidth ?? 150 }}>
+            {renderOverviewCell(row, visibleColumns[0], isPreview, rateText, member, onToggleStar)}
           </td>
-          <td colSpan={Math.max(1, visibleColumns.length - 1)} className="px-2 py-1 text-[11px] text-[var(--danger)]">
+          <td colSpan={Math.max(1, visibleColumns.length - 1)} className={cn("px-2 text-[11px] text-[var(--danger)]", cellPadY)}>
             <span className="inline-flex items-center gap-1">
               <AlertTriangle size={12} className="shrink-0" />
               {row.error || "解析失败"}
@@ -1179,10 +2087,10 @@ const OverviewTableRow = memo(function OverviewTableRow({
         </>
       ) : row.state === "pending" || row.state === "loading" ? (
         <>
-          <td className="px-2 py-1" style={{ minWidth: visibleColumns[0]?.minWidth ?? 150 }}>
-            {renderOverviewCell(row, visibleColumns[0], isPreview, rateText)}
+          <td className={cn("px-2", cellPadY)} style={{ minWidth: visibleColumns[0]?.minWidth ?? 150 }}>
+            {renderOverviewCell(row, visibleColumns[0], isPreview, rateText, member, onToggleStar)}
           </td>
-          <td colSpan={Math.max(1, visibleColumns.length - 1)} className="px-2 py-1 text-[11px] text-[var(--text-secondary)]">
+          <td colSpan={Math.max(1, visibleColumns.length - 1)} className={cn("px-2 text-[11px] text-[var(--text-secondary)]", cellPadY)}>
             {row.state === "loading" ? "正在汇总…" : "等待加载"}
           </td>
         </>
@@ -1191,12 +2099,13 @@ const OverviewTableRow = memo(function OverviewTableRow({
           <td
             key={col.id}
             className={cn(
-              "px-2 py-1 whitespace-nowrap",
+              "px-2 whitespace-nowrap",
+              cellPadY,
               col.align === "right" ? "text-right" : "text-left",
             )}
             style={{ minWidth: col.minWidth }}
           >
-            {renderOverviewCell(row, col, isPreview, rateText)}
+            {renderOverviewCell(row, col, isPreview, rateText, member, onToggleStar)}
           </td>
         ))
       )}

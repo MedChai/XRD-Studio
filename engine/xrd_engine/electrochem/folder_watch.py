@@ -637,7 +637,12 @@ class FolderWatch:
                              root_id, row["key"]),
                         )
 
-                self._sync_renamed_paths(conn, renamed_files)
+                self._sync_renamed_paths(
+                    conn,
+                    renamed_files,
+                    root_path=root_path,
+                    renamed_dir=(key, new_key) if is_folder else None,
+                )
                 conn.execute(
                     "UPDATE ec_watch_roots SET version = version + 1, seen_revision = seen_revision + 1 WHERE id = ?",
                     (root_id,),
@@ -652,8 +657,14 @@ class FolderWatch:
             }
 
     @staticmethod
-    def _sync_renamed_paths(conn, renamed_files: list[tuple[str, str]]) -> None:
-        if not renamed_files:
+    def _sync_renamed_paths(
+        conn,
+        renamed_files: list[tuple[str, str]],
+        *,
+        root_path: Path | None = None,
+        renamed_dir: tuple[str, str] | None = None,
+    ) -> None:
+        if not renamed_files and renamed_dir is None:
             return
         by_norm = {os.path.normcase(old_p): new_p for old_p, new_p in renamed_files}
         for table in ("ec_cells", "chi_datasets"):
@@ -688,6 +699,12 @@ class FolderWatch:
                            digest = excluded.digest, copied_at = excluded.copied_at""",
                     (row["source_path_key"], row["source_path"], new_k, new_p, row["digest"], row["copied_at"]),
                 )
+        from .ec_replicates import sync_renamed_paths as sync_replicate_paths
+
+        sync_replicate_paths(conn, renamed_files, root_path=root_path, renamed_dir=renamed_dir)
+        from .hub_store import sync_renamed_paths as sync_hub_paths
+
+        sync_hub_paths(conn, renamed_files, root_path=root_path, renamed_dir=renamed_dir)
 
     def copy(self, root_id: object, key: object, target_dir: object, conflict: object = "ask") -> dict:
         if not isinstance(key, str):

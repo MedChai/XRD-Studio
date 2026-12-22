@@ -204,6 +204,9 @@ export function ImportSheet() {
     setPaths([]);
     setOpen(false);
     void load();
+    void import("../hub/store").then(({ useHubStore }) => {
+      void useHubStore.getState().refreshAfterXrdMutation();
+    });
   }
 
   function enterMapping(
@@ -311,6 +314,9 @@ export function ImportSheet() {
       setScan(null);
       setOpen(false);
       void load();
+      void import("../hub/store").then(({ useHubStore }) => {
+        void useHubStore.getState().refreshAfterXrdMutation();
+      });
     }
   }
 

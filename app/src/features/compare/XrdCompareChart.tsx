@@ -17,6 +17,7 @@ import { exportEcFigure, exportFigureSvg } from "../../services/exports";
 import { useAppStore } from "../../stores";
 import { t } from "../../i18n";
 import { parseAxisRange } from "../plot/axisBounds";
+import { chartInitOptions, chartResizeObserver } from "../plot/chartLifecycle";
 import {
   buildXrdCompareFigure,
   type FigureSize,
@@ -209,14 +210,14 @@ export function XrdCompareChart() {
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const chart = echarts.init(el, undefined, { renderer: "canvas" });
+    const chart = echarts.init(el, undefined, chartInitOptions(el));
     chartRef.current = chart;
 
     chart.getZr().on("dblclick", () => {
       chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
     });
 
-    const ro = new ResizeObserver(() => chart.resize());
+    const ro = chartResizeObserver((width, height) => chart.resize({ width, height }));
     ro.observe(el);
     return () => {
       ro.disconnect();

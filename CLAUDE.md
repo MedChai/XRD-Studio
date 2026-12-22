@@ -374,6 +374,14 @@ Inspector 参数预设区、峰表双击左界/右界。
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
   v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
   `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **0.7.0 总样品库、平行电池统计与浮空胶囊岛（基于 v0.6.1，业务库维持 `SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1`）**:
+  - **三工作区结构**:顶栏为 `总样品库 | XRD | 电化学数据`。「总样品库」专注档案收纳与轻量关联（`app/src/features/hub/`、`engine/xrd_engine/electrochem/hub_store.py`），「XRD」保持纯净谱图处理与叠加对比，「电化学数据 → 性能总览」统一承载明细与统计。支持跨工作区保活与一键返回（`Alt+←`）。
+  - **本机扩展表（均不入云同步与 `.xrdpkg` 归档）**:
+    - 6 张 `hub_*` 表:`hub_schemes`（方案）、`hub_samples`（总样品）、`hub_scheme_sample_refs`（跨方案对照引用）、`hub_xrd_links`（引用现有 `datasets(id)`）、`hub_ec_links`（按 SHA-256 主键轻量绑定 `.cex`/CV/EIS）、`hub_inbox_ignores`（电化学/XRD 收件箱忽略态）。
+    - 4 张 `ec_*` 表:`ec_cell_annotations`（单电池标星/剔除/理由/备注）、`ec_custom_groups`（自定义配方组）、`ec_group_members`（每颗电池最多归属 1 个自定义组，防统计双计）、`ec_group_prefs`（组级代表电池与备注）。
+  - **新增后端模块与命令**:`ec_replicates.py`（`ec.replicate_meta_load`、`ec.replicate_annotate`、`ec.replicate_group_*`、`ec.replicate_export`）与 `hub_store.py`（`hub.load`、`hub.scheme_*`、`hub.sample_*`、`hub.ref_set`、`hub.xrd_*`、`hub.ec_*`、`hub.create_and_link`、`hub.batch_create_and_link`、`hub.undo_batch`、`hub.inbox_*`、`hub.unlinked_count`）。`cex_protocol.py` 新增原生计划 C 倍率分桶支持。
+  - **新增前端模块**:`app/src/components/FloatingCapsuleDock.tsx`、`CapsuleIsland.tsx`（全浮空灵动胶囊岛体系）；`app/src/features/hub/`（`SampleHubWorkspace.tsx`、`SchemeSidebar.tsx`、`SampleDetailPane.tsx`、`XrdQuickAssignPopover.tsx`、`inbox/` 收件箱与液态玻璃浮窗/毛玻璃概板/自适应样品岛/批量建样/多步撤销）；`app/src/features/echem/overview/` 新增 `ReplicateTable.tsx`、`ReplicateChart.tsx`、`ReplicateControls.tsx`、`QuickAssignPopover.tsx`、`replicates.ts`、`copy.ts`；`app/src/services/hubApi.ts`、`mockHub.ts`、`app/src/types/hub.ts`。
+  - **回归测试增量**:`engine/tests/test_hub_store.py`、`engine/tests/test_ec_replicates.py`、`engine/tests/test_overview_item17.py` 及前端 `app/tests/capsule-dock.test.cjs`、`ec-replicates.test.cjs`、`hub-inbox-ui.test.cjs`、`hub-store.test.cjs`、`item19-overview-xrd.test.cjs`、`item20-capsule-docks.test.cjs`、`overview-item17.test.cjs`。
 - **0.6.1 P0 安全与一致性修复（基于 v0.6.0，业务库维持 `SCHEMA_VERSION = 16`）**:
   - 同步与整库恢复（`G01–G04`）:`db.py` 新增 `library_operation` 互斥锁与 `sync_tombstones.project_uuid` 幂等列扩展（旧记录保持 `NULL` 隔离）；`transfer.py` / `engine_sync.py` / `serialization.py` 实现缺失原件导出阻断、损坏包预检、整库恢复原子暂存与失败回滚、按项目范围双向过滤删除墓碑及 Blob 上传完成前禁发 `ops/`；`TransferDialog.tsx` 与 `SyncSettingsTab.tsx` 补齐恢复前草稿刷盘、恢复后状态清理与范围删除提示。
   - XRD 核心缓存与防误写（`X01–X03`）:`pipeline.py` 引入 `CachedCurve` 与基于网格内容摘要/`x_axis_type`/`wavelength` 的指纹，补全 `validate_params` 类型/非有限数/裁剪后点数/多项式阶数校验；`stores/index.ts`、`StatusBar.tsx`、`xrdCompareStore.ts`、`XrdCompareWorkspace.tsx` 实现预览失败全阶段阻断刷库及叠加对比按字段原子批量合并。

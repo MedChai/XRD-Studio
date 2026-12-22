@@ -4,49 +4,72 @@
  * 移到回收站。菜单用 Radix Popover,与顶栏 ProjectSwitcher 同一范式。
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import * as Popover from "@radix-ui/react-popover";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
-  Activity, BatteryCharging, Boxes, ChevronDown, ChevronRight, FlaskConical,
-  MoreHorizontal, Plus, Trash2,
+  Boxes, ChevronDown, ChevronRight, FlaskConical, FolderPlus,
+  Layers, MoreHorizontal, Plus, Trash2, X,
 } from "lucide-react";
 import {
   useProjectStore,
   useSelectionStore,
   useAnalysisStore,
-  useEcLibraryStore,
   useUiStore,
 } from "../stores";
 import type { DatasetNode, ProjectNode, TrashKind } from "../types/engine";
+import { CapsuleButton, CapsuleDivider, CapsuleIsland } from "./CapsuleIsland";
 import { cn } from "./cn";
+import { FloatingCapsuleDock } from "./FloatingCapsuleDock";
 import { RowMenuItems } from "../features/library/TrashDialog";
 import { EcFolderSidebar } from "../features/echem/EcFolderSidebar";
-import { openArchivedCex } from "../features/echem/cex/session";
-import { openArchivedChi } from "../features/echem/chi/session";
-import { chooseEcFiles } from "../features/echem/open";
+import { openXrdCompareWithSelection } from "../features/echem/open";
+import { XrdHubTagsPopover, XrdQuickAssignPopover } from "../features/hub/XrdQuickAssignPopover";
+import { useHubStore } from "../features/hub/store";
 import {
-  RowContextMenu,
   useRowContextMenu,
   type RowContextOpen,
 } from "./RowContextMenu";
-import { Button, Segmented } from "./controls";
+import { Button } from "./controls";
 import { engineCommand } from "../services/engine";
 import { t } from "../i18n";
 
+export const XRD_SIDEBAR_NARROW_WIDTH = 210;
+
+/** 侧栏拖窄到 < 210px 时将多选胶囊岛折叠为「N 条 · 操作 ▾ · ×」，避免挤压换行。 */
+export function isNarrowXrdSidebar(widthPx: number | null | undefined): boolean {
+  return widthPx != null && widthPx > 0 && widthPx < XRD_SIDEBAR_NARROW_WIDTH;
+}
+
+/** 将已选谱图 ID 与当前可见顺序核对：剔除被搜索或折叠隐藏的 ID，并去重保序。 */
+export function reconcileVisibleSelection(
+  selectedIds: readonly number[],
+  visibleOrder: readonly number[],
+): number[] {
+  const visible = new Set(visibleOrder);
+  const next: number[] = [];
+  const seen = new Set<number>();
+  for (const id of selectedIds) {
+    if (!visible.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    next.push(id);
+  }
+  return next;
+}
+
+/** 仅当可见已选谱图数 ≥ 2 时显示侧栏多选浮空胶囊岛。 */
+export function shouldShowXrdMultiDock(visibleSelectedCount: number): boolean {
+  return visibleSelectedCount >= 2;
+}
+
 export function LibrarySidebar() {
-  const view = useUiStore((s) => s.libraryView);
-  const setView = useUiStore((s) => s.setLibraryView);
+  const activeWorkspace = useSelectionStore((s) => s.activeWorkspace);
+  const ecActive = activeWorkspace === "ec";
   return (
     <aside className="blur-surface flex h-full min-h-0 flex-col bg-[var(--bg-sidebar)]">
-      <div role="group" aria-label="左栏视图" className="px-3 py-2.5">
-        <Segmented value={view} onChange={setView} options={[
-          { value: "samples", label: "样品库" },
-          { value: "cex", label: "电化学数据" },
-        ]} />
-      </div>
-      <SampleLibrarySidebar active={view === "samples"} />
-      <EcFolderSidebar active={view === "cex"} />
+      <SampleLibrarySidebar active={!ecActive} />
+      <EcFolderSidebar active={ecActive} />
     </aside>
   );
 }
@@ -55,42 +78,169 @@ function SampleLibrarySidebar({ active }: { active: boolean }) {
   const samples = useProjectStore((s) => s.samples);
   const projects = useProjectStore((s) => s.projects);
   const datasetId = useSelectionStore((s) => s.datasetId);
-  const selectedCexSample = useSelectionStore((s) => s.cexActive ? s.sampleId : null);
   const selectDataset = useSelectionStore((s) => s.selectDataset);
   const loadDataset = useAnalysisStore((s) => s.loadDataset);
-  // 选择器订阅:uiStore 里的 toast 计时器每次变化都会触发重渲染,
-  // 全量解构会让整个侧栏跟着抖
   const setImportOpen = useUiStore((s) => s.setImportOpen);
   const setTrashOpen = useUiStore((s) => s.setTrashOpen);
-  // 取 length 而非整个数组:选择器返回原始值,不会因数组引用变化而重渲染
   const trashCount = useProjectStore((s) => s.trash.length);
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
-  useEffect(() => {
-    if (selectedCexSample == null) return;
-    setExpanded((old) => old.has(selectedCexSample) ? old : new Set([...old, selectedCexSample]));
-  }, [selectedCexSample]);
+  const [collapsedProjects, setCollapsedProjects] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState("");
   const [createSampleOpen, setCreateSampleOpen] = useState(false);
-  // 行右键菜单(文件行可"在资源管理器中显示")。菜单 portal 到 body,
-  // 所以挂在这里的树里任何位置都行 —— 放 aside 尾部,不动现有嵌套。
+  const [selectedDsIds, setSelectedDsIds] = useState<number[]>([]);
+  const [anchorDsId, setAnchorDsId] = useState<number | null>(null);
+  const [batchAssignTarget, setBatchAssignTarget] = useState<{ title: string; datasetIds: number[] } | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(260);
+  const [xrdDockHeight, setXrdDockHeight] = useState<number>(0);
+  const [compareBusy, setCompareBusy] = useState(false);
+  const [compareConfirm, setCompareConfirm] = useState<{
+    datasetIds: number[];
+    existingCount: number;
+  } | null>(null);
+  const [narrowMenuOpen, setNarrowMenuOpen] = useState(false);
+  const listPaneRef = useRef<HTMLDivElement>(null);
   const { state: ctxMenu, open: openRowMenu, close: closeRowMenu } =
     useRowContextMenu();
   useEffect(() => {
     if (!active) closeRowMenu();
   }, [active, closeRowMenu]);
 
-  const byProject = projects.map((p) => ({
-    project: p,
-    samples: samples.filter(
-      (s) =>
-        s.project_id === p.id &&
-        (query === "" || s.name.toLowerCase().includes(query.toLowerCase())),
-    ),
-  }));
+  useEffect(() => {
+    const el = listPaneRef.current;
+    if (!el) return;
+    const read = (entry?: ResizeObserverEntry) => {
+      const w = entry?.contentRect?.width ?? el.getBoundingClientRect().width;
+      if (w > 0) setSidebarWidth(Math.round(w));
+    };
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => read(entries[0]));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [active]);
+
+  const byProject = useMemo(
+    () => projects.map((p) => ({
+      project: p,
+      samples: samples.filter(
+        (s) =>
+          s.project_id === p.id
+          && (query === "" || s.name.toLowerCase().includes(query.toLowerCase())),
+      ),
+    })),
+    [projects, samples, query],
+  );
+
+  // 当前展开且未被搜索/折叠隐藏的谱图顺序，供 Shift 连选与多选可见性核对
+  const visibleDatasetOrder = useMemo(() => {
+    const out: number[] = [];
+    for (const { project, samples: ss } of byProject) {
+      if (collapsedProjects.has(project.id)) continue;
+      for (const s of ss) {
+        if (!expanded.has(s.id)) continue;
+        for (const b of s.batches ?? []) {
+          for (const d of b.datasets) out.push(d.id);
+        }
+        for (const d of s.datasets) {
+          if (d.batch_id == null) out.push(d.id);
+        }
+      }
+    }
+    return out;
+  }, [byProject, expanded, collapsedProjects]);
+
+  const visibleSelectedDsIds = useMemo(
+    () => reconcileVisibleSelection(selectedDsIds, visibleDatasetOrder),
+    [selectedDsIds, visibleDatasetOrder],
+  );
+
+  useEffect(() => {
+    if (visibleSelectedDsIds.length !== selectedDsIds.length) {
+      setSelectedDsIds(visibleSelectedDsIds);
+    }
+  }, [visibleSelectedDsIds, selectedDsIds]);
+
+  const visibleSelectedKey = visibleSelectedDsIds.join(",");
+  useEffect(() => {
+    setCompareConfirm(null);
+    if (visibleSelectedDsIds.length < 2) setNarrowMenuOpen(false);
+  }, [visibleSelectedKey, visibleSelectedDsIds.length]);
+
+  const selectedDsSet = useMemo(() => new Set(visibleSelectedDsIds), [visibleSelectedDsIds]);
+  const showMultiDock = shouldShowXrdMultiDock(visibleSelectedDsIds.length);
+  const narrowSidebar = isNarrowXrdSidebar(sidebarWidth);
+
+  async function handleOpenXrdCompare(mode?: "replace" | "append") {
+    const targetIds = mode && compareConfirm ? compareConfirm.datasetIds : visibleSelectedDsIds;
+    if (targetIds.length < 2 && !mode) return;
+    setCompareBusy(true);
+    setNarrowMenuOpen(false);
+    try {
+      const res = await openXrdCompareWithSelection(targetIds, mode);
+      if (res.status === "needs_confirm") {
+        setCompareConfirm({ datasetIds: [...res.requestedIds], existingCount: res.existingCount });
+        return;
+      }
+      if (res.status === "overflow") {
+        useUiStore.getState().showToast("error", res.message);
+        return;
+      }
+      if (res.status === "ok") {
+        setCompareConfirm(null);
+        setSelectedDsIds([]);
+      }
+    } finally {
+      setCompareBusy(false);
+    }
+  }
+
+  function handleDatasetClick(
+    sampleId: number,
+    dsId: number,
+    e: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean },
+  ) {
+    if (e.shiftKey) {
+      const startIdx = anchorDsId != null ? visibleDatasetOrder.indexOf(anchorDsId) : -1;
+      const endIdx = visibleDatasetOrder.indexOf(dsId);
+      if (startIdx >= 0 && endIdx >= 0) {
+        const range = visibleDatasetOrder.slice(Math.min(startIdx, endIdx), Math.max(startIdx, endIdx) + 1);
+        setSelectedDsIds(range);
+        return;
+      }
+      setSelectedDsIds([dsId]);
+      setAnchorDsId(dsId);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) {
+      setSelectedDsIds((prev) => (prev.includes(dsId) ? prev.filter((id) => id !== dsId) : [...prev, dsId]));
+      setAnchorDsId(dsId);
+      return;
+    }
+    setSelectedDsIds([]);
+    setAnchorDsId(dsId);
+    selectDataset(sampleId, dsId);
+    void loadDataset(dsId);
+  }
+
+  // 右键菜单对应的实验/批次所包含的谱图 ID
+  const ctxGroupDatasetIds = useMemo(() => {
+    if (!ctxMenu) return [];
+    if (ctxMenu.table === "samples") {
+      const s = samples.find((item) => item.id === ctxMenu.id);
+      return s ? s.datasets.map((d) => d.id) : [];
+    }
+    if (ctxMenu.table === "batches") {
+      for (const s of samples) {
+        const b = (s.batches ?? []).find((item) => item.id === ctxMenu.id);
+        if (b) return b.datasets.map((d) => d.id);
+      }
+    }
+    return [];
+  }, [ctxMenu, samples]);
 
   return (
     <div className={cn("min-h-0 flex-1 flex-col", active ? "flex" : "hidden")}>
-      <div className="px-3 pb-2">
+      <div className="px-3 pb-2 pt-2.5">
         <div className="flex items-center gap-1.5 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 py-1">
           <span className="text-[12px] text-[var(--text-tertiary)]">⌕</span>
           <input
@@ -102,47 +252,237 @@ function SampleLibrarySidebar({ active }: { active: boolean }) {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto pb-3">
-        {byProject.map(({ project, samples: ss }) => (
-          <ProjectGroup
-            key={project.id}
-            project={project}
-            samples={ss}
-            expanded={expanded}
-            toggle={(id) =>
-              setExpanded((prev) => {
-                const next = new Set(prev);
-                next.has(id) ? next.delete(id) : next.add(id);
-                return next;
-              })
-            }
-            selectedDatasetId={datasetId}
-            onRowContext={openRowMenu}
-            onSelect={(sampleId, dsId) => {
-              selectDataset(sampleId, dsId);
-              void loadDataset(dsId);
-            }}
-          />
-        ))}
-        {samples.length === 0 && projects.length === 0 && (
-          <div className="px-4 py-6 text-[12px] text-[var(--text-tertiary)]">
-            {t.library.empty}
-          </div>
-        )}
-        {/* 项目已建但一个实验都没有:给出「新建第一个实验」的直接入口。
-            只显示「还没有样品」会让用户以为项目本身坏了。 */}
-        {samples.length === 0 && projects.length > 0 && (
-          <div className="flex flex-col gap-2 px-4 py-6 text-[12px] text-[var(--text-tertiary)]">
-            <span>{t.library.noExperiments}</span>
-            <button
-              className="tr self-start rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--hover)]"
-              onClick={() => setCreateSampleOpen(true)}
+      <div ref={listPaneRef} className="relative min-h-0 flex-1">
+        <div
+          className="h-full overflow-y-auto pb-3"
+          style={showMultiDock ? { paddingBottom: Math.max(64, xrdDockHeight + 20) } : undefined}
+        >
+          {byProject.map(({ project, samples: ss }) => (
+            <ProjectGroup
+              key={project.id}
+              project={project}
+              samples={ss}
+              open={!collapsedProjects.has(project.id)}
+              onToggleOpen={() =>
+                setCollapsedProjects((prev) => {
+                  const next = new Set(prev);
+                  next.has(project.id) ? next.delete(project.id) : next.add(project.id);
+                  return next;
+                })
+              }
+              expanded={expanded}
+              toggle={(id) =>
+                setExpanded((prev) => {
+                  const next = new Set(prev);
+                  next.has(id) ? next.delete(id) : next.add(id);
+                  return next;
+                })
+              }
+              selectedDatasetId={datasetId}
+              selectedDsSet={selectedDsSet}
+              onRowContext={openRowMenu}
+              onSelect={handleDatasetClick}
+              onBatchAssignGroup={(label, ids) => setBatchAssignTarget({ title: label, datasetIds: ids })}
+            />
+          ))}
+          {samples.length === 0 && projects.length === 0 && (
+            <div className="px-4 py-6 text-[12px] text-[var(--text-tertiary)]">
+              {t.library.empty}
+            </div>
+          )}
+          {samples.length === 0 && projects.length > 0 && (
+            <div className="flex flex-col gap-2 px-4 py-6 text-[12px] text-[var(--text-tertiary)]">
+              <span>{t.library.noExperiments}</span>
+              <button
+                className="tr self-start rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--hover)]"
+                onClick={() => setCreateSampleOpen(true)}
+              >
+                {t.library.createFirst}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <FloatingCapsuleDock
+          position="bottom"
+          align="center"
+          offsetPx={12}
+          zIndex={30}
+          open={showMultiDock}
+          safeInsetClassName="px-2"
+          onMeasureHeight={setXrdDockHeight}
+        >
+          {compareConfirm ? (
+            <div
+              data-xrd-compare-confirm="true"
+              role="dialog"
+              aria-label="确认加入叠加对比方式"
+              className="capsule-glass-dark capsule-transition flex max-w-[calc(100vw-24px)] flex-col gap-1.5 rounded-[var(--radius-panel)] px-2.5 py-2 text-[11.5px]"
             >
-              {t.library.createFirst}
-            </button>
-          </div>
-        )}
+              <div className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate text-white/95">
+                  对比组已有 {compareConfirm.existingCount} 条
+                </span>
+                <button
+                  type="button"
+                  aria-label="取消"
+                  onClick={() => setCompareConfirm(null)}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-white/70 hover:bg-white/15 hover:text-white"
+                >
+                  <X size={11} />
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                <CapsuleButton
+                  tone="dark"
+                  size="sm"
+                  disabled={compareBusy}
+                  onClick={() => void handleOpenXrdCompare("append")}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  {narrowSidebar ? "追加" : "追加到现有对比"}
+                </CapsuleButton>
+                <CapsuleButton
+                  tone="dark"
+                  size="sm"
+                  primary
+                  disabled={compareBusy}
+                  onClick={() => void handleOpenXrdCompare("replace")}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  {narrowSidebar ? `替换(${compareConfirm.datasetIds.length})` : `替换为所选 ${compareConfirm.datasetIds.length} 条`}
+                </CapsuleButton>
+              </div>
+            </div>
+          ) : narrowSidebar ? (
+            <CapsuleIsland
+              tone="dark"
+              size="sm"
+              data-xrd-multi-bar="true"
+              data-xrd-multi-dock="true"
+              data-xrd-multi-narrow="true"
+              className="px-1.5 py-0.5"
+            >
+              <span className="shrink-0 pl-1 text-[11.5px] font-medium tabular-nums text-white/95">
+                {visibleSelectedDsIds.length} 条
+              </span>
+              <CapsuleDivider tone="dark" className="h-3.5" />
+              <Popover.Root open={narrowMenuOpen} onOpenChange={setNarrowMenuOpen}>
+                <Popover.Trigger asChild>
+                  <CapsuleButton tone="dark" size="sm" primary className="h-6 gap-0.5 px-2 text-[11px]">
+                    操作
+                    <ChevronDown size={11} />
+                  </CapsuleButton>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content
+                    side="top"
+                    align="center"
+                    sideOffset={8}
+                    avoidCollisions
+                    collisionPadding={8}
+                    className="capsule-popover z-50 w-44 p-1 text-[12px] text-[var(--text-primary)]"
+                  >
+                    <button
+                      type="button"
+                      disabled={compareBusy}
+                      onClick={() => void handleOpenXrdCompare()}
+                      className="flex w-full items-center gap-1.5 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left hover:bg-[var(--hover)] disabled:opacity-45"
+                    >
+                      <Layers size={13} className="shrink-0 text-[var(--accent)]" />
+                      <span>进入叠加对比</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ids = [...visibleSelectedDsIds];
+                        setNarrowMenuOpen(false);
+                        setBatchAssignTarget({
+                          title: `批量归入 ${ids.length} 条谱图到总样品库`,
+                          datasetIds: ids,
+                        });
+                      }}
+                      className="flex w-full items-center gap-1.5 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left hover:bg-[var(--hover)]"
+                    >
+                      <FolderPlus size={13} className="shrink-0 text-[var(--accent)]" />
+                      <span>归入总样品库</span>
+                    </button>
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+              <CapsuleButton
+                tone="dark"
+                size="sm"
+                circle
+                aria-label="清除多选"
+                title="清除多选"
+                onClick={() => setSelectedDsIds([])}
+                className="h-6 w-6"
+              >
+                <X size={11} />
+              </CapsuleButton>
+            </CapsuleIsland>
+          ) : (
+            <CapsuleIsland
+              tone="dark"
+              size="sm"
+              data-xrd-multi-bar="true"
+              data-xrd-multi-dock="true"
+              className="gap-1 px-2 py-0.5"
+            >
+              <span className="shrink-0 pl-0.5 text-[11.5px] font-medium tabular-nums text-white/95">
+                {visibleSelectedDsIds.length} 条
+              </span>
+              <CapsuleDivider tone="dark" className="h-3.5" />
+              <CapsuleButton
+                tone="dark"
+                size="sm"
+                primary
+                disabled={compareBusy}
+                onClick={() => void handleOpenXrdCompare()}
+                title="仅将勾选的谱图传入叠加对比"
+                className="h-6 px-2 text-[11px]"
+              >
+                <Layers size={11} /> 对比
+              </CapsuleButton>
+              <XrdQuickAssignPopover
+                datasetIds={visibleSelectedDsIds}
+                align="start"
+                onAssigned={() => setSelectedDsIds([])}
+                trigger={
+                  <CapsuleButton tone="dark" size="sm" className="h-6 px-2 text-[11px]">
+                    <FolderPlus size={11} /> 归入
+                  </CapsuleButton>
+                }
+              />
+              <CapsuleButton
+                tone="dark"
+                size="sm"
+                circle
+                aria-label="清除多选"
+                title="清除多选"
+                onClick={() => setSelectedDsIds([])}
+                className="h-6 w-6"
+              >
+                <X size={11} />
+              </CapsuleButton>
+            </CapsuleIsland>
+          )}
+        </FloatingCapsuleDock>
       </div>
+
+      {batchAssignTarget && (
+        <div className="fixed bottom-10 left-4 z-50">
+          <XrdQuickAssignPopover
+            open
+            datasetIds={batchAssignTarget.datasetIds}
+            title={batchAssignTarget.title}
+            align="start"
+            onOpenChange={(next) => { if (!next) setBatchAssignTarget(null); }}
+            onAssigned={() => setBatchAssignTarget(null)}
+          />
+        </div>
+      )}
 
       <div className="flex flex-col border-t border-[var(--divider)]">
         <button
@@ -156,12 +496,6 @@ function SampleLibrarySidebar({ active }: { active: boolean }) {
           onClick={() => setImportOpen(true)}
         >
           <Plus size={13} /> {t.library.importNewSample}
-        </button>
-        <button
-          className="tr flex items-center gap-1.5 px-4 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
-          onClick={() => void chooseEcFiles()}
-        >
-          <Activity size={13} /> 打开电化学数据
         </button>
         <button
           className="tr flex items-center gap-1.5 px-4 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
@@ -182,8 +516,41 @@ function SampleLibrarySidebar({ active }: { active: boolean }) {
         </button>
       </div>
       <NewExperimentDialog open={createSampleOpen} onOpenChange={setCreateSampleOpen} />
-      {/* portal 到 body 渲染:祖先的 backdrop-filter 不会把 fixed 菜单困在侧栏里 */}
-      <RowContextMenu state={ctxMenu} onClose={closeRowMenu} onAddCex={(id) => void chooseEcFiles(id)} />
+      {ctxMenu &&
+        createPortal(
+          <div
+            data-row-menu
+            className="fixed z-50 w-44 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-dialog)] backdrop-blur-2xl"
+            style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          >
+            <RowMenuItems
+              table={ctxMenu.table}
+              id={ctxMenu.id}
+              name={ctxMenu.name}
+              onClose={closeRowMenu}
+            />
+            {ctxGroupDatasetIds.length > 0 && (
+              <div className="mt-1 border-t border-[var(--divider)] pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const label = `将「${ctxMenu.name}」的 ${ctxGroupDatasetIds.length} 条谱图归入总样品库`;
+                    const ids = [...ctxGroupDatasetIds];
+                    closeRowMenu();
+                    setBatchAssignTarget({ title: label, datasetIds: ids });
+                  }}
+                  className="tr flex w-full items-center gap-1.5 rounded-[var(--radius-control)] px-2 py-1.5 text-left text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--hover)]"
+                >
+                  <FolderPlus size={13} className="shrink-0" />
+                  <span className="truncate">
+                    将本组 {ctxGroupDatasetIds.length} 条谱图归入总样品库…
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -319,7 +686,6 @@ function RowMenu({
             id={id}
             name={name}
             onClose={() => setOpen(false)}
-            onAddCex={table === "samples" ? () => void chooseEcFiles(id) : undefined}
           />
         </Popover.Content>
       </Popover.Portal>
@@ -330,27 +696,29 @@ function RowMenu({
 function ProjectGroup({
   project,
   samples,
+  open,
+  onToggleOpen,
   expanded,
   toggle,
   selectedDatasetId,
+  selectedDsSet,
   onSelect,
   onRowContext,
+  onBatchAssignGroup,
 }: {
   project: ProjectNode;
   samples: ReturnType<typeof useProjectStore.getState>["samples"];
+  open: boolean;
+  onToggleOpen: () => void;
   expanded: Set<number>;
   toggle: (id: number) => void;
   selectedDatasetId: number | null;
-  onSelect: (sampleId: number, datasetId: number) => void;
+  selectedDsSet: ReadonlySet<number>;
+  onSelect: (sampleId: number, datasetId: number, e: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean }) => void;
   /** 行右键 → 光标处的上下文菜单(文件行带"在资源管理器中显示") */
   onRowContext: RowContextOpen;
+  onBatchAssignGroup: (label: string, datasetIds: number[]) => void;
 }) {
-  const [open, setOpen] = useState(true);
-  const selectedCexSample = useSelectionStore((s) => s.cexActive ? s.sampleId : null);
-  const selectedHere = selectedCexSample != null && samples.some((sample) => sample.id === selectedCexSample);
-  useEffect(() => {
-    if (selectedHere) setOpen(true);
-  }, [selectedHere, selectedCexSample]);
   return (
     <div className="mb-1">
       <div
@@ -361,7 +729,7 @@ function ProjectGroup({
       >
         <button
           className="tr flex min-w-0 flex-1 items-center gap-1 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          onClick={() => setOpen(!open)}
+          onClick={onToggleOpen}
         >
           {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           <span className="truncate">{project.name}</span>
@@ -371,7 +739,7 @@ function ProjectGroup({
       {open &&
         samples.map((s) => {
           const isOpen = expanded.has(s.id);
-          const hasSelected = s.id === selectedCexSample || s.datasets.some((d) => d.id === selectedDatasetId);
+          const hasSelected = s.datasets.some((d) => d.id === selectedDatasetId);
           return (
             <div key={s.id}>
               <div
@@ -397,10 +765,26 @@ function ProjectGroup({
                     {s.name}
                   </span>
                   <span className="tabular text-[11px] text-[var(--text-tertiary)]"
-                    title={"XRD " + s.dataset_count + " · 电化学 " + (s.electrochem_count ?? 0)}>
-                    {s.dataset_count + (s.electrochem_count ?? 0)}
+                    title={"XRD " + s.dataset_count}>
+                    {s.dataset_count}
                   </span>
                 </button>
+                {s.datasets.length > 0 && (
+                  <button
+                    type="button"
+                    title={`将本组 ${s.datasets.length} 条谱图归入总样品库…`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onBatchAssignGroup(
+                        `将「${s.name}」的 ${s.datasets.length} 条谱图归入总样品库`,
+                        s.datasets.map((d) => d.id),
+                      );
+                    }}
+                    className="tr flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-[var(--text-tertiary)] opacity-0 hover:bg-[var(--hover)] hover:text-[var(--accent)] group-hover:opacity-100 focus:opacity-100"
+                  >
+                    <FolderPlus size={12} />
+                  </button>
+                )}
                 <RowMenu table="samples" id={s.id} name={s.name} />
               </div>
               {/* 批次:同样品多批送样时才有。没有批次的数据集直接挂在
@@ -421,12 +805,73 @@ function ProjectGroup({
                       <span className="tabular text-[11px] text-[var(--text-tertiary)]">
                         {b.datasets.length}
                       </span>
+                      {b.datasets.length > 0 && (
+                        <button
+                          type="button"
+                          title={`将本批 ${b.datasets.length} 条谱图归入总样品库…`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onBatchAssignGroup(
+                              `将「${b.name}」的 ${b.datasets.length} 条谱图归入总样品库`,
+                              b.datasets.map((d) => d.id),
+                            );
+                          }}
+                          className="tr flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-[var(--text-tertiary)] opacity-0 hover:bg-[var(--hover)] hover:text-[var(--accent)] group-hover:opacity-100 focus:opacity-100"
+                        >
+                          <FolderPlus size={12} />
+                        </button>
+                      )}
                       <RowMenu table="batches" id={b.id} name={b.name} />
                     </div>
-                    {b.datasets.map((d: DatasetNode) => (
+                    {b.datasets.map((d: DatasetNode) => {
+                      const inMulti = selectedDsSet.has(d.id);
+                      return (
+                        <div
+                          key={`bd${d.id}`}
+                          className={cn(
+                            "tr group mx-2 my-0.5 flex w-[calc(100%-16px)] items-center gap-1 rounded-[var(--radius-card)] px-2 py-1 pl-10",
+                            inMulti ? "bg-[color-mix(in_srgb,var(--accent)_14%,transparent)]" : "hover:bg-[var(--hover)]",
+                          )}
+                          onContextMenu={(e) =>
+                            onRowContext(e, { table: "datasets", id: d.id, name: d.name })
+                          }
+                        >
+                          <button
+                            className={cn(
+                              "min-w-0 flex-1 truncate py-1 pr-1 text-left text-[12px]",
+                              d.id === selectedDatasetId || inMulti
+                                ? "text-[var(--accent)] font-medium"
+                                : "text-[var(--text-secondary)]",
+                            )}
+                            onClick={(e) => onSelect(s.id, d.id, e)}
+                          >
+                            {d.name}
+                          </button>
+                          <XrdHubTagPill datasetId={d.id} />
+                          <XrdQuickAssignPopover datasetId={d.id} />
+                          <RowMenu table="datasets" id={d.id} name={d.name} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+
+              {isOpen &&
+                s.datasets
+                  .filter((d: DatasetNode) => d.batch_id == null)
+                  .map((d: DatasetNode) => {
+                    const inMulti = selectedDsSet.has(d.id);
+                    return (
                       <div
-                        key={`bd${d.id}`}
-                        className="tr group mx-2 my-0.5 flex w-[calc(100%-16px)] items-center gap-1 rounded-[var(--radius-card)] px-2 py-1 pl-10 hover:bg-[var(--hover)]"
+                        key={d.id}
+                        className={cn(
+                          "tr group flex w-full items-center gap-1 pl-8 pr-2",
+                          inMulti
+                            ? "bg-[color-mix(in_srgb,var(--accent)_14%,transparent)]"
+                            : d.id === selectedDatasetId
+                              ? "bg-[var(--selected)]"
+                              : "hover:bg-[var(--hover)]",
+                        )}
                         onContextMenu={(e) =>
                           onRowContext(e, { table: "datasets", id: d.id, name: d.name })
                         }
@@ -434,56 +879,20 @@ function ProjectGroup({
                         <button
                           className={cn(
                             "min-w-0 flex-1 truncate py-1 pr-1 text-left text-[12px]",
-                            d.id === selectedDatasetId
-                              ? "text-[var(--accent)]"
+                            d.id === selectedDatasetId || inMulti
+                              ? "text-[var(--accent)] font-medium"
                               : "text-[var(--text-secondary)]",
                           )}
-                          onClick={() => onSelect(s.id, d.id)}
+                          onClick={(e) => onSelect(s.id, d.id, e)}
                         >
                           {d.name}
                         </button>
+                        <XrdHubTagPill datasetId={d.id} />
+                        <XrdQuickAssignPopover datasetId={d.id} />
                         <RowMenu table="datasets" id={d.id} name={d.name} />
                       </div>
-                    ))}
-                  </div>
-                ))}
-
-              {isOpen &&
-                s.datasets
-                  .filter((d: DatasetNode) => d.batch_id == null)
-                  .map((d: DatasetNode) => (
-                  <div
-                    key={d.id}
-                    className={cn(
-                      "tr group flex w-full items-center gap-1 pl-8 pr-2",
-                      d.id === selectedDatasetId
-                        ? "bg-[var(--selected)]"
-                        : "hover:bg-[var(--hover)]",
-                    )}
-                    onContextMenu={(e) =>
-                      onRowContext(e, { table: "datasets", id: d.id, name: d.name })
-                    }
-                  >
-                    <button
-                      className={cn(
-                        "min-w-0 flex-1 truncate py-1 pr-1 text-left text-[12px]",
-                        d.id === selectedDatasetId
-                          ? "text-[var(--accent)]"
-                          : "text-[var(--text-secondary)]",
-                      )}
-                      onClick={() => onSelect(s.id, d.id)}
-                    >
-                      {d.name}
-                    </button>
-                    <RowMenu table="datasets" id={d.id} name={d.name} />
-                  </div>
-                  ))}
-
-              {/* 电化学 cell:与数据集并列,电池图标 + 圈数徽标区分。
-                  懒加载(展开才请求),缓存失效由导入/删除触发。 */}
-              {isOpen && (
-                <EcCellsRow sampleId={s.id} onRowContext={onRowContext} />
-              )}
+                    );
+                  })}
             </div>
           );
         })}
@@ -491,100 +900,9 @@ function ProjectGroup({
   );
 }
 
-/** 样品下的电化学数据(蓝电 CEX、辰华 CV/EIS)与蓝电历史备份。 */
-function EcCellsRow({
-  sampleId,
-  onRowContext,
-}: {
-  sampleId: number;
-  onRowContext: RowContextOpen;
-}) {
-  const listing = useEcLibraryStore((s) => s.bySample[sampleId]);
-  const revision = useEcLibraryStore((s) => s.revision);
-  const loadItems = useEcLibraryStore((s) => s.loadItems);
-  const selectedCellId = useSelectionStore((s) => s.cellId);
-  const selectedChiId = useSelectionStore((s) => s.chiId);
-  const [backingUp, setBackingUp] = useState(false);
-
-  useEffect(() => {
-    void loadItems(sampleId);
-  }, [sampleId, loadItems, revision]);
-
-  async function backup() {
-    const notify = useUiStore.getState().showToast;
-    setBackingUp(true);
-    try {
-      const { save } = await import("@tauri-apps/plugin-dialog");
-      const path = await save({ defaultPath: "蓝电历史表格备份.zip", filters: [{ name: "ZIP", extensions: ["zip"] }] });
-      if (!path) return;
-      const result = await engineCommand<{ path: string; count: number; missing: number }>("cex.backup_legacy", { sample_id: sampleId, path });
-      if (result.ok) {
-        const { count, missing } = result.data;
-        notify("success", `已备份 ${count} 项历史数据${missing ? `，其中 ${missing} 项库内原件缺失` : ""}`);
-      } else notify("error", result.error);
-    } catch (error) {
-      notify("error", error instanceof Error ? error.message : String(error));
-    } finally {
-      setBackingUp(false);
-    }
-  }
-
-  if (!listing || (!listing.items.length && !listing.historyCount)) return null;
-  return (
-    <div>
-      <div className="flex items-center gap-1 px-3 pb-0.5 pt-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--text-tertiary)]">
-        <Activity size={10} className="shrink-0" />
-        电化学数据
-      </div>
-      {listing.items.map((item) => {
-        const selected = item.table === "ec_cells" ? item.id === selectedCellId : item.id === selectedChiId;
-        const Icon = item.kind === "cex" ? BatteryCharging : Activity;
-        const detail = item.kind === "cex" ? `${item.cycleCount} 圈` : item.fitted ? "已拟合" : `${item.pointCount} 点`;
-        return (
-          <div
-            key={item.table + ":" + item.id}
-            className={cn(
-              "tr group mx-2 my-0.5 flex w-[calc(100%-16px)] items-center gap-1 rounded-[var(--radius-card)] px-2 py-1 pl-7",
-              selected ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]",
-            )}
-            onContextMenu={(e) =>
-              onRowContext(e, { table: item.table, id: item.id, name: item.name })
-            }
-          >
-            <button
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-              title={item.filename}
-              onClick={() => void (item.table === "ec_cells"
-                ? openArchivedCex(sampleId, item.id)
-                : openArchivedChi(sampleId, item.id))}
-            >
-              <Icon
-                size={11}
-                className={cn("shrink-0", selected ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]")}
-              />
-              {item.kind !== "cex" && (
-                <span className="shrink-0 text-[10px] font-semibold text-[var(--text-tertiary)]">{item.kind}</span>
-              )}
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate text-[12px]",
-                  selected ? "text-[var(--accent)]" : "text-[var(--text-secondary)]",
-                )}
-              >
-                {item.name}
-              </span>
-              <span className="tabular shrink-0 text-[11px] text-[var(--text-tertiary)]">{detail}</span>
-            </button>
-            <RowMenu table={item.table} id={item.id} name={item.name} />
-          </div>
-        );
-      })}
-      {listing.historyCount > 0 && (
-        <button type="button" disabled={backingUp} className="mx-3 my-1 rounded px-2 py-1 text-left text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
-          onClick={() => void backup()}>
-          {backingUp ? "正在打包历史数据…" : `导出历史表格备份 · ${listing.historyCount} 项`}
-        </button>
-      )}
-    </div>
-  );
+/** 轻量总样品库归属 pill：单归属直跳样品档案，多归属 (+N) 弹出完整可点击列表。 */
+function XrdHubTagPill({ datasetId }: { datasetId: number }) {
+  const tags = useHubStore((s) => s.xrdTagsByDatasetId[datasetId]);
+  if (!tags || tags.length === 0) return null;
+  return <XrdHubTagsPopover tags={tags} />;
 }

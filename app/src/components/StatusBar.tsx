@@ -8,6 +8,8 @@
 
 import { useAnalysisStore, usePlotStore, useSelectionStore } from "../stores";
 import { useXrdCompareStore } from "../features/compare/xrdCompareStore";
+import { useHubStore } from "../features/hub/store";
+import { HUB_COPY } from "../features/hub/copy";
 import { formatAxisReadout, type XDisplay } from "../services/coords";
 import { t } from "../i18n";
 
@@ -19,21 +21,64 @@ export function StatusBar() {
   const crosshair = usePlotStore((s) => s.crosshair);
   const cursor = usePlotStore((s) => s.cursor);
   const xView = usePlotStore((s) => s.xView);
+  const activeWorkspace = useSelectionStore((s) => s.activeWorkspace);
   const cexActive = useSelectionStore((s) => s.cexActive);
   const xrdCompareActive = useSelectionStore((s) => s.xrdCompareActive);
   const ecDocKind = useSelectionStore((s) => s.ecDocKind);
   const compareCount = useXrdCompareStore((s) => s.items.length);
   const compareMode = useXrdCompareStore((s) => s.mode);
+  const hubViewTab = useHubStore((s) => s.viewTab);
+  const hubSelectedCount = useHubStore((s) => s.selectedItemKeys?.length ?? 0);
+  const hubLatestUndo = useHubStore((s) => (s.undoStack && s.undoStack.length > 0 ? s.undoStack[s.undoStack.length - 1] : null));
+  const undoLatest = useHubStore((s) => s.undoLatest);
   const view: XDisplay = curve && curve.xAxisType === "generic" ? "generic" : xView;
+
+  const footerClass =
+    "blur-surface flex h-[var(--statusbar-h)] min-h-[var(--statusbar-h)] min-w-0 shrink-0 items-center gap-3 overflow-hidden border-t border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 text-[11px] leading-none text-[var(--text-secondary)]";
+
+  if (activeWorkspace === "hub") {
+    return (
+      <footer
+        className={footerClass}
+        style={{ height: "var(--statusbar-h)" }}
+      >
+        <span className="tabular shrink-0 whitespace-nowrap">
+          {hubViewTab === "inbox" && hubSelectedCount > 0
+            ? `已选 ${hubSelectedCount} 份`
+            : `${HUB_COPY.title} · 就绪`}
+        </span>
+        <span className="min-w-2 flex-1" />
+        {hubLatestUndo && (
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className="min-w-0 truncate text-[var(--text-tertiary)]"
+              title={`最近：${hubLatestUndo.message}`}
+            >
+              最近：{hubLatestUndo.message}
+            </span>
+            <button
+              type="button"
+              onClick={() => void undoLatest()}
+              className="shrink-0 whitespace-nowrap font-medium text-[var(--accent)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+            >
+              撤销
+            </button>
+          </div>
+        )}
+      </footer>
+    );
+  }
 
   if (cexActive) {
     return (
       <footer
-        className="blur-surface flex shrink-0 items-center gap-4 border-t border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 text-[11px] text-[var(--text-secondary)]"
+        className={footerClass}
         style={{ height: "var(--statusbar-h)" }}
       >
-        <span>电化学数据 · {ecDocKind === "chi" ? "辰华 CV / EIS" : ecDocKind === "overview" ? "性能总览" : "蓝电 CEX"}</span>
-        <span className="flex-1" />
+        <span className="shrink-0 whitespace-nowrap">
+          电化学数据 · {ecDocKind === "chi" ? "辰华 CV / EIS" : ecDocKind === "overview" ? "性能总览" : "蓝电 CEX"}
+        </span>
+        <span className="min-w-2 flex-1" />
       </footer>
     );
   }
@@ -41,34 +86,34 @@ export function StatusBar() {
   if (xrdCompareActive) {
     return (
       <footer
-        className="blur-surface flex shrink-0 items-center gap-4 border-t border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 text-[11px] text-[var(--text-secondary)]"
+        className={footerClass}
         style={{ height: "var(--statusbar-h)" }}
       >
-        <span>
+        <span className="shrink-0 whitespace-nowrap">
           {t.workspace.xrd} · {t.workspace.xrdCompare} · {compareMode === "stacked" ? "堆叠" : "叠加"}
         </span>
-        <span className="flex-1" />
-        <span className="tabular">已选 {compareCount} 条曲线</span>
+        <span className="min-w-2 flex-1" />
+        <span className="tabular shrink-0 whitespace-nowrap">已选 {compareCount} 条曲线</span>
       </footer>
     );
   }
 
   return (
     <footer
-      className="blur-surface flex shrink-0 items-center gap-4 border-t border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 text-[11px] text-[var(--text-secondary)]"
+      className={footerClass}
       style={{ height: "var(--statusbar-h)" }}
     >
       {crosshair && cursor ? (
         <>
-          <span className="tabular">{formatAxisReadout(cursor.x, view)}</span>
-          <span className="tabular">I {Math.max(0, Math.round(cursor.y)).toLocaleString()}</span>
+          <span className="tabular shrink-0 whitespace-nowrap">{formatAxisReadout(cursor.x, view)}</span>
+          <span className="tabular shrink-0 whitespace-nowrap">I {Math.max(0, Math.round(cursor.y)).toLocaleString()}</span>
         </>
       ) : (
-        <span>—</span>
+        <span className="shrink-0 whitespace-nowrap">—</span>
       )}
-      <span className="flex-1" />
+      <span className="min-w-2 flex-1" />
       {curve && (
-        <span className="tabular">
+        <span className="tabular shrink-0 whitespace-nowrap">
           {curve.downsampled
             ? t.status.pointsDisplay(
                 curve.pointCount.toLocaleString(),
@@ -79,20 +124,25 @@ export function StatusBar() {
       )}
       {/* 参数改过但还没固化时给出提示 —— 否则用户点完「检测峰」看不出有没有生效 */}
       {curve && peaksDirty && status === "idle" && (
-        <span className="text-[var(--warning)]">{t.status.peaksDirty}</span>
+        <span className="shrink-0 whitespace-nowrap text-[var(--warning)]">{t.status.peaksDirty}</span>
       )}
       {editError ? (
-        <>
-          <span role="alert" title={editError} className="truncate text-[var(--warning)]">
+        <div className="flex min-w-0 items-center gap-2">
+          <span role="alert" title={editError} className="min-w-0 truncate text-[var(--warning)]">
             未保存 · {editError}
           </span>
-          <button type="button" className="shrink-0 underline"
+          <button type="button" className="shrink-0 whitespace-nowrap underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
             onClick={() => void useAnalysisStore.getState().discardFailedEdit()}>
             放弃草稿并重新载入
           </button>
-        </>
+        </div>
       ) : (
-        <span className={status === "idle" ? "text-[var(--success)]" : "text-[var(--warning)]"}>
+        <span
+          className={
+            "shrink-0 whitespace-nowrap " +
+            (status === "idle" ? "text-[var(--success)]" : "text-[var(--warning)]")
+          }
+        >
           {status === "idle"
             ? t.status.saved
             : status === "committing"

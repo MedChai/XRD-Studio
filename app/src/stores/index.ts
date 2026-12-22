@@ -142,6 +142,11 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
     await get().load();
     useEcLibraryStore.getState().invalidate();
+    if (table === "datasets" || table === "samples" || table === "projects" || table === "batches") {
+      void import("../features/hub/store").then(({ useHubStore }) => {
+        void useHubStore.getState().refreshAfterXrdMutation();
+      });
+    }
     return true;
   },
 
@@ -154,6 +159,11 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     // 回收站列表也要刷新:侧栏的徽标数与回收站对话框的内容都依赖它
     await Promise.all([get().load(), get().loadTrash()]);
     useEcLibraryStore.getState().invalidate();
+    if (table === "datasets" || table === "samples" || table === "projects" || table === "batches") {
+      void import("../features/hub/store").then(({ useHubStore }) => {
+        void useHubStore.getState().refreshAfterXrdMutation();
+      });
+    }
     // 删掉的若是当前选中的数据集,清空视图,避免继续显示一条已不存在的曲线
     const sel = useSelectionStore.getState();
     if (table === "datasets" && sel.datasetId === id) {
@@ -196,6 +206,11 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
     await Promise.all([get().load(), get().loadTrash()]);
     useEcLibraryStore.getState().invalidate();
+    if (table === "datasets" || table === "samples" || table === "projects" || table === "batches") {
+      void import("../features/hub/store").then(({ useHubStore }) => {
+        void useHubStore.getState().refreshAfterXrdMutation();
+      });
+    }
     const anc = r.data.restoredAncestors;
     useUiStore.getState().showToast(
       "success",
@@ -211,6 +226,11 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       return false;
     }
     await get().loadTrash();
+    if (table === "datasets" || table === "samples" || table === "projects" || table === "batches") {
+      void import("../features/hub/store").then(({ useHubStore }) => {
+        void useHubStore.getState().refreshAfterXrdMutation();
+      });
+    }
     useUiStore.getState().showToast("success", t.trash.toastPurged);
     return true;
   },
@@ -222,6 +242,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       return false;
     }
     await get().loadTrash();
+    void import("../features/hub/store").then(({ useHubStore }) => {
+      void useHubStore.getState().refreshAfterXrdMutation();
+    });
     useUiStore.getState().showToast("success", t.trash.toastEmptied);
     return true;
   },
@@ -229,7 +252,12 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
 // ---------------- selectionStore ----------------
 
+export type WorkspaceReturnContext = import("../types/hub").HubReturnContext;
+
 interface SelectionState {
+  workspaceReturnContext: WorkspaceReturnContext | null;
+  setWorkspaceReturnContext: (context: WorkspaceReturnContext | null) => void;
+  clearWorkspaceReturnContext: () => void;
   sampleId: number | null;
   datasetId: number | null;
   /** 选中的电化学 cell(ec_cells.id)。与 datasetId 互斥 —— 同一时刻
@@ -237,9 +265,13 @@ interface SelectionState {
   cellId: number | null;
   /** 选中的已归档辰华数据(chi_datasets.id),与 cellId 互斥。 */
   chiId: number | null;
+  /** 顶栏一级工作区："hub" | "xrd" | "ec" */
+  activeWorkspace: "hub" | "xrd" | "ec";
+  /** 总样品库数据修订版本号：每次总样品库变更后递增，供性能总览等订阅刷新 */
+  hubRevision: number;
   /** 电化学工作区是否显示。蓝电与辰华共用一个工作区,名字沿用 cexActive。 */
   cexActive: boolean;
-  /** XRD 叠加/堆叠对比工作区是否显示。与 cexActive 互斥。 */
+  /** 保留上次 XRD 单谱/对比模式，是否显示由 activeWorkspace 决定。 */
   xrdCompareActive: boolean;
   /** 工作区当前显示的文档类型。离开工作区时保留,返回时据此恢复。 */
   ecDocKind: "cex" | "chi" | "overview";
@@ -249,6 +281,10 @@ interface SelectionState {
   hiddenCurves: Set<string> | null;
   /** 联动中枢(§35):点击表格行 ↔ 点击图中峰 */
   selectedPeakIndex: number | null;
+  /** 切换到总样品库工作区 */
+  selectHub: () => void;
+  /** 递增总样品库数据版本号 */
+  bumpHubRevision: () => void;
   /** 传 null 表示清空选择(数据集被删除时) */
   selectDataset: (sampleId: number | null, datasetId: number | null) => void;
   selectXrdCompare: () => void;
@@ -264,12 +300,25 @@ export const useSelectionStore = create<SelectionState>((set) => ({
   datasetId: null,
   cellId: null,
   chiId: null,
+  activeWorkspace: "xrd",
+  workspaceReturnContext: null,
+  setWorkspaceReturnContext: (workspaceReturnContext) => set({ workspaceReturnContext }),
+  clearWorkspaceReturnContext: () => set({ workspaceReturnContext: null }),
+  hubRevision: 0,
   cexActive: false,
   xrdCompareActive: false,
   ecDocKind: "cex",
   overviewTarget: null,
   hiddenCurves: null,
   selectedPeakIndex: null,
+  selectHub: () =>
+    set({
+      activeWorkspace: "hub",
+      cexActive: false,
+      selectedPeakIndex: null,
+    }),
+  bumpHubRevision: () =>
+    set((s) => ({ hubRevision: s.hubRevision + 1 })),
   selectDataset: (sampleId, datasetId) =>
     set(() => {
       // 样本归属自动补全:趋势图点数据点、导入"打开已有"这类旁路只带
@@ -284,6 +333,7 @@ export const useSelectionStore = create<SelectionState>((set) => ({
             ?.id ?? null;
       }
       return {
+        activeWorkspace: "xrd",
         sampleId: sid,
         datasetId,
         selectedPeakIndex: null,
@@ -295,6 +345,7 @@ export const useSelectionStore = create<SelectionState>((set) => ({
     }),
   selectXrdCompare: () =>
     set({
+      activeWorkspace: "xrd",
       cexActive: false,
       xrdCompareActive: true,
       cellId: null,
@@ -303,16 +354,19 @@ export const useSelectionStore = create<SelectionState>((set) => ({
     }),
   selectCex: (sampleId = null, cellId = null) =>
     set({
+      activeWorkspace: "ec",
       sampleId, cellId, chiId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
       cexActive: true, ecDocKind: "cex",
     }),
   selectChi: (sampleId = null, chiId = null) =>
     set({
+      activeWorkspace: "ec",
       sampleId, chiId, cellId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
       cexActive: true, ecDocKind: "chi",
     }),
   selectOverview: (target) =>
     set((s) => ({
+      activeWorkspace: "ec",
       cellId: null, chiId: null, datasetId: null, selectedPeakIndex: null, hiddenCurves: null,
       cexActive: true, ecDocKind: "overview",
       overviewTarget: target === undefined ? s.overviewTarget : target,

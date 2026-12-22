@@ -94,6 +94,12 @@ function reportError(error: unknown) {
   useUiStore.getState().showToast("error", errorText(error));
 }
 
+function notifyHubWatchRoot(root: TrackedFolder | null, reload = true) {
+  void import("../hub/store").then(({ useHubStore }) => {
+    useHubStore.getState().setWatchRoot(root?.id ?? null, { reload });
+  });
+}
+
 function newestSnapshot(previous: TrackedFolder | null, incoming: TrackedFolder | null) {
   if (!previous || !incoming || previous.id !== incoming.id) return incoming;
   if (previous.version > incoming.version || previous.seenRevision > incoming.seenRevision) return previous;
@@ -188,8 +194,11 @@ export const useEcFolderWatchStore = create<WatchStoreState>((set, get) => {
       const state = await ecCommand<FolderWatchState>("watch_state");
       if (currentTaskId !== id) return;
       const mergedRoot = newestSnapshot(get().root, state.root);
+      const changedOrUpdated =
+        get().root?.id !== mergedRoot?.id || get().root?.version !== mergedRoot?.version;
       set({ root: mergedRoot });
       applyTask(state.task ?? next);
+      if (changedOrUpdated) notifyHubWatchRoot(mergedRoot, true);
     } catch (error) {
       if (currentTaskId !== id) return;
       applyTask(null);
@@ -218,7 +227,9 @@ export const useEcFolderWatchStore = create<WatchStoreState>((set, get) => {
         try {
           const state = await ecCommand<FolderWatchState>("watch_state");
           if (selectionGen !== generation || !state.root) return;
-          set((prev) => ({ root: newestSnapshot(prev.root, state.root) }));
+          const merged = newestSnapshot(get().root, state.root);
+          set({ root: merged });
+          notifyHubWatchRoot(merged, true);
           if (state.task && scanInProgress(state.task)) {
             if (!currentTaskId) applyTask(state.task);
             return;
@@ -242,6 +253,7 @@ export const useEcFolderWatchStore = create<WatchStoreState>((set, get) => {
         if (selectionGen !== generation) return false;
         set({ root: state.root });
         applyTask(state.task);
+        notifyHubWatchRoot(state.root, true);
         return true;
       } catch (error) {
         if (selectionGen === generation) reportError(error);
@@ -282,7 +294,9 @@ export const useEcFolderWatchStore = create<WatchStoreState>((set, get) => {
       const latest = await ecCommand<FolderWatchState>("watch_state").catch(() => null);
       if (latest?.root && latest.root.id === root.id) {
         const merged = newestSnapshot(get().root, latest.root);
+        const changed = get().root?.version !== merged?.version;
         set({ root: merged });
+        if (changed) notifyHubWatchRoot(merged, true);
         return merged;
       }
       return get().root;
@@ -317,6 +331,7 @@ export const useEcFolderWatchStore = create<WatchStoreState>((set, get) => {
       const result = await ecCommand<WatchRenameResult>("watch_rename", { rootId, key, newName });
       if (selectionGen === generation && result.root) {
         set((prev) => ({ root: newestSnapshot(prev.root, result.root) }));
+        notifyHubWatchRoot(result.root, true);
       }
       return result;
     },
@@ -326,6 +341,7 @@ export const useEcFolderWatchStore = create<WatchStoreState>((set, get) => {
       const result = await ecCommand<WatchCopyResult>("watch_copy", { rootId, key, targetDir, conflict });
       if (selectionGen === generation && result.status === "copied" && result.root) {
         set((prev) => ({ root: newestSnapshot(prev.root, result.root) }));
+        notifyHubWatchRoot(result.root, true);
       }
       return result;
     },

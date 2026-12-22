@@ -355,6 +355,136 @@ def _fallback_gitt_start(light_steps: list[dict], min_pulse_s: float = 5.0, max_
     return None
 
 
+def _valid_rate(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if (math.isfinite(num) and num > 0) else None
+
+
+def _valid_voltage(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if (math.isfinite(num) and 0.0 < num < 10.0) else None
+
+
+def _pick_mode_or_median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    rounded_counts = Counter(round(v, 4) for v in values)
+    top_count = max(rounded_counts.values())
+    modes = [v for v, c in rounded_counts.items() if c == top_count]
+    if len(modes) == 1:
+        return float(modes[0])
+    return float(np.median(values))
+
+
+def _extract_planned_fields(plan: dict | None, program_type: str) -> dict[str, Any]:
+    """Extract pure planned C-rate and cutoff voltage window from Format 55 plan structure.
+
+    Strictly ignores plan["name"] so contradictory procedure names never pollute buckets.
+    """
+    empty = {
+        "plannedRateC": None,
+        "plannedRateLabel": "",
+        "plannedVoltageMinV": None,
+        "plannedVoltageMaxV": None,
+        "voltageWindow": "",
+    }
+    if not isinstance(plan, dict) or not plan.get("available"):
+        return empty
+
+    blocks = [b for b in (plan.get("blocks") or []) if isinstance(b, dict)]
+    pulse_info = plan.get("pulseInfo") if isinstance(plan.get("pulseInfo"), dict) else None
+
+    planned_rate_c: float | None = None
+    planned_rate_label = ""
+    if program_type == "cycling":
+        target_block = blocks[1] if len(blocks) >= 2 else (blocks[0] if len(blocks) == 1 else None)
+        if target_block is not None:
+            planned_rate_c = _valid_rate(target_block.get("rateC"))
+        if planned_rate_c is not None:
+            planned_rate_label = f"{_fmt_num(planned_rate_c, 3)}C"
+    elif program_type == "standalone_activation":
+        if blocks:
+            planned_rate_c = _valid_rate(blocks[0].get("rateC"))
+        if planned_rate_c is not None:
+            planned_rate_label = f"{_fmt_num(planned_rate_c, 3)}C"
+    elif program_type == "rate_test":
+        planned_rate_c = None
+        block_rates = [r for b in blocks if (r := _valid_rate(b.get("rateC"))) is not None]
+        if block_rates:
+            lo = min(block_rates)
+            hi = max(block_rates)
+            if abs(lo - hi) < 1e-6:
+                planned_rate_label = f"{_fmt_num(lo, 3)}C"
+            else:
+                planned_rate_label = f"{_fmt_num(lo, 3)}–{_fmt_num(hi, 3)}C"
+    elif program_type == "gitt":
+        prate = _valid_rate(pulse_info.get("rateC")) if pulse_info else None
+        planned_rate_c = prate
+        planned_rate_label = f"{_fmt_num(prate, 3)}C脉冲" if prate is not None else "GITT"
+    elif program_type == "special_activation":
+        planned_rate_c = None
+        planned_rate_label = "专项激活"
+
+    # Planned cutoff voltage window: prefer formal block, fallback to mode/median across blocks.
+    formal_block = (
+        blocks[1]
+        if (program_type == "cycling" and len(blocks) >= 2)
+        else (blocks[0] if blocks else None)
+    )
+    vmin = _valid_voltage(formal_block.get("lowerVoltageV")) if formal_block is not None else None
+    vmax = _valid_voltage(formal_block.get("upperVoltageV")) if formal_block is not None else None
+    if vmin is None:
+        all_mins = [v for b in blocks if (v := _valid_voltage(b.get("lowerVoltageV"))) is not None]
+        vmin = _pick_mode_or_median(all_mins)
+    if vmax is None:
+        all_maxs = [v for b in blocks if (v := _valid_voltage(b.get("upperVoltageV"))) is not None]
+        vmax = _pick_mode_or_median(all_maxs)
+
+    # For special_activation (e.g. CC-CV blocks without linear jump blocks), inspect executable steps.
+    if (vmin is None or vmax is None) and program_type == "special_activation":
+        entries = [e for e in (plan.get("entries") or []) if isinstance(e, dict) and e.get("withinExecutable")]
+        if vmin is None:
+            dis_vs = [
+                v
+                for e in entries
+                if e.get("kind") == 2 and e.get("mode") in (DISCHARGE_MODES | {0x04})
+                for c in (e.get("conditions") or [])
+                if isinstance(c, dict) and c.get("kindCode") == 2 and (v := _valid_voltage(c.get("value"))) is not None
+            ]
+            vmin = _pick_mode_or_median(dis_vs)
+        if vmax is None:
+            chg_vs = [
+                v
+                for e in entries
+                if e.get("kind") == 2 and e.get("mode") in (CHARGE_MODES | {0x05})
+                for c in (e.get("conditions") or [])
+                if isinstance(c, dict) and c.get("kindCode") == 2 and (v := _valid_voltage(c.get("value"))) is not None
+            ]
+            vmax = _pick_mode_or_median(chg_vs)
+
+    voltage_window = ""
+    if vmin is not None and vmax is not None and vmin < vmax:
+        voltage_window = f"{_fmt_num(vmin, 2)}–{_fmt_num(vmax, 2)}V"
+
+    return {
+        "plannedRateC": planned_rate_c,
+        "plannedRateLabel": planned_rate_label,
+        "plannedVoltageMinV": vmin,
+        "plannedVoltageMaxV": vmax,
+        "voltageWindow": voltage_window,
+    }
+
+
 def analyze_protocol_from_data(
     *,
     light_cycles: list[dict],
@@ -366,7 +496,32 @@ def analyze_protocol_from_data(
     activation_limit_ma_g: float | None = None,
 ) -> dict[str, Any]:
     """Pure, testable protocol/activation/GITT/rate analyzer operating on extracted metadata."""
-    procs = [p for p in (procedures or []) if p.get("available")]
+    procs = [p for p in (procedures or []) if isinstance(p, dict) and p.get("available")]
+    result = _analyze_protocol_core(
+        light_cycles=light_cycles,
+        light_steps=light_steps,
+        procedures=procedures,
+        events=events,
+        rate_rows=rate_rows,
+        mass_mg=mass_mg,
+        activation_limit_ma_g=activation_limit_ma_g,
+    )
+    planned = _extract_planned_fields(procs[-1] if procs else None, result.get("programType", "unknown"))
+    result.update(planned)
+    return result
+
+
+def _analyze_protocol_core(
+    *,
+    light_cycles: list[dict],
+    light_steps: list[dict],
+    procedures: list[dict] | None = None,
+    events: list[dict] | None = None,
+    rate_rows: list[dict] | None = None,
+    mass_mg: float | None = None,
+    activation_limit_ma_g: float | None = None,
+) -> dict[str, Any]:
+    procs = [p for p in (procedures or []) if isinstance(p, dict) and p.get("available")]
     all_procs = procedures or []
     ev_list = events or []
 

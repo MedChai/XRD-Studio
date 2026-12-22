@@ -34,7 +34,9 @@ from ..electrochem.cex_viewer import CexViewer
 from ..electrochem.chi import ChiError
 from ..electrochem.chi_workspace import ChiWorkspace
 from ..electrochem.classify import classify_path, is_chi_file
+from ..electrochem.ec_replicates import ReplicateStore
 from ..electrochem.folder_watch import FolderWatch, FolderWatchError
+from ..electrochem.hub_store import HubStore
 from ..electrochem.overview import ElectrochemOverview, export_overview_table
 from ..high_ni import HighNiProfile, analyze_high_ni, default_profile
 from ..high_ni.analysis import as_two_theta
@@ -66,7 +68,7 @@ from ..services.data_store import DataStore, sha256_of_file
 from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.6.1"
+ENGINE_VERSION = "0.7.0"
 
 
 class EngineError(Exception):
@@ -265,6 +267,8 @@ class Engine:
         self.chi = ChiWorkspace(self.store, self.db)
         self.folder_watch = FolderWatch(self.db)
         self.ec_overview = ElectrochemOverview(self.db, self.cex, self.chi)
+        self.ec_replicates = ReplicateStore(self.db)
+        self.hub_store = HubStore(self.db, self.cex)
         self.transfer = TransferManager(
             self.store,
             self.db,
@@ -2305,6 +2309,106 @@ class Engine:
             overwrite=bool(p.get("overwrite")),
         )
         return export_overview_table(target, fmt, p.get("columns"), p.get("rows"))
+
+    def _cmd_ec_replicate_meta_load(self, p: dict) -> dict:
+        return self.ec_replicates.load_meta(p)
+
+    def _cmd_ec_replicate_annotate(self, p: dict) -> dict:
+        return self.ec_replicates.annotate(p)
+
+    def _cmd_ec_replicate_group_save(self, p: dict) -> dict:
+        return self.ec_replicates.save_group(p)
+
+    def _cmd_ec_replicate_group_delete(self, p: dict) -> dict:
+        return self.ec_replicates.delete_group(p)
+
+    def _cmd_ec_replicate_group_assign(self, p: dict) -> dict:
+        return self.ec_replicates.assign_members(p)
+
+    def _cmd_ec_replicate_group_rep(self, p: dict) -> dict:
+        return self.ec_replicates.set_group_rep(p)
+
+    def _cmd_ec_replicate_export(self, p: dict) -> dict:
+        fmt = str(p.get("format") or "").strip().lower()
+        if fmt not in ("xlsx", "csv"):
+            raise EngineError("导出格式须为 xlsx 或 csv")
+        target = self._export_target(
+            p.get("path"),
+            f"平行电池统计.{fmt}",
+            overwrite=bool(p.get("overwrite")),
+        )
+        return self.ec_replicates.export_workbook(target, fmt, p)
+
+    # ---------- Item 17: 总样品库 ----------
+
+    def _cmd_hub_load(self, p: dict) -> dict:
+        return self.hub_store.load(p)
+
+    def _cmd_hub_scheme_save(self, p: dict) -> dict:
+        return self.hub_store.scheme_save(p)
+
+    def _cmd_hub_scheme_delete(self, p: dict) -> dict:
+        return self.hub_store.scheme_delete(p)
+
+    def _cmd_hub_scheme_reorder(self, p: dict) -> dict:
+        return self.hub_store.scheme_reorder(p)
+
+    def _cmd_hub_sample_save(self, p: dict) -> dict:
+        return self.hub_store.sample_save(p)
+
+    def _cmd_hub_sample_delete(self, p: dict) -> dict:
+        return self.hub_store.sample_delete(p)
+
+    def _cmd_hub_sample_move(self, p: dict) -> dict:
+        return self.hub_store.sample_move(p)
+
+    def _cmd_hub_ref_set(self, p: dict) -> dict:
+        return self.hub_store.ref_set(p)
+
+    def _cmd_hub_xrd_link(self, p: dict) -> dict:
+        return self.hub_store.xrd_link(p)
+
+    def _cmd_hub_xrd_update(self, p: dict) -> dict:
+        return self.hub_store.xrd_update(p)
+
+    def _cmd_hub_xrd_unlink(self, p: dict) -> dict:
+        return self.hub_store.xrd_unlink(p)
+
+    def _cmd_hub_ec_link_by_files(self, p: dict) -> dict:
+        return self.hub_store.ec_link_by_files(p)
+
+    def _cmd_hub_inbox_ignore_by_files(self, p: dict) -> dict:
+        return self.hub_store.inbox_ignore_by_files(p)
+
+    def _cmd_hub_create_and_link(self, p: dict) -> dict:
+        return self.hub_store.create_and_link(p)
+
+    def _cmd_hub_batch_create_and_link(self, p: dict) -> dict:
+        return self.hub_store.batch_create_and_link(p)
+
+    def _cmd_hub_undo_batch(self, p: dict) -> dict:
+        return self.hub_store.undo_batch(p)
+
+    def _cmd_hub_ec_link(self, p: dict) -> dict:
+        return self.hub_store.ec_link(p)
+
+    def _cmd_hub_ec_update(self, p: dict) -> dict:
+        return self.hub_store.ec_update(p)
+
+    def _cmd_hub_ec_unlink(self, p: dict) -> dict:
+        return self.hub_store.ec_unlink(p)
+
+    def _cmd_hub_inbox_ignore(self, p: dict) -> dict:
+        return self.hub_store.inbox_ignore(p)
+
+    def _cmd_hub_inbox_restore(self, p: dict) -> dict:
+        return self.hub_store.inbox_restore(p)
+
+    def _cmd_hub_inbox_load(self, p: dict) -> dict:
+        return self.hub_store.inbox_load(p)
+
+    def _cmd_hub_unlinked_count(self, p: dict) -> dict:
+        return self.hub_store.unlinked_count(p)
 
     def _cmd_ec_items(self, p: dict) -> dict:
         """样品下的电化学数据:蓝电电池 + 已归档的 CHI,实验树用。"""

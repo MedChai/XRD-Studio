@@ -6,17 +6,25 @@ import { ProjectSwitcher } from "./ProjectSwitcher";
 import { useSelectionStore, useSyncStore, useUiStore } from "../stores";
 import { useUpdateStore } from "../features/update/updateStore";
 import { t } from "../i18n";
-import { chooseEcFiles, showEcWorkspace, showXrdWorkspace } from "../features/echem/open";
+import { chooseEcFiles, jumpToHubInbox, showEcWorkspace, showHubWorkspace, showXrdWorkspace } from "../features/echem/open";
+import { HUB_COPY } from "../features/hub/copy";
+import { useHubStore } from "../features/hub/store";
 
 export function TopBar() {
   const { setImportOpen, setPaletteOpen, setSettingsOpen, setSyncModalOpen, setTrendOpen } =
     useUiStore();
-  const ecActive = useSelectionStore((s) => s.cexActive);
+  const activeWorkspace = useSelectionStore((s) => s.activeWorkspace);
   const showUpdate = useUpdateStore((s) => !!s.available && s.available.version !== s.prefs.skippedVersion);
   const syncing = useSyncStore((s) => s.syncing);
   const syncConfigured = useSyncStore((s) => s.syncState?.configured ?? false);
   const dirtyCount = useSyncStore((s) => s.syncState?.dirtyCount ?? 0);
   const openConflicts = useSyncStore((s) => s.syncState?.openConflicts ?? 0);
+  const pendingEc = useHubStore((s) => s.unlinkedCount.validPendingEcCount ?? 0);
+  const pendingXrd = useHubStore((s) => s.unlinkedCount.pendingXrdCount ?? 0);
+  const totalPending = pendingEc + pendingXrd;
+
+  const hubActive = activeWorkspace === "hub";
+  const ecActive = activeWorkspace === "ec";
 
   return (
     <header
@@ -27,16 +35,33 @@ export function TopBar() {
         {t.app.name}
       </span>
       <ProjectSwitcher />
-      {/* 工作区切换:XRD 与 电化学数据 各自独立;XRD 内部包含单谱分析与叠加对比 */}
-      <div className="flex flex-1 justify-center">
+      {/* 工作区切换:总样品库 / XRD / 电化学数据 三区独立 */}
+      <div className="flex flex-1 items-center justify-center gap-1.5">
         <Segmented
-          value={ecActive ? "ec" : "xrd"}
-          onChange={(v) => (v === "ec" ? showEcWorkspace() : showXrdWorkspace())}
+          value={activeWorkspace}
+          onChange={(v) => {
+            if (v === "hub") showHubWorkspace();
+            else if (v === "ec") showEcWorkspace();
+            else showXrdWorkspace();
+          }}
           options={[
+            { value: "hub", label: HUB_COPY.title },
             { value: "xrd", label: t.workspace.xrd },
             { value: "ec", label: t.workspace.ec },
           ]}
         />
+        {totalPending > 0 && (
+          <button
+            type="button"
+            onClick={() => jumpToHubInbox(pendingEc > 0 ? "ec" : "xrd")}
+            title={`总样品库待归类：电化学有效 ${pendingEc} 份，XRD ${pendingXrd} 条`}
+            aria-label={`待归类 ${totalPending}`}
+            className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] px-2 text-[11px] font-medium tabular-nums text-[var(--accent)] hover:bg-[color-mix(in_srgb,var(--accent)_22%,transparent)]"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+            待归类 {totalPending}
+          </button>
+        )}
       </div>
       <IconButton title={t.topbar.trend} onClick={() => setTrendOpen(true)}>
         <TrendingUp size={16} />
@@ -71,15 +96,17 @@ export function TopBar() {
       <IconButton title={t.topbar.settings} onClick={() => setSettingsOpen(true)}>
         <Settings size={16} />
       </IconButton>
-      <Button
-        kind="primary"
-        onClick={() => {
-          if (ecActive) void chooseEcFiles(useSelectionStore.getState().sampleId ?? undefined);
-          else setImportOpen(true);
-        }}
-      >
-        <Plus size={14} /> {t.topbar.import}
-      </Button>
+      {!hubActive && (
+        <Button
+          kind="primary"
+          onClick={() => {
+            if (ecActive) void chooseEcFiles(useSelectionStore.getState().sampleId ?? undefined);
+            else setImportOpen(true);
+          }}
+        >
+          <Plus size={14} /> {t.topbar.import}
+        </Button>
+      )}
     </header>
   );
 }

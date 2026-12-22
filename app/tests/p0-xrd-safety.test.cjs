@@ -25,7 +25,10 @@ function setup(respond) {
   const run = (ms) => Promise.all([...timers].filter(([, timer]) => timer.ms === ms)
     .map(([id, timer]) => { timers.delete(id); return timer.fn(); }));
   const calls = [];
-  const engine = load('services/engine.ts', { './mockEcFolder': { mockEcFolder: () => null } }, window);
+  const engine = load('services/engine.ts', {
+    './mockEcFolder': { mockEcFolder: () => null },
+    './mockHub': { mockHub: () => null },
+  }, window);
   const ipc = { DISPLAY_MAX_POINTS: 5000, engineCommand: async (cmd, payload) => {
     calls.push({ cmd, payload });
     return respond?.(cmd, payload) ?? engine.engineCommand(cmd, payload);
@@ -40,7 +43,11 @@ function setup(respond) {
     const selectors = Object.fromEntries(Object.entries({ ...stores, ...compare })
       .filter(([, store]) => store.getState).map(([name, store]) => [name, (pick) => pick(store.getState())]));
     const { StatusBar } = load('components/StatusBar.tsx', {
-      '../stores': selectors, '../features/compare/xrdCompareStore': selectors, '../services/coords': {},
+      '../stores': selectors,
+      '../features/compare/xrdCompareStore': selectors,
+      '../features/hub/store': { useHubStore: (pick) => pick({ schemes: [], samples: [], unlinkedCount: { validPendingEcCount: 0 } }) },
+      '../features/hub/copy': { HUB_COPY: { statusBar: () => '' } },
+      '../services/coords': {},
       '../i18n': { t: { status: { points: String, saved: '已保存', unsaved: '未保存' } } },
     }, window);
     return JSON.stringify(StatusBar().props.children);

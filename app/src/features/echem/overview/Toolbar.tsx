@@ -1,21 +1,26 @@
 /** 仅已应用口径参与汇总。关闭弹层保留草稿，删除胶囊只丢弃对应字段的草稿。 */
 import { memo, useState } from "react";
 import { Search, X } from "lucide-react";
-import { Button } from "../../../components/controls";
+import { Button, Segmented } from "../../../components/controls";
 import { t } from "../../../i18n";
 import { useUiStore } from "../../../stores";
 import { menuInput, menuRow, MenuSection, OverviewMenu, RateSelect } from "./Controls";
+import { overviewItem17Copy as copy } from "./copy";
 import {
   DEFAULT_OVERVIEW_OPTIONS,
   overviewChips,
   type ChangeFilter,
   type ConditionKey,
+  type HubSampleFilter,
+  type HubSchemeFilter,
   type OverviewOptions,
   type ProgramTypeFilter,
+  type RateBucketMode,
   type TerminalStatusFilter,
   type TimeFilterField,
   type TimeFilterPreset,
 } from "./model";
+import type { ReplicateViewMode } from "./replicates";
 import { useOverviewStore } from "./store";
 
 const text = t.ecOverview;
@@ -59,19 +64,43 @@ export const OverviewToolbar = memo(function OverviewToolbar({ folders, rates, t
   const terminalStatusFilter = useOverviewStore(s => s.terminalStatusFilter);
   const hideMissingMass = useOverviewStore(s => s.hideMissingMass);
   const warningsOnly = useOverviewStore(s => s.warningsOnly);
+  const includeExcluded = useOverviewStore(s => s.includeExcluded);
+  const isolateProgramInReplicate = useOverviewStore(s => s.isolateProgramInReplicate);
+  const splitReplicateByRate = useOverviewStore(s => s.splitReplicateByRate);
+  const rateBucketMode = useOverviewStore(s => s.rateBucketMode);
+  const hubSchemeFilter = useOverviewStore(s => s.hubSchemeFilter);
+  const hubSampleFilter = useOverviewStore(s => s.hubSampleFilter);
+  const hideNoDischarge = useOverviewStore(s => s.hideNoDischarge);
+  const hideDeadCells = useOverviewStore(s => s.hideDeadCells);
+  const collapseSnapshotDups = useOverviewStore(s => s.collapseSnapshotDups);
+  const hubContext = useOverviewStore(s => s.hubContext);
+  const viewMode = useOverviewStore(s => s.viewMode);
   const options = useOverviewStore(s => s.options);
   const focus = useOverviewStore(s => s.focus);
   const {
     setSearch, setFolderFilter, setGroupByFolder, setHideErrors, setMinCycles,
     setChangeFilter, setTimeField, setTimePreset, setTimeRange,
     setProgramTypeFilter, setTerminalStatusFilter, setHideMissingMass, setWarningsOnly,
+    setIncludeExcluded, setIsolateProgramInReplicate, setSplitReplicateByRate,
+    setRateBucketMode, setHubSchemeFilter, setHubSampleFilter,
+    setHideNoDischarge, setHideDeadCells, setCollapseSnapshotDups, setViewMode,
     locate, resetCondition, setOptions, recompute,
   } = useOverviewStore.getState();
   const notify = useUiStore(s => s.showToast);
+  const hubSchemeNames = new Map(hubContext.schemes.map((sc) => [sc.id, sc.name]));
+  const hubSampleNames = new Map(hubContext.samples.map((sp) => [sp.id, sp.name]));
+  const availableSamples = typeof hubSchemeFilter === "number"
+    ? hubContext.samples.filter((sp) => (
+        sp.schemeId === hubSchemeFilter
+        || hubContext.refs.some((r) => r.schemeId === hubSchemeFilter && r.sampleId === sp.id)
+      ))
+    : hubContext.samples;
   const { filters, rules } = overviewChips({
     tab, search, folderFilter, groupByFolder, tableRate, chartRate, syncRates, minCycles, hideErrors,
     changeFilter, timeField, timePreset, timeFrom, timeTo, programTypeFilter, terminalStatusFilter,
-    hideMissingMass, warningsOnly, options,
+    hideMissingMass, warningsOnly, includeExcluded, isolateProgramInReplicate, splitReplicateByRate,
+    rateBucketMode, hubSchemeFilter, hubSampleFilter, hideNoDischarge, hideDeadCells, collapseSnapshotDups,
+    hubSchemeNames, hubSampleNames, options,
   });
   const chips = [...filters, ...rules];
   const [open, setOpen] = useState(false);
@@ -117,6 +146,18 @@ export const OverviewToolbar = memo(function OverviewToolbar({ folders, rates, t
           <input type="search" className="cex-input h-7 w-full !pl-7" placeholder={text.search} aria-label={text.search}
             value={search} onChange={e => setSearch(e.target.value)} />
         </label>
+        {tab === "cex" && (
+          <span title={copy.viewModeSampleStatsTip} className="inline-flex shrink-0">
+            <Segmented<ReplicateViewMode>
+              value={viewMode}
+              onChange={setViewMode}
+              options={[
+                { value: "cell", label: text.viewModes.cell },
+                { value: "replicate", label: copy.viewModeSampleStats },
+              ]}
+            />
+          </span>
+        )}
         <OverviewMenu wide label={text.filters} badge={filters.length}>
           <MenuSection title={text.changeGroup}>
             <label className={menuRow}>{text.changeLabel}
@@ -186,6 +227,62 @@ export const OverviewToolbar = memo(function OverviewToolbar({ folders, rates, t
               </div>
             )}
           </MenuSection>
+          {tab === "cex" && (
+            <MenuSection title={copy.hubFilterSection}>
+              <label className={menuRow}>{copy.hubSchemeLabel}
+                <select
+                  aria-label={copy.hubSchemeLabel}
+                  className={menuInput}
+                  value={String(hubSchemeFilter)}
+                  onChange={e => {
+                    const v = e.target.value;
+                    if (v === "all" || v === "unlinked") setHubSchemeFilter(v as HubSchemeFilter);
+                    else setHubSchemeFilter(Number(v));
+                  }}
+                >
+                  <option value="all">{copy.hubSchemeAll}</option>
+                  {hubContext.schemes.map(sc => (
+                    <option key={sc.id} value={String(sc.id)}>{sc.name}</option>
+                  ))}
+                  <option value="unlinked">{copy.hubSchemeUnlinked}</option>
+                </select>
+              </label>
+              <label className={menuRow}>{copy.hubSampleLabel}
+                <select
+                  aria-label={copy.hubSampleLabel}
+                  className={menuInput}
+                  disabled={hubSchemeFilter === "unlinked"}
+                  value={String(hubSampleFilter)}
+                  onChange={e => {
+                    const v = e.target.value;
+                    setHubSampleFilter(v === "all" ? "all" : Number(v) as HubSampleFilter);
+                  }}
+                >
+                  <option value="all">{copy.hubSampleAll}</option>
+                  {availableSamples.map(sp => {
+                    const isRef = typeof hubSchemeFilter === "number" && sp.schemeId !== hubSchemeFilter;
+                    return (
+                      <option key={sp.id} value={String(sp.id)}>
+                        {isRef ? `[${copy.badgeRef}] ${sp.name}` : sp.name}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+              <label className={menuRow} title={rateBucketMode === "planned_c" ? copy.rateBucketPlannedTip : copy.rateBucketMeasuredTip}>
+                {copy.rateBucketModeLabel}
+                <select
+                  aria-label={copy.rateBucketModeLabel}
+                  className={menuInput}
+                  value={rateBucketMode}
+                  onChange={e => setRateBucketMode(e.target.value as RateBucketMode)}
+                >
+                  <option value="planned_c">{copy.rateBucketPlannedC}</option>
+                  <option value="measured_ma_g">{copy.rateBucketMeasuredMaG}</option>
+                </select>
+              </label>
+            </MenuSection>
+          )}
           <MenuSection title={text.folderGroup}>
             <label className={menuRow}>{text.folder}
               <select className={menuInput} title={folderFilter} value={folderFilter} onChange={e => setFolderFilter(e.target.value)}>
@@ -259,6 +356,38 @@ export const OverviewToolbar = memo(function OverviewToolbar({ folders, rates, t
               <input type="checkbox" checked={warningsOnly} onChange={e => setWarningsOnly(e.target.checked)} />
             </label>
           </MenuSection>
+          {tab === "cex" && (
+            <MenuSection title={copy.healthSection}>
+              <label className={menuRow} title={copy.tipNoDischarge}>
+                <span>{copy.hideNoDischarge}</span>
+                <input type="checkbox" checked={hideNoDischarge} onChange={e => setHideNoDischarge(e.target.checked)} />
+              </label>
+              <label className={menuRow} title={copy.tipDead}>
+                <span>{copy.hideDeadCells}</span>
+                <input type="checkbox" checked={hideDeadCells} onChange={e => setHideDeadCells(e.target.checked)} />
+              </label>
+              <label className={menuRow} title={copy.collapseSnapshotDupsTip}>
+                <span>{copy.collapseSnapshotDups}</span>
+                <input type="checkbox" checked={collapseSnapshotDups} onChange={e => setCollapseSnapshotDups(e.target.checked)} />
+              </label>
+            </MenuSection>
+          )}
+          {tab === "cex" && (
+            <MenuSection title={text.replicateGroupSection}>
+              <label className={menuRow}>
+                <span>{text.includeExcluded}</span>
+                <input type="checkbox" checked={includeExcluded} onChange={e => setIncludeExcluded(e.target.checked)} />
+              </label>
+              <label className={menuRow}>
+                <span>{text.isolateProgram}</span>
+                <input type="checkbox" checked={isolateProgramInReplicate} onChange={e => setIsolateProgramInReplicate(e.target.checked)} />
+              </label>
+              <label className={menuRow}>
+                <span>{text.splitByRate}</span>
+                <input type="checkbox" checked={splitReplicateByRate} onChange={e => setSplitReplicateByRate(e.target.checked)} />
+              </label>
+            </MenuSection>
+          )}
           <div className={menuRow}>
             <Button kind="ghost" onClick={() => resetCondition("filters")}>{text.resetFilters}</Button>
             <span className="text-[var(--text-secondary)]">{text.matches(visible, total)}</span>

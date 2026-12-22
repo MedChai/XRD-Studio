@@ -3,7 +3,7 @@
 本页记录历史 LAND 表格方案。现行蓝电 CEX 入口和 dQ/dV 实现见[开发文档](./DEVELOPMENT_EC.md)。
 
 - **日期**：2026-10-05
-- **状态**：已由原生蓝电 `.cex` 工作区与性能总览替代并落地（现行实现见[开发文档](./DEVELOPMENT_EC.md)）
+- **状态**：已由原生蓝电 `.cex` 工作区、性能总览、平行电池统计与总样品库收件箱（v0.7.0）替代并落地（现行实现见[开发文档](./DEVELOPMENT_EC.md)）
 - **目标平台**：XRD Studio（Tauri 2 + React 前端 / Python sidecar 引擎），集成现有项目与数据管理
 - **数据来源**：LAND（蓝电）测试平台导出文件（Excel .xls/.xlsx、CSV/TXT）
 - **电池构型**：Li 半电池为主（正极 vs 锂片扣电）

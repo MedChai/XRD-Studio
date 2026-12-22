@@ -31,6 +31,7 @@ import type {
   TrashListResult,
 } from "../types/engine";
 import { mockEcFolder } from "./mockEcFolder";
+import { mockHub } from "./mockHub";
 import type {
   CellScalar,
   OverviewBatchResponse,
@@ -39,6 +40,17 @@ import type {
   OverviewOptions,
   OverviewPrewarmResponse,
 } from "../features/echem/overview/model";
+import type {
+  CustomReplicateGroup,
+  GroupPref,
+  ReplicateAnnotateItemInput,
+  ReplicateExportResult,
+  ReplicateExportSheet,
+  ReplicateMetaPayload,
+  CellAnnotation,
+} from "../features/echem/overview/replicates";
+
+export type { ReplicateAnnotateItemInput as ReplicateAnnotateItem };
 
 /**
  * 单次显示最多传给前端的点数。引擎仍用全量数据计算峰和指标，
@@ -507,6 +519,8 @@ async function mockCommand(
   await new Promise((r) => setTimeout(r, 15)); // 模拟引擎往返
   const folder = mockEcFolder(cmd, payload);
   if (folder) return folder;
+  const hub = mockHub(cmd, payload);
+  if (hub) return hub;
   switch (cmd) {
     case "datasets.curve": {
       const dsId = Number(payload.id ?? 1);
@@ -1383,7 +1397,7 @@ async function mockCommand(
         path: String(payload.path ?? "mock_backup.xrdpkg"),
         manifest: {
           formatVersion: 1,
-          appVersion: "0.6.1",
+          appVersion: "0.7.0",
           scope: "library",
           exportedAt: new Date().toISOString(),
           includeTrash: false,
@@ -1582,4 +1596,77 @@ export async function ecOverviewPrewarm(params: {
   } catch {
     return null;
   }
+}
+
+// ---------- Item 15 平行电池统计 IPC ----------
+
+export async function ecReplicateMetaLoad(params: {
+  rootId?: number | null;
+  scopeKey?: string;
+}): Promise<EngineResponse<ReplicateMetaPayload>> {
+  return engineCommand<ReplicateMetaPayload>("ec.replicate_meta_load", params);
+}
+
+export async function ecReplicateAnnotate(params: {
+  rootId?: number | null;
+  items: ReplicateAnnotateItemInput[];
+}): Promise<EngineResponse<{ updated: CellAnnotation[] }>> {
+  return engineCommand<{ updated: CellAnnotation[] }>("ec.replicate_annotate", params);
+}
+
+export async function ecReplicateGroupSave(params: {
+  id?: number | null;
+  rootId?: number | null;
+  name?: string;
+  color?: string | null;
+  note?: string;
+  members?: { digest: string; relativePath?: string }[];
+}): Promise<EngineResponse<{ group: CustomReplicateGroup; evictedFromGroups: number[] }>> {
+  return engineCommand<{ group: CustomReplicateGroup; evictedFromGroups: number[] }>(
+    "ec.replicate_group_save",
+    params,
+  );
+}
+
+export async function ecReplicateGroupDelete(params: {
+  id: number;
+  mode: "revert" | "merge";
+  targetGroupId?: number | null;
+}): Promise<EngineResponse<{ deletedId: number; movedCount: number; targetGroupId: number | null }>> {
+  return engineCommand<{ deletedId: number; movedCount: number; targetGroupId: number | null }>(
+    "ec.replicate_group_delete",
+    params,
+  );
+}
+
+export async function ecReplicateGroupAssign(params: {
+  rootId?: number | null;
+  groupId: number | null;
+  members?: { digest: string; relativePath?: string }[];
+  resetAll?: boolean;
+  pruneEmptyGroups?: boolean;
+}): Promise<EngineResponse<{ affectedDigests: string[]; prunedGroupIds: number[] }>> {
+  return engineCommand<{ affectedDigests: string[]; prunedGroupIds: number[] }>(
+    "ec.replicate_group_assign",
+    params,
+  );
+}
+
+export async function ecReplicateGroupRep(params: {
+  groupKey: string;
+  repDigest: string | null;
+  note?: string;
+}): Promise<EngineResponse<{ pref: GroupPref }>> {
+  return engineCommand<{ pref: GroupPref }>("ec.replicate_group_rep", params);
+}
+
+export async function ecReplicateExport(params: {
+  format: "xlsx" | "csv";
+  path?: string;
+  overwrite?: boolean;
+  summarySheet: ReplicateExportSheet;
+  detailSheet: ReplicateExportSheet;
+  metaSheet?: ReplicateExportSheet;
+}): Promise<EngineResponse<ReplicateExportResult>> {
+  return engineCommand<ReplicateExportResult>("ec.replicate_export", params);
 }

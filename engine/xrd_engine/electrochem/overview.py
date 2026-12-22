@@ -50,7 +50,7 @@ from .folder_watch import FolderWatchError, _scope_sql
 
 _LOG = logging.getLogger(__name__)
 
-OVERVIEW_ALGO_VERSION = "ec-overview-3"
+OVERVIEW_ALGO_VERSION = "ec-overview-4"
 OVERVIEW_CACHE_LIMIT = 512
 DEFAULT_LIST_LIMIT = 200
 MAX_LIST_LIMIT = 500
@@ -89,6 +89,134 @@ def _format_cycle_ranges(numbers: list[int]) -> str:
         start = prev = n
     parts.append(f"{start}" if start == prev else f"{start}-{prev}")
     return ", ".join(parts)
+
+
+def is_clock_suspicious(start_time: object) -> bool:
+    """Return True when startTime is missing or predates 2018 (e.g. reset CMOS 2012-xx-xx)."""
+    if not isinstance(start_time, str):
+        return True
+    s = start_time.strip()
+    if len(s) < 4 or not s[:4].isdigit():
+        return True
+    return int(s[:4]) < 2018
+
+
+def compute_measured_voltage_window(file: CexFile, total: int) -> str:
+    """Diagnostic-only measured voltage window string (e.g. '2.70–4.30V', '3.74–3.85V')."""
+    if total <= 0:
+        return ""
+    dis_vs: list[float] = []
+    chg_vs: list[float] = []
+    dis_col = CYCLE_COLUMNS.get("dischargeEndV")
+    chg_col = CYCLE_COLUMNS.get("chargeEndV")
+    if dis_col is not None and chg_col is not None:
+        for i in range(total):
+            try:
+                vd = file.value(dis_col, i)
+                vc = file.value(chg_col, i)
+            except (KeyError, IndexError, TypeError, AttributeError):
+                dis_vs.clear()
+                chg_vs.clear()
+                break
+            vd_f = _finite_float(vd)
+            vc_f = _finite_float(vc)
+            if vd_f is not None and 0.0 < vd_f < 10.0:
+                dis_vs.append(vd_f)
+            if vc_f is not None and 0.0 < vc_f < 10.0:
+                chg_vs.append(vc_f)
+
+    # Fallback to step startV/endV when cycle end voltages are missing (e.g. GITT pulse segments).
+    if not dis_vs or not chg_vs:
+        step_vs: list[float] = []
+        steps = getattr(file, "steps", None)
+        if isinstance(steps, list):
+            for st in steps:
+                if not isinstance(st, dict):
+                    continue
+                for k in ("startV", "endV"):
+                    vf = _finite_float(st.get(k))
+                    if vf is not None and 0.0 < vf < 10.0:
+                        step_vs.append(vf)
+        if len(step_vs) >= 2:
+            v_lo = float(np.percentile(step_vs, 5))
+            v_hi = float(np.percentile(step_vs, 95))
+            if v_lo < v_hi:
+                return f"{v_lo:.2f}–{v_hi:.2f}V"
+        return ""
+
+    v_lo = float(np.median(dis_vs))
+    v_hi = float(np.median(chg_vs))
+    if v_lo >= v_hi:
+        all_vs = dis_vs + chg_vs
+        v_lo, v_hi = min(all_vs), max(all_vs)
+    if v_lo < v_hi:
+        return f"{v_lo:.2f}–{v_hi:.2f}V"
+    return ""
+
+
+def compute_cell_health(
+    summary: dict,
+    terminal: str | None = None,
+    *,
+    max_sq_discharge: float | None = None,
+    max_q_discharge: float | None = None,
+) -> tuple[str, list[str]]:
+    """Classify cell health per Item 17 blueprint §2.3 (with GITT anti-false-positive guard).
+
+    Returns (healthFlag, healthReasons) where healthFlag in {"ok", "no_discharge", "dead", "warning"}.
+    """
+    total_cycles = int(summary.get("totalCycles") or 0)
+    if total_cycles <= 0:
+        return "no_discharge", ["没有循环数据"]
+    if terminal == "no_discharge" or (max_q_discharge is not None and max_q_discharge <= 0):
+        return "no_discharge", ["未完成放电"]
+
+    program_type = str(summary.get("programType") or "unknown")
+    mass_mg = _finite_float(summary.get("massMg"))
+    has_mass = mass_mg is not None and mass_mg > 0
+    first_sq = _finite_float(summary.get("firstSqDischarge"))
+    end_sq = _finite_float(summary.get("endSqDischarge"))
+    first_q = _finite_float(summary.get("firstQDischarge"))
+    max_sq = _finite_float(max_sq_discharge)
+    max_q = _finite_float(max_q_discharge)
+
+    dead_reasons: list[str] = []
+    if has_mass:
+        if program_type == "gitt":
+            # Guard against false-positive dead flags on GITT cells with 0 first-cycle discharge.
+            if max_sq is not None and max_sq < 20.0:
+                dead_reasons.append(f"GITT 全程放电比容量极低（最高 {max_sq:.1f} mAh/g）")
+        else:
+            if first_sq is not None and first_sq < 20.0:
+                dead_reasons.append(f"首放比容量极低（{first_sq:.1f} mAh/g）")
+            if program_type == "cycling" and end_sq is not None and end_sq < 1.0 and total_cycles >= 5:
+                dead_reasons.append(f"中途衰减至极低容量（末圈 {end_sq:.1f} mAh/g）")
+    else:
+        if program_type == "gitt":
+            if max_q is not None and max_q < 0.01:
+                dead_reasons.append(f"GITT 全程放电容量极低（最高 {max_q:.4f} mAh）")
+        else:
+            if first_q is not None and first_q < 0.01:
+                dead_reasons.append(f"首放容量极低（{first_q:.4f} mAh）")
+    if dead_reasons:
+        return "dead", dead_reasons
+
+    warn_reasons: list[str] = []
+    if not has_mass:
+        warn_reasons.append("缺少活性物质质量")
+    ice = _finite_float(summary.get("ice"))
+    if ice is not None and (ice < 20.0 or ice > 120.0):
+        warn_reasons.append(f"首效异常（{ice:.1f}%）")
+    if summary.get("gittQuality") == "abnormal":
+        warn_reasons.append("GITT 脉冲质量异常")
+    if summary.get("leadingAnomalyCycles"):
+        warn_reasons.append("存在前置异常半圈")
+    if terminal == "protected_or_abnormal":
+        warn_reasons.append("保护停止或异常结束")
+    if warn_reasons:
+        return "warning", warn_reasons
+
+    return "ok", []
 
 
 @dataclass(frozen=True)
@@ -537,12 +665,16 @@ def summarize_cex_file(
     protocol: dict | None = None,
     v50_fn=None,
     step_current_fn=None,
+    terminal_status: str | None = None,
 ) -> dict:
     """Summarize cycling, activation, V50, mean voltage, and rate stages for one CexFile."""
     total = file.counts["cycles"]
     mass_mg = file.mass_mg if (file.mass_mg is not None and file.mass_mg > 0) else None
     has_mass = mass_mg is not None
     warnings: list[str] = []
+    proto = protocol or {}
+    start_time = (session_info or {}).get("startTime", "")
+    clock_suspicious = is_clock_suspicious(start_time)
 
     if not has_mass:
         warnings.append("活性物质质量缺失，比容量与质量电流密度无法计算，已保留绝对容量 (mAh)")
@@ -553,8 +685,9 @@ def summarize_cex_file(
             "channel": (session_info or {}).get("channel", ""),
             "barcode": (session_info or {}).get("barcode", ""),
             "batch": (session_info or {}).get("batch", ""),
-            "startTime": (session_info or {}).get("startTime", ""),
+            "startTime": start_time,
             "endTime": (session_info or {}).get("endTime", ""),
+            "clockSuspicious": clock_suspicious,
             "massMg": None,
             "totalCycles": 0,
             "cutoffCycle": options.cutoff_cycle,
@@ -584,10 +717,18 @@ def summarize_cex_file(
             "activationCycles": [],
             "activationCycleNumbers": [],
             "leadingAnomalyCycles": [],
-            "programType": (protocol or {}).get("programType", "unknown"),
-            "programTypeLabel": (protocol or {}).get("programTypeLabel", "待核/未分类"),
-            "plannedSummary": (protocol or {}).get("plannedSummary", ""),
-            "protocolEvidence": (protocol or {}).get("evidence", ""),
+            "programType": proto.get("programType", "unknown"),
+            "programTypeLabel": proto.get("programTypeLabel", "待核/未分类"),
+            "plannedSummary": proto.get("plannedSummary", ""),
+            "plannedRateC": proto.get("plannedRateC"),
+            "plannedRateLabel": proto.get("plannedRateLabel", ""),
+            "plannedVoltageMinV": proto.get("plannedVoltageMinV"),
+            "plannedVoltageMaxV": proto.get("plannedVoltageMaxV"),
+            "voltageWindow": proto.get("voltageWindow", ""),
+            "measuredVoltageWindow": "",
+            "healthFlag": "no_discharge",
+            "healthReasons": ["没有循环数据"],
+            "protocolEvidence": proto.get("evidence", ""),
             "gittFirstPulseStep": None,
             "gittFirstPulseCycle": None,
             "gittQuality": None,
@@ -770,13 +911,31 @@ def summarize_cex_file(
     )
     warnings.extend(rate_warnings)
 
+    measured_voltage_window = compute_measured_voltage_window(file, total)
+    q_dis_all = [
+        v for i in range(total) if (v := _finite_float(file.value(q_dis_col, i))) is not None
+    ]
+    max_q_dis = max(q_dis_all) if q_dis_all else 0.0
+    if has_mass:
+        sq_dis_all = [
+            v for i in range(total) if (v := _finite_float(file.value(sq_dis_col, i))) is not None
+        ]
+        max_sq_dis = max(sq_dis_all) if sq_dis_all else 0.0
+    else:
+        max_sq_dis = None
+
+    effective_terminal = terminal_status
+    if effective_terminal is None and max_q_dis <= 0:
+        effective_terminal = "no_discharge"
+
     info = session_info or {}
-    return {
+    out = {
         "channel": info.get("channel", ""),
         "barcode": info.get("barcode", ""),
         "batch": info.get("batch", ""),
-        "startTime": info.get("startTime", ""),
+        "startTime": start_time,
         "endTime": info.get("endTime", ""),
+        "clockSuspicious": clock_suspicious,
         "massMg": mass_mg,
         "totalCycles": total,
         "cutoffCycle": cutoff,
@@ -809,6 +968,12 @@ def summarize_cex_file(
         "programType": program_type,
         "programTypeLabel": program_type_label,
         "plannedSummary": planned_summary,
+        "plannedRateC": proto.get("plannedRateC"),
+        "plannedRateLabel": proto.get("plannedRateLabel", ""),
+        "plannedVoltageMinV": proto.get("plannedVoltageMinV"),
+        "plannedVoltageMaxV": proto.get("plannedVoltageMaxV"),
+        "voltageWindow": proto.get("voltageWindow", ""),
+        "measuredVoltageWindow": measured_voltage_window,
         "protocolEvidence": protocol_evidence,
         "gittFirstPulseStep": gitt_first_step,
         "gittFirstPulseCycle": gitt_first_cycle,
@@ -829,6 +994,15 @@ def summarize_cex_file(
         "mixedCycles": mixed_cycles,
         "warnings": warnings,
     }
+    health_flag, health_reasons = compute_cell_health(
+        out,
+        effective_terminal,
+        max_sq_discharge=max_sq_dis,
+        max_q_discharge=max_q_dis,
+    )
+    out["healthFlag"] = health_flag
+    out["healthReasons"] = health_reasons
+    return out
 
 
 # ---------- CHI CV / EIS 汇总 ----------
@@ -1044,9 +1218,10 @@ def _watch_fields(row) -> dict:
 
 def _terminal(data: dict) -> str:
     # Full-file absolute capacity, independent of mass, cutoff and selected baseline.
-    if not any((q or 0) > 0 for q in data["cycles"]["qDischarge"]):
+    cycles = data.get("cycles") or {}
+    if not any((q or 0) > 0 for q in (cycles.get("qDischarge") or [])):
         return "no_discharge"
-    for event in reversed(data["testEvents"]):
+    for event in reversed(data.get("testEvents") or []):
         kind = event.get("category")
         if kind == "complete":
             return "completed"
@@ -1532,8 +1707,26 @@ class ElectrochemOverview:
             if fit_warn:
                 summary["warnings"] = [*summary.get("warnings", []), fit_warn]
 
+        if kind == "cex":
+            out_top = {
+                "channel": summary.get("channel", ""),
+                "startTime": summary.get("startTime", ""),
+                "clockSuspicious": summary.get("clockSuspicious", True),
+                "plannedRateC": summary.get("plannedRateC"),
+                "plannedRateLabel": summary.get("plannedRateLabel", ""),
+                "plannedVoltageMinV": summary.get("plannedVoltageMinV"),
+                "plannedVoltageMaxV": summary.get("plannedVoltageMaxV"),
+                "voltageWindow": summary.get("voltageWindow", ""),
+                "measuredVoltageWindow": summary.get("measuredVoltageWindow", ""),
+                "healthFlag": summary.get("healthFlag", "ok"),
+                "healthReasons": list(summary.get("healthReasons") or []),
+            }
+        else:
+            out_top = {}
+
         return {
             **base_meta,
+            **out_top,
             "digest": actual_digest,
             "size": st.st_size,
             "mtimeNs": st.st_mtime_ns,
@@ -1653,9 +1846,15 @@ class ElectrochemOverview:
                 digest = doc.digest
                 data = extract_cex_tier1(native, session_info=doc.info, v50_fn=compute_cycle_v50)
                 display = pack_first_view(native)
-            file = Tier1CexAdapter(data)
-            rows = rate_rows_from_tier1(data)
-            protocol = self.cex.protocol_for_digest(digest, file, rows, options.activation_limit_ma_g, data)
+            safe_tier1 = {
+                **data,
+                "plannedProcedures": data.get("plannedProcedures") or [],
+                "testEvents": data.get("testEvents") or [],
+                "lightSteps": data.get("lightSteps") or [],
+            }
+            file = Tier1CexAdapter(safe_tier1)
+            rows = rate_rows_from_tier1(safe_tier1)
+            protocol = self.cex.protocol_for_digest(digest, file, rows, options.activation_limit_ma_g, safe_tier1)
             cycles = data["cycles"]
             updates = []
 
@@ -1670,9 +1869,10 @@ class ElectrochemOverview:
 
             summary = summarize_cex_file(
                 file, auto_base=protocol["baseCycle"], auto_reason=protocol["reason"],
-                options=options, session_info=data["sessionInfo"], rate_rows=rows,
+                options=options, session_info=data.get("sessionInfo") or {}, rate_rows=rows,
                 name=source.stem, protocol=protocol, v50_fn=read_v50,
                 step_current_fn=lambda f, i: step_current_from_light_step(f.steps[i]),
+                terminal_status=_terminal(safe_tier1),
             )
             return summary, data, digest, updates, display
 
