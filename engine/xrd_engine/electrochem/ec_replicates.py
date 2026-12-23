@@ -510,7 +510,7 @@ class ReplicateStore:
         )
         member_group_by_digest: dict[str, int] = {}
         members_by_group: dict[int, list[str]] = {}
-        member_by_rel: dict[tuple[str, str], tuple[str, int]] = {}
+        member_by_rel: dict[tuple[str, str], str] = {}
         for row in member_rows:
             digest = row["digest"].lower()
             gid = int(row["group_id"])
@@ -519,7 +519,7 @@ class ReplicateStore:
             r_key = row["last_root_key"] or ""
             rel_key = row["last_rel_key"] or ""
             if r_key and rel_key and (r_key, rel_key) not in member_by_rel:
-                member_by_rel[(r_key, rel_key)] = (digest, gid)
+                member_by_rel[(r_key, rel_key)] = digest
 
         group_rows = self.db.query_all(
             "SELECT * FROM ec_custom_groups ORDER BY sort_order ASC, id ASC"
@@ -567,52 +567,25 @@ class ReplicateStore:
                 digest = (frow["digest"] or "").strip().lower()
                 file_key = frow["key"] or _norm_rel_path(frow["path"])[1]
 
-                # Tier 1: exact SHA-256 content digest match.
-                if digest in annotations_by_digest or digest in member_group_by_digest:
-                    resolved_by_file_id[str(file_id)] = {
-                        "fileId": file_id,
-                        "digest": digest,
-                        "matchedDigest": digest,
-                        "matchSource": "digest",
-                        "annotation": annotations_by_digest.get(digest),
-                        "customGroupId": member_group_by_digest.get(digest),
-                    }
-                    continue
-
-                # Tier 2: ec_watch_history same-(root_id, key) evolution chain.
-                matched_hist = next(
-                    (
-                        old_d
-                        for old_d in history_by_key.get(file_key, ())
-                        if old_d in annotations_by_digest or old_d in member_group_by_digest
-                    ),
-                    None,
-                )
-                if matched_hist is not None:
-                    resolved_by_file_id[str(file_id)] = {
-                        "fileId": file_id,
-                        "digest": digest,
-                        "matchedDigest": matched_hist,
-                        "matchSource": "history",
-                        "annotation": annotations_by_digest.get(matched_hist),
-                        "customGroupId": member_group_by_digest.get(matched_hist),
-                    }
-                    continue
-
-                # Tier 3: relative path fallback within the same root.
+                # Resolve each independently. An explicit restore is a complete annotation,
+                # while membership alone must never mask an older exclusion or star.
+                chain = list(dict.fromkeys(d for d in (digest, *history_by_key.get(file_key, ())) if d))
                 rel_pair = (root_key, file_key)
-                ann_rel_digest = ann_by_rel.get(rel_pair)
-                mem_rel = member_by_rel.get(rel_pair)
-                if ann_rel_digest is not None or mem_rel is not None:
-                    matched_rel = ann_rel_digest if ann_rel_digest is not None else mem_rel[0]
-                    resolved_by_file_id[str(file_id)] = {
-                        "fileId": file_id,
-                        "digest": digest,
-                        "matchedDigest": matched_rel,
-                        "matchSource": "rel_path",
-                        "annotation": annotations_by_digest.get(ann_rel_digest) if ann_rel_digest else None,
-                        "customGroupId": mem_rel[1] if mem_rel else None,
-                    }
+                ann = next((d for d in chain if d in annotations_by_digest), ann_by_rel.get(rel_pair))
+                member = next((d for d in chain if d in member_group_by_digest), member_by_rel.get(rel_pair))
+                if not ann and not member and len(chain) <= 1:
+                    continue
+                # Even an otherwise unannotated history can carry a manual representative.
+                matched = ann or member or digest
+                resolved_by_file_id[str(file_id)] = {
+                    "fileId": file_id,
+                    "digest": digest,
+                    "historyDigests": chain,
+                    "matchedDigest": matched,
+                    "matchSource": "digest" if matched == digest else "history" if matched in chain else "rel_path",
+                    "annotation": annotations_by_digest.get(ann),
+                    "customGroupId": member_group_by_digest.get(member),
+                }
 
         out = {
             "rootId": root_id,

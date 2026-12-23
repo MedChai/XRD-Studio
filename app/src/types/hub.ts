@@ -19,7 +19,7 @@ export type HubMatchSource = "digest" | "history" | "rel_path" | "offline";
 
 export type HubInboxState = "pending" | "linked" | "ignored" | "excluded";
 export type HubInboxPool = "ec" | "xrd";
-export type HubViewTab = "archive" | "inbox";
+export type HubViewTab = "archive" | "overview" | "inbox";
 
 export interface HubEcSummarySnapshot {
   v: number;
@@ -162,9 +162,13 @@ export interface HubLoadPayload {
     {
       fileId: number;
       digest: string;
+      relativePath?: string;
+      kind?: string;
       matchedDigest: string;
       matchSource: Exclude<HubMatchSource, "offline">;
       sampleId: number | null;
+      sampleName?: string | null;
+      linkId?: string | null;
       ignored: boolean;
       ignoreReasonCode?: HubIgnoreReasonCode;
     }
@@ -434,4 +438,7 @@ export interface HubReturnContext {
   scopeKey?: string;
   sampleId?: number | null;
   ecSubView?: "overview" | "cex" | "chi";
+  hubTab?: HubViewTab;
+  newDataPreview?: boolean;
+  focusFileId?: number | null;
 }

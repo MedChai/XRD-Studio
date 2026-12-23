@@ -9,6 +9,24 @@ import type { OverviewFolderCounts, OverviewFolderNode, OverviewFoldersResponse 
 
 export type { OverviewFolderCounts, OverviewFolderNode, OverviewFoldersResponse };
 export { ecOverviewFolders };
+import type { UnreadCounts } from "./overview/model";
+export interface WatchUnreadSummaryResponse extends UnreadCounts {
+  rootId: number;
+  version: number;
+  seenRevision: number;
+  activeCount: number;
+}
+export type WatchSeenItem = { fileId: number; digest?: string };
+export function ecWatchUnreadSummary(params: {
+  rootId: number; scopeKey?: string; scopeKeys?: string[]; directKeys?: string[];
+}) {
+  return ecCommand<WatchUnreadSummaryResponse>("watch_unread_summary", params);
+}
+export function ecWatchSeenBatch(params: {
+  rootId: number; version?: number; upToVersion?: number; items: WatchSeenItem[];
+}) {
+  return ecCommand<{ ok: boolean; updated: number; rootId: number | string; version: number; seenRevision: number }>("watch_seen", params);
+}
 
 export interface FolderChanges {
   new: number;

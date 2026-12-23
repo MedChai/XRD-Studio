@@ -24,6 +24,7 @@ import {
 import { clearSavedCustomScope, readSavedCustomScope, saveCustomScope } from "./overview/scopeStorage";
 import { buildCustomOverviewTarget, pruneDeletedScopes } from "./overview/scopeTree";
 import { useHubStore } from "../hub/store";
+import { openHubOverview } from "../hub/performance/openHubOverview";
 import { ecCommand } from "./open";
 import { lastEcCopyDir, lastEcDir, rememberEcCopyDir, rememberEcDir } from "./recent";
 import "./ecFolder.css";
@@ -455,8 +456,8 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                         { scopeKeys: [menuEntry.key], directKeys: [] },
                         rootName,
                       );
-                      useSelectionStore.getState().selectOverview(nextTarget);
                       useHubStore.getState().applyScope(nextTarget, { persist: true });
+                      openHubOverview({ entry: "folder_menu", testFilter: "all", scopeTarget: nextTarget, persistScope: true });
                       return;
                     }
                     const saved = readSavedCustomScope(root.id);
@@ -471,8 +472,8 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                         directKeys: [],
                         customScope: false,
                       };
-                      useSelectionStore.getState().selectOverview(wholeTarget);
                       useHubStore.getState().applyScope(wholeTarget, { persist: false });
+                      openHubOverview({ entry: "folder_menu", testFilter: "all", scopeTarget: wholeTarget, persistScope: false });
                       return;
                     }
                     const targetRootId = root.id;
@@ -490,8 +491,8 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                           directKeys: [],
                           customScope: false,
                         };
-                        useSelectionStore.getState().selectOverview(wholeTarget);
                         useHubStore.getState().applyScope(wholeTarget, { persist: false });
+                        openHubOverview({ entry: "folder_menu", testFilter: "all", scopeTarget: wholeTarget, persistScope: false });
                         return;
                       }
                       const pruned = pruneDeletedScopes(res.data, saved);
@@ -508,8 +509,8 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                         { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys },
                         menuEntry.name,
                       );
-                      useSelectionStore.getState().selectOverview(nextTarget);
                       useHubStore.getState().applyScope(nextTarget, { persist: false });
+                      openHubOverview({ entry: "folder_menu", testFilter: "all", scopeTarget: nextTarget, persistScope: false });
                     });
                   }}>
                     <Table2 size={14} /> {copy.overview}

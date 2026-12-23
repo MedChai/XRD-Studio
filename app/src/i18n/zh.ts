@@ -23,6 +23,26 @@ import { version } from "../../package.json";
  *  - 样品名占位符(`LFP-500C`)与文件格式(`CSV · TXT · XY · DAT`):数据,不是文案。
  */
 export const t = {
+  archivePerformance: {
+    title: "性能速览", scope: "成绩只算选中的文件夹，档案完整保留", pin: "档案置顶", curve: "看曲线",
+    same: "看同方案", sample: "看这份样品", undo: "撤销剔除", exclude: "移入剔除站", archived: "归档时",
+    manual: "设为该样品的代表", auto: "恢复自动推荐", representative: "代表", replace: (name: string) => `替换原来的代表 ${name}？`,
+    pending: "正在核对", failed: "暂时没读到最新成绩", retry: "重试", verify: "测试类型待核对", missing: "缺少质量，暂无比容量",
+    unread: (n: number) => `新数据 ${n}`, updated: "有更新", more: (n: number) => `还有 ${n} 项`, less: "收起",
+    counts: (n: number, a: number) => `归档 ${n} 份 · 范围内正常 ${a} 份`,
+    excluded: "已剔除", outside: "范围外", offline: "暂时找不到", files: (n: number) => `${n} 份`,
+    extra: (n: number) => `另 ${n} 份`, groups: (n: number) => `另 ${n} 组`, cells: (n: number) => `${n} 颗`,
+    first: "首放", ice: "首效", retention: "保持", running: "可能还在测", noDischarge: "未放电", noResult: "暂无有效结果",
+    cycle: (n: number) => `第 ${n} 圈`, progress: (a: number,b: number) => `${a} → ${b} 圈`,
+    separate: (a: number,b: number) => a === b ? "起始圈不同，分开看" : `跑到 ${a}–${b} 圈，分开看`,
+    stages: (n: number) => `${n} 档`, revisit: "回到", pulse: "首个脉冲", step: (n: number) => `第 ${n} 步`,
+    abnormal: "脉冲需复核", normal: "脉冲正常", activation: (n: number) => `活化 ${n} 圈`, special: "专项活化", standalone: "单独活化",
+    last: "末圈放电", efficiency: "平均效率", scan: "扫速", segments: (n: number) => `${n} 段`, current: "电流",
+    high: "高频 Z′", low: "低频阻抗", saved: "已保存拟合 Rs", session: "当前拟合 Rs", unknown: "条件待核对",
+    moreActions: "更多操作", excludedToast: (name: string) => `已将「${name}」移入剔除站`,
+    restoredToast: (name: string) => `已恢复「${name}」`, repSet: (name: string) => `已将「${name}」设为该样品代表`,
+    repCleared: "已恢复自动推荐代表", noRepHint: "仅对有效常规循环电池可用",
+  },
   app: {
     name: "XRD Studio",
   },

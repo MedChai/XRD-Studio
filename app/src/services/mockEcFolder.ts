@@ -82,7 +82,7 @@ const demo: DemoFile[] = [
   { id: 10, key: "循环/A06_纯活化.cex", kind: "cex", change: "new", changeKind: "new", introduced: 1, size: 142000, mtimeNs: nsDaysAgo(4), firstSeenAt: isoDaysAgo(4), startTime: localDateTimeDaysAgo(6), digest: "demo-cex-a06", cacheHint: "memory", programType: "standalone_activation", terminalStatus: "completed", channel: "005", plannedRateC: 0.1, plannedRateLabel: "0.1C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
   { id: 11, key: "循环/A07_专项激活无放电.cex", kind: "cex", change: "updated", changeKind: "updated", introduced: 1, size: 96000, mtimeNs: nsDaysAgo(15), firstSeenAt: isoDaysAgo(15), startTime: "2012-03-16 11:08:40", digest: "demo-cex-a07", cacheHint: "none", programType: "special_activation", terminalStatus: "no_discharge", hasNoDischarge: true, channel: "033", plannedRateC: null, plannedRateLabel: "专项激活", voltageWindow: "2.5–4.7V", clockSuspicious: true, healthFlag: "no_discharge", healthReasons: ["未完成有效放电工步"] },
   { id: 12, key: "循环/A08_旧倍率.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 520000, mtimeNs: nsDaysAgo(42), firstSeenAt: null, startTime: localDateTimeDaysAgo(45), digest: "demo-cex-a08", cacheHint: "none", programType: "rate_test", terminalStatus: "completed", channel: "012", plannedRateC: null, plannedRateLabel: "0.2–5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
-  // 平行电池统计演示样例：3 颗同组平行电池 + 1 颗同指纹副本 + 1 颗异常电池 + 1 颗同通道旧快照 + 1 颗 2012 时钟异常死电池
+  // 平行电池统计演示样例：3 颗同组平行电池 + 1 颗同指纹副本 + 1 颗异常电池 + 1 颗同通道旧快照 + 1 颗 2012 日期较早死电池
   { id: 13, key: "循环/AM10-10_0.5C_#1.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 421000, mtimeNs: nsDaysAgo(3), firstSeenAt: isoDaysAgo(8), startTime: localDateTimeDaysAgo(12), digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f01", cacheHint: "memory", programType: "cycling", terminalStatus: "completed", channel: "006", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
   { id: 14, key: "循环/AM10-10_0.5C_#2.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 422000, mtimeNs: nsDaysAgo(3), firstSeenAt: isoDaysAgo(8), startTime: localDateTimeDaysAgo(12), digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f02", cacheHint: "memory", programType: "cycling", terminalStatus: "completed", channel: "007", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
   { id: 15, key: "循环/AM10-10_0.5C_#3.cex", kind: "cex", change: "updated", changeKind: "seen", introduced: 1, size: 420500, mtimeNs: nsDaysAgo(3), firstSeenAt: isoDaysAgo(8), startTime: localDateTimeDaysAgo(12), digest: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f03", cacheHint: "disk", programType: "cycling", terminalStatus: "completed", channel: "008", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
@@ -226,7 +226,7 @@ function buildMockOverviewItem(file: DemoFile, rootPath: string, opts: Partial<O
     digest: file.digest,
     size: file.size,
     mtimeNs: file.mtimeNs,
-    changeKind: file.changeKind,
+    changeKind: active?.seen.includes(file.key) ? "seen" as const : file.changeKind,
     firstSeenAt: file.firstSeenAt,
     cacheSource: file.cacheHint,
     cached: file.cacheHint !== "none",
@@ -657,10 +657,23 @@ function handleMockReplicate(cmd: string, payload: Record<string, unknown>): Eng
           resolvedByFileId[file.id] = {
             fileId: file.id,
             digest: file.digest,
+            historyDigests: file.changeKind === "updated" ? [`${file.digest}-previous`] : [],
             matchedDigest: file.digest,
             matchSource: "digest",
             annotation: rep.annotationsByDigest[file.digest] ?? null,
             customGroupId: findDigestGroupId(rep, file.digest),
+          };
+        }
+        // Align Hub browser demo AM10-10 (fileId 101) without altering demo file counts.
+        if (matchesScopeFilter("AlMg-10", { scopeKey: scope, scopeKeys, directKeys })) {
+          resolvedByFileId[101] = {
+            fileId: 101,
+            digest: "hub-demo-am10-05c-1",
+            historyDigests: [],
+            matchedDigest: "hub-demo-am10-05c-1",
+            matchSource: "digest",
+            annotation: rep.annotationsByDigest["hub-demo-am10-05c-1"] ?? null,
+            customGroupId: findDigestGroupId(rep, "hub-demo-am10-05c-1"),
           };
         }
       }
@@ -980,8 +993,25 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
       if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹不存在");
       return ok(listing(String(payload.key ?? "")));
     case "ec.watch_seen": {
+      if (Array.isArray(payload.items)) {
+        if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹已切换，请重新选择");
+        const version = Number(payload.upToVersion ?? payload.version ?? active.root.version);
+        const seen = new Set(active.seen);
+        const before = seen.size;
+        for (const item of payload.items) {
+          const file = demo.find(f => f.id === item.fileId);
+          if (file && file.introduced <= version && version <= active.root.version && file.changeKind !== "seen"
+            && (!item.digest || item.digest === file.digest)) seen.add(file.key);
+        }
+        const updated = seen.size - before;
+        active.seen = [...seen];
+        if (updated > 0) active.root.seenRevision += 1;
+        store();
+        return ok({ ok: true, rootId: active.root.id, version: active.root.version,
+          seenRevision: active.root.seenRevision, updated });
+      }
       if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹已切换，请重新选择");
-      const scope = String(payload.key ?? "");
+      const scope = String(payload.scopeKey ?? payload.key ?? "");
       const version = Number(payload.version);
       if (!Number.isInteger(version) || version < 1 || version > active.root.version) {
         return fail("检查结果已失效，请刷新文件夹");
@@ -1085,16 +1115,17 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
       if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹不存在");
       return ok(buildMockFoldersResponse());
     }
+    case "ec.watch_unread_summary":
     case "ec.overview_list": {
       if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹不存在");
-      const scope = String(payload.key ?? "");
+      const scope = String(payload.scopeKey ?? payload.key ?? "");
       const rawScopeKeys = Array.isArray(payload.scopeKeys) ? (payload.scopeKeys as string[]) : undefined;
       const rawDirectKeys = Array.isArray(payload.directKeys) ? (payload.directKeys as string[]) : undefined;
       const hasMulti = (rawScopeKeys && rawScopeKeys.length > 0) || (rawDirectKeys && rawDirectKeys.length > 0);
       const normMulti = hasMulti ? normalizeMultiScope(rawScopeKeys, rawDirectKeys) : undefined;
       const cursor = Number(payload.cursor ?? 0);
       const limit = Math.min(500, Math.max(1, Number(payload.limit ?? 200)));
-      const matched = demo.filter((file) => {
+      const scoped = demo.filter((file) => {
         if (file.introduced > Math.max(1, active!.root.version)) return false;
         const folderPath = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
         return matchesScopeFilter(folderPath, {
@@ -1103,6 +1134,24 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
           directKeys: normMulti?.directKeys,
         });
       });
+      const unread = scoped.filter(f => f.changeKind !== "seen" && !active!.seen.includes(f.key));
+      const annotations = loadMockRep().annotationsByDigest;
+      const ignored = new Set<string>();
+      try {
+        const hub = JSON.parse(localStorage.getItem("xrd-mock-hub-v1") || "{}");
+        for (const entry of hub.ignores ?? []) ignored.add(entry.itemKey);
+      } catch { /* no saved inbox */ }
+      const unreadCounts = {
+        total: unread.length,
+        newCount: unread.filter(f => f.changeKind === "new").length,
+        updatedCount: unread.filter(f => f.changeKind === "updated").length,
+        excludedOrIgnoredCount: unread.filter(f => annotations[f.digest]?.excluded || ignored.has(`ec:${f.digest}`)).length,
+      };
+      const seenRevision = active.root.seenRevision;
+      if (cmd === "ec.watch_unread_summary") return ok({ rootId: active.root.id, version: active.root.version,
+        seenRevision, ...unreadCounts, activeCount: unread.length - unreadCounts.excludedOrIgnoredCount });
+      const matched = !payload.changeFilter ? scoped : unread.filter(f =>
+        payload.changeFilter === "new_or_updated" || payload.changeFilter === f.changeKind);
       const slice = matched.slice(cursor, cursor + limit);
       const items = slice.map((file) => {
         const folderPath = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
@@ -1116,8 +1165,8 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
           digest: file.digest,
           size: file.size,
           mtimeNs: file.mtimeNs,
-          changeKind: file.changeKind,
-          seenRevision: file.changeKind === "seen" ? active!.root.seenRevision : null,
+          changeKind: active?.seen.includes(file.key) ? "seen" as const : file.changeKind,
+          seenRevision: active!.seen.includes(file.key) || file.changeKind === "seen" ? active!.root.seenRevision : null,
           firstSeenAt: file.firstSeenAt,
           cacheHint: file.cacheHint,
         };
@@ -1127,6 +1176,7 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
         rootId: active.root.id,
         scopeKey: scope,
         ...(normMulti ? { scopeKeys: normMulti.scopeKeys, directKeys: normMulti.directKeys } : {}),
+        seenRevision, unreadCounts,
         total: matched.length,
         items,
         next: cursor + items.length < matched.length ? cursor + items.length : null,
@@ -1137,15 +1187,64 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
       const ids = Array.isArray(payload.ids) ? (payload.ids as number[]) : [];
       const opts = (payload.options as Partial<OverviewOptions> | undefined) ?? {};
       const items = ids.map((id) => {
+        if (id === 101) {
+          // Match mockHub AM10-10 sample record so browser archive preview shows live cards immediately.
+          return {
+            fileId: 101,
+            path: `${active!.root.path}\\AlMg-10\\AM10-10_0.5C_006_1.cex`,
+            relativePath: "AlMg-10/AM10-10_0.5C_006_1.cex",
+            folderPath: "AlMg-10",
+            fileName: "AM10-10_0.5C_006_1.cex",
+            kind: "cex",
+            digest: "hub-demo-am10-05c-1",
+            size: 421000,
+            mtimeNs: nsDaysAgo(3),
+            changeKind: "seen",
+            firstSeenAt: isoDaysAgo(10),
+            cacheSource: "memory",
+            cached: true,
+            terminalStatus: "completed",
+            hasNoDischarge: false,
+            status: "ok",
+            stale: false,
+            summary: {
+              programType: "cycling",
+              programTypeLabel: "常规循环",
+              totalCycles: 203,
+              baseCycle: 4,
+              endCycle: 203,
+              cutoffReached: true,
+              massMg: 1.42,
+              plannedRateC: 0.5,
+              plannedRateLabel: "0.5C",
+              voltageWindow: "2.7–4.3V",
+              measuredVoltageWindow: "2.70–4.30V",
+              firstSqDischarge: 178.4,
+              baseSqDischarge: 178.4,
+              endSqDischarge: 162.8,
+              ice: 87.1,
+              retention: 91.3,
+              meanEfficiency: 99.6,
+              lastCycleMayBeRunning: false,
+              startTime: "2026-11-13 10:21:03",
+              channel: "006",
+              rateStages: [],
+              activationCount: 0,
+            },
+          } as unknown as OverviewBatchItem;
+        }
         const found = demo.find((file) => file.id === id);
         if (!found) {
           return { fileId: id, status: "error", stale: true, error: "文件已不在当前目录快照中，请重新扫描" } satisfies OverviewBatchItem;
         }
-        return buildMockOverviewItem(found, active!.root.path, opts);
+        return { ...buildMockOverviewItem(found, active!.root.path, opts),
+          ...(found.changeKind === "updated" && !active!.seen.includes(found.key) && found.kind === "cex"
+            ? { prevCycleCount: found.id === 1 ? 10 : 1, prevLastDischargeSpecific: found.id === 1 ? 187 : null } : {}) };
       });
       return ok({
         rootId: active.root.id,
         version: active.root.version,
+        seenRevision: active.root.seenRevision,
         stale: items.some((item) => item.stale),
         items,
       });

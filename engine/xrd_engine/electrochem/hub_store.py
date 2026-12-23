@@ -921,7 +921,7 @@ class HubStore:
             scope_args = tuple(file_ids)
         placeholders = ",".join("?" for _ in _SUPPORTED_KINDS)
         file_rows = self.db.query_all(
-            f"""SELECT id, key, path, kind, size, mtime_ns, digest
+            f"""SELECT id, key, path, kind, size, mtime_ns, digest, seen_digest
                 FROM ec_watch_files
                 WHERE root_id = ? AND kind IN ({placeholders}) AND {scope_sql}""",
             (root_id, *_SUPPORTED_KINDS, *scope_args),
@@ -954,7 +954,12 @@ class HubStore:
         def _record_online(matched_digest: str, source: str, frow, cur_digest: str) -> None:
             rel = frow["path"] or ""
             full_path = str(root_p / rel) if root_p is not None else rel
-            priority = {"digest": 0, "history": 1, "rel_path": 2}.get(source, 9)
+            # Prefer the linked path's continuation over a copy of the original
+            # bytes elsewhere. A path-only fallback has no such evidence.
+            saved = link_by_rel.get((root_key, frow["key"]))
+            continued = saved and saved[0] == matched_digest and source in ("digest", "history")
+            priority = (0 if continued else 1, {"digest": 0, "history": 1, "rel_path": 2}[source],
+                        len(rel), rel.casefold(), int(frow["id"]))
             existing = online_by_matched_digest.get(matched_digest)
             if existing is None or priority < existing["_prio"]:
                 online_by_matched_digest[matched_digest] = {
@@ -1055,6 +1060,16 @@ class HubStore:
                     "ignoreReasonCode": rc,
                 }
 
+        # A copy with no history can share a unique binding from another path.
+        # Conflicting evidence stays per-path for review, never picked by path length.
+        evidence: dict[str, dict[int | None, dict]] = {}
+        for binding in resolved_by_file_id.values():
+            evidence.setdefault(binding["digest"], {}).setdefault(binding["sampleId"], binding)
+        for row in file_rows:
+            fid = str(row["id"])
+            matches = evidence.get(row["digest"].lower(), {})
+            if fid not in resolved_by_file_id and len(matches) == 1:
+                resolved_by_file_id[fid] = {**next(iter(matches.values())), "fileId": int(fid)}
         return resolved_by_file_id, online_by_matched_digest, file_rows
 
     def _query_xrd_links(self) -> list[dict]:
@@ -1131,7 +1146,17 @@ class HubStore:
                 "isPrimary": xl["isPrimary"],
             })
 
-        resolved_ec_by_fid, online_by_digest, _ = self._resolve_ec_bindings(root_id, root_key, root_path)
+        resolved_ec_by_fid, online_by_digest, files = self._resolve_ec_bindings(root_id, root_key, root_path)
+        for row in files:
+            binding = resolved_ec_by_fid.get(str(row["id"]))
+            if binding:
+                sample = sample_by_id.get(binding["sampleId"])
+                binding.update({
+                    "relativePath": row["path"], "kind": row["kind"],
+                    "sampleName": sample["name"] if sample else None,
+                    # hub_ec_links uses the original digest as its primary key.
+                    "linkId": binding["matchedDigest"] if sample else None,
+                })
 
         ec_rows = self.db.query_all("SELECT * FROM hub_ec_links ORDER BY added_at ASC, digest ASC")
         ec_links: list[dict] = []
@@ -2169,28 +2194,19 @@ class HubStore:
             if hd not in bucket:
                 bucket.append(hd)
 
+        evidence: dict[str, set[bool]] = {}
         excluded_fids: set[int] = set()
         for frow in file_rows:
-            fid = int(frow["id"])
             digest = (frow["digest"] or "").strip().lower()
             file_key = frow["key"] or _norm_rel_path(frow["path"])[1]
-            # Tier 1: exact SHA-256 (an explicit excluded=0 row stops fallback to older history/rel_path).
-            if digest in ann_excluded_by_digest:
-                if ann_excluded_by_digest[digest]:
-                    excluded_fids.add(fid)
-                continue
-            # Tier 2: ec_watch_history evolution chain.
-            hist_match = next(
-                (old_d for old_d in history_by_key.get(file_key, ()) if old_d in ann_excluded_by_digest),
-                None,
-            )
-            if hist_match is not None:
-                if ann_excluded_by_digest[hist_match]:
-                    excluded_fids.add(fid)
-                continue
-            # Tier 3: relative path fallback within the same root.
-            if ann_by_rel.get((root_key, file_key), False):
-                excluded_fids.add(fid)
+            # Explicit False is evidence of restoration, distinct from no annotation.
+            state = next((ann_excluded_by_digest[d] for d in (digest, *history_by_key.get(file_key, ()))
+                          if d in ann_excluded_by_digest), ann_by_rel.get((root_key, file_key)))
+            if state is not None:
+                evidence.setdefault(digest, set()).add(state)
+                if state:
+                    excluded_fids.add(int(frow["id"]))
+        excluded_fids.update(int(r["id"]) for r in file_rows if evidence.get(r["digest"].lower()) == {True})
         return excluded_fids
 
     def _compute_ec_ledger(
@@ -2234,10 +2250,13 @@ class HubStore:
             folder_path, _, file_name = rel.rpartition("/")
             full_paths = [str(root_p / (r["path"] or "")) if root_p else (r["path"] or "") for r in group_sorted]
 
-            res = resolved_ec_by_fid.get(str(fid))
-            linked_sample_id = res["sampleId"] if (res and res.get("sampleId") is not None) else None
+            bindings = [resolved_ec_by_fid[str(r["id"])] for r in group_sorted
+                        if str(r["id"]) in resolved_ec_by_fid]
+            owners = {binding["sampleId"] for binding in bindings}
+            res = bindings[0] if len(owners) == 1 else None
+            linked_sample_id = res["sampleId"] if res else None
             is_ignored = bool(res and res.get("ignored"))
-            is_excluded = fid in excluded_fids
+            is_excluded = all(int(r["id"]) in excluded_fids for r in group_sorted)
             matched_d = res["matchedDigest"] if res else digest
             ignore_info = (
                 (ignore_by_key.get(f"ec:{matched_d}") or ignore_by_key.get(f"ec:{digest}"))

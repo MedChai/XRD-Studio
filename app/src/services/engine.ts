@@ -1398,7 +1398,7 @@ async function mockCommand(
         path: String(payload.path ?? "mock_backup.xrdpkg"),
         manifest: {
           formatVersion: 1,
-          appVersion: "0.7.1",
+          appVersion: "0.7.5",
           scope: "library",
           exportedAt: new Date().toISOString(),
           includeTrash: false,
@@ -1565,6 +1565,7 @@ export async function ecOverviewList(params: {
   scopeKeys?: string[];
   directKeys?: string[];
   version?: number;
+  changeFilter?: "new" | "updated" | "new_or_updated";
   cursor?: number;
   limit?: number;
 }): Promise<EngineResponse<OverviewListResponse>> {

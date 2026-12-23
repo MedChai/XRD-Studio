@@ -80,13 +80,24 @@ export interface OverviewListItem {
   digest: string;
   size: number;
   mtimeNs: number;
+  prevCycleCount?: number | null;
+  prevLastDischargeSpecific?: number | null;
   changeKind?: OverviewChangeKind;
   seenRevision?: number | null;
   firstSeenAt?: string | null;
   cacheHint?: OverviewCacheSource;
 }
 
+export interface UnreadCounts {
+  total: number;
+  newCount: number;
+  updatedCount: number;
+  excludedOrIgnoredCount: number;
+}
+
 export interface OverviewListResponse {
+  seenRevision?: number;
+  unreadCounts?: UnreadCounts;
   version: number;
   rootId: number;
   scopeKey: string;
@@ -448,6 +459,8 @@ export interface OverviewBatchItem {
   cacheSource?: OverviewCacheSource;
   terminalStatus?: OverviewTerminalStatus;
   hasNoDischarge?: boolean;
+  prevCycleCount?: number | null;
+  prevLastDischargeSpecific?: number | null;
   changeKind?: OverviewChangeKind;
   firstSeenAt?: string | null;
   summary?: OverviewSummary;
@@ -455,6 +468,7 @@ export interface OverviewBatchItem {
 }
 
 export interface OverviewBatchResponse {
+  seenRevision?: number;
   rootId: number;
   version: number;
   stale: boolean;
@@ -483,6 +497,8 @@ export interface OverviewRow {
   cached?: boolean;
   cacheHint?: OverviewCacheSource;
   cacheSource?: OverviewCacheSource;
+  prevCycleCount?: number | null;
+  prevLastDischargeSpecific?: number | null;
   changeKind?: OverviewChangeKind;
   seenRevision?: number | null;
   firstSeenAt?: string | null;

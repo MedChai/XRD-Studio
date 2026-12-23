@@ -45,7 +45,9 @@ export function StatusBar() {
         <span className="tabular shrink-0 whitespace-nowrap">
           {hubViewTab === "inbox" && hubSelectedCount > 0
             ? `已选 ${hubSelectedCount} 份`
-            : `${HUB_COPY.title} · 就绪`}
+            : hubViewTab === "overview"
+              ? `${HUB_COPY.title} · 性能总览`
+              : `${HUB_COPY.title} · 就绪`}
         </span>
         <span className="min-w-2 flex-1" />
         {hubLatestUndo && (

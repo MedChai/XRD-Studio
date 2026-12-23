@@ -171,6 +171,10 @@ export interface OverviewStoreState {
   loadedTargetKey: string | null;
   hasLoaded: boolean;
   snapshotVersion: number | null;
+  annotationRevision: number;
+  ensureSampleRowsLoaded: (rootId: number, version: number, fileIds: number[],
+    expected?: ReadonlyMap<number, string>, seenRevision?: number, signal?: AbortSignal) => Promise<OverviewRow[]>;
+  refreshSeenRows: (rootId: number, version: number, revision: number) => Promise<void>;
   rows: OverviewRow[];
   tab: OverviewKind;
   folderFilter: string;
@@ -257,7 +261,7 @@ export interface OverviewStoreState {
   loadReplicateMeta: (target?: OverviewTarget | null) => Promise<void>;
   loadHubContext: (target?: OverviewTarget | null) => Promise<void>;
   loadUnlinkedCount: (target?: OverviewTarget | null) => Promise<void>;
-  annotateCells: (items: ReplicateAnnotateItemInput[]) => Promise<{ ok: boolean; error?: string }>;
+  annotateCells: (items: ReplicateAnnotateItemInput[], rootId?: number) => Promise<{ ok: boolean; error?: string }>;
   saveCustomGroup: (params: {
     id?: number | null;
     name?: string;
@@ -366,6 +370,8 @@ function mergeBatchItems(rows: OverviewRow[], items: OverviewBatchItem[]): Overv
         relativePath: updated.relativePath ?? row.relativePath,
         folderPath: updated.folderPath ?? row.folderPath,
         fileName: updated.fileName ?? row.fileName,
+        prevCycleCount: updated.prevCycleCount !== undefined ? updated.prevCycleCount : row.prevCycleCount,
+        prevLastDischargeSpecific: updated.prevLastDischargeSpecific !== undefined ? updated.prevLastDischargeSpecific : row.prevLastDischargeSpecific,
         changeKind: updated.changeKind ?? row.changeKind,
         firstSeenAt: updated.firstSeenAt !== undefined ? updated.firstSeenAt : row.firstSeenAt,
         terminalStatus: updated.terminalStatus ?? row.terminalStatus,
@@ -387,6 +393,8 @@ function mergeBatchItems(rows: OverviewRow[], items: OverviewBatchItem[]): Overv
       digest: updated.digest ?? row.digest,
       size: updated.size ?? row.size,
       mtimeNs: updated.mtimeNs ?? row.mtimeNs,
+      prevCycleCount: updated.prevCycleCount !== undefined ? updated.prevCycleCount : row.prevCycleCount,
+      prevLastDischargeSpecific: updated.prevLastDischargeSpecific !== undefined ? updated.prevLastDischargeSpecific : row.prevLastDischargeSpecific,
       changeKind: updated.changeKind ?? row.changeKind,
       firstSeenAt: updated.firstSeenAt !== undefined ? updated.firstSeenAt : row.firstSeenAt,
       terminalStatus: updated.terminalStatus ?? row.terminalStatus,
@@ -492,6 +500,15 @@ export function shouldLoadOverviewTarget(
 }
 
 export const useOverviewStore = create<OverviewStoreState>((set, get) => {
+  let sampleRequest = 0;
+  let cacheKey = "";
+  const sampleCache = new Map<number, OverviewRow>();
+  const revisions = new Map<number, number>();
+  const observe = (rootId: number, revision = 0) => {
+    const floor = Math.max(revision, revisions.get(rootId) ?? 0);
+    revisions.set(rootId, floor);
+    return floor;
+  };
   async function runBatches(
     reqId: number,
     rootId: number,
@@ -568,12 +585,26 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
             : row),
         }));
       } else {
+        if (res.data.version !== version || (res.data.rootId != null && Number(res.data.rootId) !== rootId)) {
+          set({ stale: true, loadingList: false, loadingBatch: false, batchPhase: "idle" });
+          return;
+        }
+        const revision = observe(rootId, res.data.seenRevision);
+        const late = (res.data.seenRevision ?? 0) < revision;
+        const items = late
+          ? res.data.items.map((item) => ({
+            ...item,
+            changeKind: undefined,
+            prevCycleCount: undefined,
+            prevLastDischargeSpecific: undefined,
+          }))
+          : res.data.items;
         const delta = tallyBatchProgress(res.data.items);
         cachedCount += delta.cached;
         parsedCount += delta.parsed;
         failedCount += delta.failed;
         set((state) => ({
-          rows: mergeBatchItems(state.rows, res.data.items),
+          rows: mergeBatchItems(state.rows, items).map(row => idSet.has(row.fileId) ? { ...row, seenRevision: revision } : row),
           stale: state.stale || res.data.stale,
           snapshotVersion: res.data.version,
         }));
@@ -607,6 +638,69 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
     loadedTargetKey: null,
     hasLoaded: false,
     snapshotVersion: null,
+    annotationRevision: 0,
+    refreshSeenRows: async (rootId, version, revision) => {
+      if (observe(rootId, revision) > revision) return;
+      const { target, snapshotVersion } = get();
+      if (!target || target.rootId !== rootId || snapshotVersion !== version) return;
+      const scope = resolveTargetRequestScope(target);
+      let cursor: number | null = 0;
+      const changes = new Map<number, OverviewListItem>();
+      do {
+        const page: Awaited<ReturnType<typeof ecOverviewList>> = await ecOverviewList({ rootId, version,
+          key: scope.scopeKey, scopeKeys: scope.scopeKeys, directKeys: scope.directKeys,
+          changeFilter: "new_or_updated", cursor, limit: LIST_PAGE_LIMIT });
+        if (!page.ok || page.data.version !== version || get().target !== target ||
+            (page.data.seenRevision ?? revision) < observe(rootId)) return;
+        for (const item of page.data.items) changes.set(item.fileId, item);
+        cursor = page.data.next;
+      } while (cursor != null);
+      set(state => ({ rows: state.rows.map(row => ({ ...row,
+        changeKind: changes.get(row.fileId)?.changeKind ?? "seen", seenRevision: revision })) }));
+    },
+    ensureSampleRowsLoaded: async (rootId, version, fileIds, expected, seenRevision = 0, signal) => {
+      const id = ++sampleRequest;
+      const state = get();
+      const options = state.options;
+      const revision = observe(rootId, seenRevision);
+      const key = JSON.stringify([rootId, version, revision, options]);
+      if (cacheKey !== key) { sampleCache.clear(); cacheKey = key; }
+      const expired = () => signal?.aborted || id !== sampleRequest || revision < observe(rootId) || get().options !== options;
+      const requested = new Set(fileIds);
+      const matches = (row: OverviewRow) => !row.stale && row.state === "ok" &&
+        (!expected?.has(row.fileId) || expected.get(row.fileId) === row.digest);
+      if (state.target?.rootId === rootId && state.snapshotVersion === version) {
+        for (const row of state.rows) if (requested.has(row.fileId) && matches(row) &&
+          (row.seenRevision ?? 0) >= revision) sampleCache.set(row.fileId, row);
+      }
+      const missing = [...requested].filter(fileId => {
+        const row = sampleCache.get(fileId);
+        return !row || !matches(row);
+      });
+      // 首批 4 份快速出数，后续按 12 份分批补齐（与性能总览策略一致，避免阻塞大文件）。
+      for (let i = 0; i < missing.length; i += i === 0 ? 4 : 12) {
+        if (expired()) return [];
+        const batchSize = i === 0 ? 4 : 12;
+        const res = await ecOverviewBatch({ rootId, version, ids: missing.slice(i, i + batchSize), options });
+        if (expired() || !res.ok || (res.data.rootId != null && Number(res.data.rootId) !== rootId) || res.data.version !== version ||
+          (res.data.seenRevision ?? revision) < revision) return [];
+        observe(rootId, res.data.seenRevision);
+        for (const item of res.data.items) {
+          if (!requested.has(item.fileId) || !item.digest || !item.kind || item.stale) continue;
+          const relPath = item.relativePath ?? "";
+          const derivedName = item.fileName ?? (relPath ? relPath.split(/[\\/]/).pop() ?? relPath : "");
+          const derivedFolder = item.folderPath ?? (relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "");
+          const row = toPendingRow({ path: "", relativePath: relPath, folderPath: derivedFolder, fileName: derivedName, size: 0,
+            mtimeNs: 0, ...item, digest: item.digest, kind: item.kind, seenRevision: res.data.seenRevision ?? revision });
+          const [loaded] = mergeBatchItems([row], [item]);
+          if (matches(loaded)) sampleCache.set(item.fileId, loaded);
+        }
+      }
+      return expired() ? [] : [...requested].flatMap(fileId => {
+        const row = sampleCache.get(fileId);
+        return row && matches(row) ? [row] : [];
+      });
+    },
     rows: [],
     tab: "cex",
     ...DEFAULT_OVERVIEW_FILTERS,
@@ -838,13 +932,14 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
         /* 忽略计数刷新失败 */
       }
     },
-    annotateCells: async (items) => {
+    annotateCells: async (items, explicitRootId) => {
       if (typeof ecReplicateAnnotate !== "function") return { ok: false, error: "标注接口不可用" };
       const reqTarget = get().target;
-      const rootId = reqTarget?.rootId ?? null;
+      const rootId = explicitRootId ?? reqTarget?.rootId ?? null;
       const res = await ecReplicateAnnotate({ rootId, items });
       if (!res.ok) return { ok: false, error: res.error || "保存标注失败" };
       // await 返回后始终基于最新 currentTarget 刷新，避免拿过期目标覆盖新视图的 replicateMeta
+      set(state => ({ annotationRevision: state.annotationRevision + 1 }));
       const latestTarget = get().target;
       if (latestTarget && latestTarget.rootId === rootId) {
         await get().loadReplicateMeta(latestTarget);
@@ -859,6 +954,7 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
         void import("../../hub/store").then(({ useHubStore }) => {
           const hs = useHubStore.getState();
           const hubMulti = { scopeKeys: hs.inboxScopeKeys, directKeys: hs.inboxDirectKeys };
+          void hs.refreshUnreadSummary?.();
           void hs.refreshUnlinkedCount(hs.rootId, hs.inboxScopeKey, hubMulti);
           if (hs.viewTab === "inbox" || hs.inbox != null) {
             void hs.loadInbox(hs.rootId, hs.inboxScopeKey, hubMulti);
@@ -894,6 +990,7 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
       if (typeof ecReplicateGroupRep !== "function") return { ok: false, error: "代表样接口不可用" };
       const res = await ecReplicateGroupRep(params);
       if (!res.ok) return { ok: false, error: res.error || "设置代表样失败" };
+      set(state => ({ annotationRevision: state.annotationRevision + 1 }));
       await get().loadReplicateMeta();
       return { ok: true };
     },
@@ -985,6 +1082,11 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
           return;
         }
         latestVersion = res.data.version;
+        const revision = observe(target.rootId, res.data.seenRevision);
+        if (revision > (res.data.seenRevision ?? 0) && res.data.seenRevision != null) {
+          set({ stale: true, loadingList: false, loadingBatch: false, batchPhase: "idle" });
+          return;
+        }
         collected.push(...res.data.items);
         if (res.data.next == null) break;
         cursor = res.data.next;

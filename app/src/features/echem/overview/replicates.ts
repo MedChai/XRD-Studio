@@ -100,6 +100,7 @@ export function inferAnnotationKind(
 
 /** 经后端三级匹配链解析后，直接按 fileId 索引的命中结果 */
 export interface ResolvedCellMeta {
+  historyDigests?: string[];
   fileId: number;
   digest: string;
   matchedDigest: string;
@@ -1374,7 +1375,26 @@ export function computeReplicateStats(
       });
 
       const repCandidates = validMembers.filter((m) => cutoffCycle == null || !m.unreachedCutoff);
-      const repResult = selectRepresentative(repCandidates, bucketMembers, pref?.repDigest ?? null, allPreparedByDigest, gKey);
+      // Prefer an exact live match; never guess between multiple descendants.
+      const preferred = pref?.repDigest;
+      let effectiveRep = preferred;
+      if (preferred && !allPreparedByDigest.has(preferred)) {
+        const liveSuccessors = repCandidates.filter(
+          (m) => meta?.resolvedByFileId[m.row.fileId]?.historyDigests?.includes(preferred),
+        );
+        if (liveSuccessors.length === 1) {
+          effectiveRep = liveSuccessors[0].digest;
+        } else if (liveSuccessors.length === 0) {
+          // If the unique overwritten descendant is now excluded/unreached, pass it so selectRepresentative explains why.
+          const memberSuccessors = bucketMembers.filter(
+            (m) => m.isCanonical && meta?.resolvedByFileId[m.row.fileId]?.historyDigests?.includes(preferred),
+          );
+          if (memberSuccessors.length === 1) {
+            effectiveRep = memberSuccessors[0].digest;
+          }
+        }
+      }
+      const repResult = selectRepresentative(repCandidates, bucketMembers, effectiveRep ?? null, allPreparedByDigest, gKey);
 
       const noteParts = [sample?.formula, sample?.processNote, pref?.note].filter((x) => Boolean(x && x.trim()));
       const bucketId = `${gKey}::${rateKey}`;

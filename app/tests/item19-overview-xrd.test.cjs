@@ -318,6 +318,7 @@ test("Item 19: cross-workspace return context round-trips EC overview <-> Hub in
     fromWorkspace: "hub",
     label: "返回样品 · Nb-1",
     sampleId: 42,
+    hubTab: "archive",
   });
   assert.equal(openMod.returnFromWorkspace(), true);
   assert.equal(stores.useSelectionStore.getState().activeWorkspace, "hub");
@@ -332,6 +333,7 @@ test("Item 19: cross-workspace return context round-trips EC overview <-> Hub in
     fromWorkspace: "hub",
     label: "返回样品 · AM-2",
     sampleId: 7,
+    hubTab: "archive",
   });
 
   await new Promise((resolve) => setImmediate(resolve));

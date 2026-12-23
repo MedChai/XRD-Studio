@@ -735,6 +735,7 @@ function computeSnapshots(items: HubInboxEcItem[], linkedDigests: Set<string>) {
 function buildLoadPayload(state: StoredHubState, rootId: number | null): HubLoadPayload {
   const ignoreMap = new Map(state.ignores.map((i) => [i.itemKey, i]));
   const linkByDigest = new Map(state.ecLinks.map((l) => [l.digest, l]));
+  const sampleNameById = new Map(state.samples.map((s) => [s.id, s.name]));
   const resolvedEcByFileId: HubLoadPayload["resolvedEcByFileId"] = {};
   for (const cat of catalog) {
     const link = linkByDigest.get(cat.digest);
@@ -742,9 +743,13 @@ function buildLoadPayload(state: StoredHubState, rootId: number | null): HubLoad
     resolvedEcByFileId[cat.fileId] = {
       fileId: cat.fileId,
       digest: cat.digest,
+      relativePath: cat.relativePath,
+      kind: cat.kind,
       matchedDigest: cat.digest,
       matchSource: "digest",
       sampleId: link?.sampleId ?? null,
+      sampleName: link ? (sampleNameById.get(link.sampleId) ?? null) : null,
+      linkId: link?.digest ?? null,
       ignored: Boolean(ign),
       ...(ign ? { ignoreReasonCode: ign.reasonCode } : {}),
     };

@@ -7,12 +7,13 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -51,6 +52,7 @@ from .folder_watch import (
     multi_scope_sql,
     normalize_scope_selection,
     parse_scope_params,
+    watch_root_id,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -1221,6 +1223,25 @@ def _watch_fields(row) -> dict:
     }
 
 
+@contextmanager
+def _read_snapshot(db):
+    """Consistent read-only SQLite snapshot without acquiring a write lock."""
+    conn = db._conn()
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    else:
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+
+
 def _terminal(data: dict) -> str:
     # Full-file absolute capacity, independent of mass, cutoff and selected baseline.
     cycles = data.get("cycles") or {}
@@ -1408,13 +1429,57 @@ class ElectrochemOverview:
             "folders": folders,
         }
 
-    def list_files(self, p: dict) -> dict:
-        root_id = p.get("rootId")
-        if type(root_id) is not int:
-            raise FolderWatchError("缺少有效的跟踪文件夹 ID")
-        root = self.db.query_one("SELECT id, path, version FROM ec_watch_roots WHERE id = ?", (root_id,))
+    def _watch_root(self, p: dict):
+        root_id = watch_root_id(p.get("rootId"))
+        root = self.db.query_one(
+            "SELECT id, path, path_key, version, seen_revision FROM ec_watch_roots WHERE id = ?", (root_id,)
+        )
         if root is None:
             raise FolderWatchError("跟踪文件夹不存在")
+        return root
+
+    def _unread_counts(self, root, scopes, directs, key) -> dict:
+        # Reuse only the SQLite resolvers, never hub.load (migration) or inbox (summaries).
+        from .hub_store import HubStore
+
+        hub = HubStore(self.db)
+        rid, rk = root["id"], root["path_key"]
+        bindings, _, files = hub._resolve_ec_bindings(
+            rid, rk, scope_key=key, scope_keys=scopes, direct_keys=directs,
+        )
+        excluded = hub._resolve_excluded_by_file_id(
+            rid, rk, files, key, scope_keys=scopes, direct_keys=directs,
+        )
+        new = updated = inactive = 0
+        for row in files:
+            seen = row["seen_digest"]
+            if seen and seen == row["digest"]:
+                continue
+            if seen:
+                updated += 1
+            else:
+                new += 1
+            binding = bindings.get(str(row["id"]), {})
+            if row["id"] in excluded or (binding.get("ignored") and binding.get("sampleId") is None):
+                inactive += 1
+        return {"total": new + updated, "newCount": new, "updatedCount": updated,
+                "excludedOrIgnoredCount": inactive}
+
+    def unread_summary(self, p: dict) -> dict:
+        scopes, directs, key = parse_scope_params(p, fallback_field="scopeKey", alt_fallback_field="key")
+        with _read_snapshot(self.db):
+            root = self._watch_root(p)
+            counts = self._unread_counts(root, scopes, directs, key)
+        return {"rootId": root["id"], "version": root["version"], "seenRevision": root["seen_revision"],
+                **counts, "activeCount": counts["total"] - counts["excludedOrIgnoredCount"]}
+
+    def list_files(self, p: dict) -> dict:
+        with _read_snapshot(self.db):
+            return self._list_files(p)
+
+    def _list_files(self, p: dict) -> dict:
+        root = self._watch_root(p)
+        root_id = root["id"]
         root_path = Path(root["path"])
 
         scope_keys, direct_keys, key = parse_scope_params(
@@ -1446,6 +1511,15 @@ class ElectrochemOverview:
         where_sql = f"root_id = ? AND kind IN ('cex', 'CV', 'EIS') AND {scope_sql}"
         params = (root_id, *scope_args)
 
+        change = p.get("changeFilter")
+        if change == "new":
+            where_sql += " AND coalesce(seen_digest, '') = ''"
+        elif change == "updated":
+            where_sql += " AND seen_digest <> '' AND seen_digest <> digest"
+        elif change == "new_or_updated":
+            where_sql += " AND (coalesce(seen_digest, '') = '' OR seen_digest <> digest)"
+        elif change is not None:
+            raise FolderWatchError("文件变动筛选条件无效")
         total = int(self.db.query_one(f"SELECT count(*) FROM ec_watch_files WHERE {where_sql}", params)[0])
         rows = self.db.query_all(
             f"""SELECT id, path, kind, digest, size, mtime_ns, seen_digest, seen_version, first_seen_at
@@ -1477,6 +1551,8 @@ class ElectrochemOverview:
             "version": root["version"],
             "rootId": root_id,
             "scopeKey": key,
+            "seenRevision": root["seen_revision"],
+            "unreadCounts": self._unread_counts(root, scope_keys, direct_keys, key),
             "total": total,
             "items": items,
             "rows": items,
@@ -1702,13 +1778,24 @@ class ElectrochemOverview:
         with self.pool.foreground():
             return self._batch_summaries(p)
 
+    def _previous_cex(self, digest: str) -> tuple[int | None, float | None]:
+        try:
+            data = self.disk_cache.get_tier1(digest, "cex", read_only=True)
+            if data is not None:
+                count = data["counts"]["cycles"]
+                mass = data["massMg"]
+                if mass and mass > 0 and math.isfinite(mass):
+                    for value in reversed(data["cycles"]["sqDischarge"]):
+                        if value and value > 0 and math.isfinite(value):
+                            return count, value
+                return count, None
+        except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError):
+            _LOG.debug("Previous CEX snapshot unavailable", exc_info=True)
+        return None, None
+
     def _batch_summaries(self, p: dict) -> dict:
-        root_id = p.get("rootId")
-        if type(root_id) is not int:
-            raise FolderWatchError("缺少有效的跟踪文件夹 ID")
-        root = self.db.query_one("SELECT id, path, version FROM ec_watch_roots WHERE id = ?", (root_id,))
-        if root is None:
-            raise FolderWatchError("跟踪文件夹不存在")
+        root = self._watch_root(p)
+        root_id = root["id"]
         root_path = Path(root["path"])
 
         req_version = p.get("version")
@@ -1751,11 +1838,17 @@ class ElectrochemOverview:
         for fid in cold:
             ready[fid] = self._summarize_one(root_path, fid, by_id[fid], options, batch)
         items = [ready[fid] for fid in ids]
+        for fid, item in zip(ids, items, strict=True):
+            row = by_id.get(fid)
+            if row and row["kind"] == "cex" and row["seen_digest"] and row["seen_digest"] != row["digest"]:
+                count, last = self._previous_cex(row["seen_digest"])
+                item.update(prevCycleCount=count, prevLastDischargeSpecific=last)
         self.disk_cache.put_batch(batch.indices, batch.contents, v50_updates=batch.v50_updates, displays=batch.displays)
         self.disk_cache.touch_hits(batch.paths, batch.hits, time.time())
         return {
             "rootId": root_id,
             "version": root["version"],
+            "seenRevision": root["seen_revision"],
             "stale": version_mismatch or any(item.get("stale") for item in items),
             "items": items,
         }

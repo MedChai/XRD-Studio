@@ -28,7 +28,7 @@ import { useCexSession } from "./session";
 import { ChiCompareView, ChiDocumentView } from "../chi/ChiWorkspace";
 import { useChiSession } from "../chi/session";
 import { ChiLegacyPanel } from "../ChiLegacyPanel";
-import { ElectrochemOverviewPanel } from "../overview/Panel";
+import { openHubOverview } from "../../hub/performance/openHubOverview";
 import { OverviewQuickAssignPopover } from "../overview/QuickAssignPopover";
 import { useOverviewStore } from "../overview/store";
 import { cexArchiveItem, useEcArchive } from "../EcArchiveDialog";
@@ -37,7 +37,6 @@ import {
   isGittHintPath,
   jumpToHubInbox,
   jumpToHubSample,
-  openEcFiles,
   returnFromWorkspace,
 } from "../open";
 import { useCexPlot } from "./useCexPlot";
@@ -728,7 +727,6 @@ function ComparisonView({
   compareSeq: number;
 }) {
   const overviewTarget = useSelectionStore((s) => s.overviewTarget);
-  const selectOverview = useSelectionStore((s) => s.selectOverview);
   const [compareMode, setCompareMode] = useState<CexCompareMode>("cycling");
   const [metric, setMetric] = useState<CexCyclingMetric>("specificDischarge");
   const [showEfficiency, setShowEfficiency] = useState(false);
@@ -900,7 +898,7 @@ function ComparisonView({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             {overviewTarget && (
-              <Button kind="ghost" className="h-7 px-1.5 text-[11px]" onClick={() => selectOverview()}>
+              <Button kind="ghost" className="h-7 px-1.5 text-[11px]" onClick={() => openHubOverview({ entry: "hub" })}>
                 <ArrowLeft size={13} /> 返回总览
               </Button>
             )}
@@ -1198,11 +1196,8 @@ export function CexWorkspace() {
   const compareChi = useChiSession((s) => s.compare);
   const closeChi = useChiSession((s) => s.close);
   const ecDocKind = useSelectionStore((s) => s.ecDocKind);
-  const overviewTarget = useSelectionStore((s) => s.overviewTarget);
-  const selectOverview = useSelectionStore((s) => s.selectOverview);
   const showingCex = ecDocKind === "cex";
   const showingChi = ecDocKind === "chi";
-  const showingOverview = ecDocKind === "overview";
   const doc = docs.find((item) => item.id === active);
   const chiDoc = showingChi && !chiComparing ? chiDocs.find((item) => item.id === chiActive) : undefined;
   const currentId = showingCex ? (comparing ? null : doc?.id) : showingChi ? chiDoc?.id : null;
@@ -1217,12 +1212,6 @@ export function CexWorkspace() {
     setMemory((prev) => ({
       ...prev, views: { ...prev.views, [doc.id]: !away && tool === target ? "browse" : target },
     }));
-  }
-  function openOverviewDetail(path: string) {
-    // An already-open CEX may have been left in GITT or dQ/dV.
-    const known = docs.find((item) => samePath(item.path, path));
-    if (known) setMemory((prev) => ({ ...prev, views: { ...prev.views, [known.id]: "browse" } }));
-    void openEcFiles([path]);
   }
   const opening = pending + chiPending > 0;
   const totalOpenTabs = docs.length + chiDocs.length;
@@ -1414,14 +1403,10 @@ export function CexWorkspace() {
             <Activity size={14} />CHI 叠图
           </Button>
         )}
-        <Button kind={showingOverview ? "primary" : "secondary"} aria-pressed={showingOverview}
-          onClick={() => selectOverview()}>
+        <Button kind="secondary" onClick={() => openHubOverview({ entry: "hub" })}>
           <Table2 size={14} />性能总览
         </Button>
       </div>
-      <KeepView visible={showingOverview}>
-        <ElectrochemOverviewPanel target={overviewTarget} onOpenDetail={openOverviewDetail} />
-      </KeepView>
       {docs.length > 0 && (
         <KeepView visible={showingCex && comparing}>
           <ComparisonView docs={docs} selectedIds={compareIds} compareSeq={compareSeq} />
@@ -1451,7 +1436,7 @@ export function CexWorkspace() {
           <ChiDocumentView file={item} />
         </div>
       ))}
-      {!currentId && !showingOverview && !(showingCex && comparing && docs.length) && !(showingChi && chiComparing && chiDocs.length) && empty}
+      {!currentId && !(showingCex && comparing && docs.length) && !(showingChi && chiComparing && chiDocs.length) && empty}
     </div>
   );
 }

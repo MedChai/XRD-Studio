@@ -201,23 +201,28 @@ test('validateBatchSize enforces empty selection and 64 session limit', () => {
 });
 
 test('overview store prioritizes active tab, cancels cleanly, and discards stale batch responses', async () => {
+  let listCalls = 0;
   let batchCalls = [];
   let releaseFirst;
   const mockEngine = {
     ecOverviewPrewarm: async () => null,
-    ecOverviewList: async ({ cursor }) => ({
-      ok: true,
-      data: cursor === 0
-        ? {
-            version: 1, rootId: 1, scopeKey: '', total: 3, next: null,
-            items: [
-              { fileId: 1, path: 'C:\\a.cex', relativePath: 'a.cex', folderPath: '', fileName: 'a.cex', kind: 'cex', digest: 'd1', size: 1, mtimeNs: 1 },
-              { fileId: 2, path: 'C:\\b.txt', relativePath: 'b.txt', folderPath: '', fileName: 'b.txt', kind: 'CV', digest: 'd2', size: 1, mtimeNs: 1 },
-              { fileId: 3, path: 'C:\\c.txt', relativePath: 'c.txt', folderPath: '', fileName: 'c.txt', kind: 'EIS', digest: 'd3', size: 1, mtimeNs: 1 },
-            ],
-          }
-        : { version: 1, rootId: 1, scopeKey: '', total: 3, next: null, items: [] },
-    }),
+    ecOverviewList: async ({ cursor }) => {
+      if (cursor === 0) listCalls += 1;
+      const version = listCalls <= 1 ? 1 : 2;
+      return {
+        ok: true,
+        data: cursor === 0
+          ? {
+              version, rootId: 1, scopeKey: '', total: 3, next: null,
+              items: [
+                { fileId: 1, path: 'C:\\a.cex', relativePath: 'a.cex', folderPath: '', fileName: 'a.cex', kind: 'cex', digest: 'd1', size: 1, mtimeNs: 1 },
+                { fileId: 2, path: 'C:\\b.txt', relativePath: 'b.txt', folderPath: '', fileName: 'b.txt', kind: 'CV', digest: 'd2', size: 1, mtimeNs: 1 },
+                { fileId: 3, path: 'C:\\c.txt', relativePath: 'c.txt', folderPath: '', fileName: 'c.txt', kind: 'EIS', digest: 'd3', size: 1, mtimeNs: 1 },
+              ],
+            }
+          : { version, rootId: 1, scopeKey: '', total: 3, next: null, items: [] },
+      };
+    },
     ecOverviewBatch: ({ ids, version }) => {
       batchCalls.push({ ids, version });
       if (batchCalls.length === 1) {

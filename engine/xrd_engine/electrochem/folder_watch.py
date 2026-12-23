@@ -105,6 +105,15 @@ class FolderWatchError(Exception):
     pass
 
 
+def watch_root_id(value: object) -> int:
+    # The database uses integer IDs. Some callers send the JSON string form.
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value):
+        value = int(value)
+    if type(value) is not int or not 0 < value < 2**63:
+        raise FolderWatchError("缺少有效的跟踪文件夹 ID")
+    return value
+
+
 def _scope_sql(key: str, subtree: bool) -> tuple[str, tuple]:
     if not subtree:
         return "key = ?", (key,)
@@ -1110,6 +1119,59 @@ class FolderWatch:
             child = prefix + row["key"][len(prefix):].partition("/")[0]
             counts.setdefault(child, _counts())["new" if row["is_new"] else "updated"] += 1
         return counts
+
+    def mark_items_seen(self, root_id: int | str, items: object, version: int | None) -> dict:
+        rid = watch_root_id(root_id)
+        if not isinstance(items, list):
+            raise FolderWatchError("请选择要标记为已看的文件")
+        selected: dict[int, str | None] = {}
+        for item in items:
+            fid = item.get("fileId") if isinstance(item, dict) else None
+            if type(fid) is not int or not 0 < fid < 2**63:
+                raise FolderWatchError("文件 ID 无效")
+            digest = item.get("digest")
+            if digest is not None:
+                if not isinstance(digest, str) or not digest.strip():
+                    raise FolderWatchError("文件指纹无效")
+                digest = digest.strip().lower()
+            if fid in selected and selected[fid] != digest:
+                raise FolderWatchError("同一文件包含不同的确认记录，请刷新后重试")
+            selected[fid] = digest
+
+        with self._lock, self.db.transaction() as conn:
+            root = conn.execute(_ROOT_QUERY).fetchone()
+            if root is None or root["id"] != rid:
+                raise FolderWatchError("跟踪文件夹已切换，请重新选择")
+            displayed = root["version"] if version is None else version
+            if type(displayed) is not int or not 0 < displayed <= root["version"]:
+                raise FolderWatchError("检查结果已失效，请刷新文件夹")
+            updated = 0
+            for fid, expected in selected.items():
+                # The displayed version takes precedence. Without a version, an explicit
+                # digest can only confirm the last snapshot containing that exact content.
+                snapshot = conn.execute(
+                    """SELECT digest, ? AS at_version FROM ec_watch_files
+                       WHERE root_id = ? AND id = ? AND key IS NOT NULL AND since_version <= ?
+                         AND (? IS NULL OR digest = ?)
+                       UNION ALL
+                       SELECT digest, min(?, until_version - 1) FROM ec_watch_history
+                       WHERE root_id = ? AND file_id = ? AND since_version <= ?
+                         AND (until_version > ? OR ? IS NULL) AND (? IS NULL OR digest = ?)
+                       ORDER BY at_version DESC LIMIT 1""",
+                    (displayed, rid, fid, displayed, expected, expected,
+                     displayed, rid, fid, displayed, displayed, version, expected, expected),
+                ).fetchone()
+                if snapshot is None:
+                    continue  # No matching snapshot for this root/file. Never widen to a directory.
+                at = snapshot["at_version"]
+                updated += conn.execute(
+                    """UPDATE ec_watch_files SET seen_digest = ?, seen_version = ?
+                       WHERE root_id = ? AND id = ? AND key IS NOT NULL AND seen_version < ?""",
+                    (snapshot["digest"], at, rid, fid, at),
+                ).rowcount
+            conn.execute("UPDATE ec_watch_roots SET seen_revision = seen_revision + 1 WHERE id = ?", (rid,))
+            return {"ok": True, "updated": updated, "rootId": root_id,
+                    "version": root["version"], "seenRevision": root["seen_revision"] + 1}
 
     def mark_seen(self, root_id: int, key: str, subtree: bool, version: int) -> dict:
         with self._lock, self.db.transaction() as conn:

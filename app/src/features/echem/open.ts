@@ -44,6 +44,7 @@ function recordHubOrigin(sampleId?: number | null, sampleName?: string | null) {
     fromWorkspace: "hub",
     label: hubReturnLabel(sampleName ?? null),
     sampleId: sampleId ?? null,
+    hubTab: "archive",
   });
 }
 
@@ -80,11 +81,25 @@ export function returnFromWorkspace(): boolean {
   sel.clearWorkspaceReturnContext?.();
   if (ctx.fromWorkspace === "hub") {
     sel.selectHub();
-    if (ctx.sampleId != null) {
-      void import("../hub/store").then(({ useHubStore }) => {
-        useHubStore.getState().openSample(ctx.sampleId!);
-      });
-    }
+    void import("../hub/store").then(({ useHubStore }) => {
+      const hs = useHubStore.getState();
+      // 绝不回滚用户在其他页面主动更改过的共享范围，只恢复原页签与定位上下文
+      if (ctx.hubTab === "overview") {
+        const savedSnap = hs.newDataSnapshot;
+        hs.openOverview({
+          entry: ctx.newDataPreview ? "archive" : "hub",
+          newDataPreview: ctx.newDataPreview,
+          newDataReturnTab: savedSnap?.returnTab,
+          focusFileId: ctx.focusFileId ?? null,
+        });
+      } else if (ctx.hubTab === "inbox") {
+        hs.setViewTab("inbox");
+      } else if (ctx.sampleId != null) {
+        hs.openSample(ctx.sampleId);
+      } else {
+        hs.setViewTab("archive");
+      }
+    });
     return true;
   }
   if (ctx.fromWorkspace === "ec") {

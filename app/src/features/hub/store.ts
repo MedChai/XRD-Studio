@@ -26,7 +26,7 @@ import {
   hubXrdUnlink,
   hubXrdUpdate,
 } from "../../services/hubApi";
-import { ecOverviewFolders, useEcFolderWatchStore } from "../echem/folderWatch";
+import { ecOverviewFolders, ecWatchSeenBatch, ecWatchUnreadSummary, type WatchSeenItem, type WatchUnreadSummaryResponse, useEcFolderWatchStore } from "../echem/folderWatch";
 import { clearSavedCustomScope, readSavedCustomScope, saveCustomScope } from "../echem/overview/scopeStorage";
 import {
   buildCustomOverviewTarget,
@@ -183,6 +183,10 @@ export interface HubState {
   refs: HubSchemeSampleRef[];
   xrdLinks: HubXrdLink[];
   ecLinks: HubEcLink[];
+  resolvedEcByFileId: import("../../types/hub").HubLoadPayload["resolvedEcByFileId"];
+  unreadSummary: WatchUnreadSummaryResponse | null;
+  refreshUnreadSummary: () => Promise<void>;
+  markFilesSeen: (items: WatchSeenItem[], upToVersion?: number) => Promise<number>;
   ignores: HubInboxIgnore[];
   xrdTagsByDatasetId: Record<number, HubXrdTag[]>;
   unlinkedCount: HubUnlinkedCountPayload;
@@ -194,6 +198,23 @@ export interface HubState {
   viewTab: HubViewTab;
   selectedSchemeId: number | null;
   selectedSampleId: number | null;
+  overviewIntent: {
+    seq: number;
+    entry: "hub" | "archive" | "scheme" | "folder_menu";
+    sampleId?: number | null;
+    schemeId?: number | null;
+    testFilter?: "cycling" | "rate_test" | "gitt" | "activation" | "cv" | "eis" | "other" | "all";
+    newDataPreview?: boolean;
+    newDataTab?: "all" | "new" | "updated";
+    newDataReturnTab?: HubViewTab;
+    focusFileId?: number | null;
+    bucketId?: string | null;
+  } | null;
+  openOverview: (intent: Omit<NonNullable<HubState["overviewIntent"]>, "seq">) => void;
+  clearOverviewIntent: () => void;
+  newDataSnapshot: import("./performance/slimOverviewModel").SlimNewDataSnapshot | null;
+  setNewDataSnapshot: (snapshot: import("./performance/slimOverviewModel").SlimNewDataSnapshot | null) => void;
+  consumeNewDataSnapshot: () => import("./performance/slimOverviewModel").SlimNewDataSnapshot | null;
 
   inbox: HubInboxPayload | null;
   inboxLoading: boolean;
@@ -371,6 +392,7 @@ const DEFAULT_UNLINKED: HubUnlinkedCountPayload = {
   ignoredEcCount: 0,
 };
 
+let unreadReqId = 0;
 let hubLoadReqId = 0;
 let inboxLoadReqId = 0;
 let unlinkedCountReqId = 0;
@@ -729,6 +751,39 @@ export const useHubStore = create<HubState>((set, get) => {
   refs: [],
   xrdLinks: [],
   ecLinks: [],
+  resolvedEcByFileId: {},
+  unreadSummary: null,
+  refreshUnreadSummary: async () => {
+    const reqId = ++unreadReqId;
+    const { rootId, inboxScopeKey, inboxScopeKeys, inboxDirectKeys } = get();
+    if (rootId == null || typeof ecWatchUnreadSummary !== "function") return set({ unreadSummary: null });
+    try {
+      const summary = await ecWatchUnreadSummary({ rootId, scopeKey: inboxScopeKey,
+        scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys });
+      if (reqId !== unreadReqId || get().rootId !== rootId || Number(summary.rootId) !== rootId) return;
+      const prev = get().unreadSummary;
+      if (prev && (summary.version < prev.version || summary.seenRevision < prev.seenRevision)) return;
+      set({ unreadSummary: summary });
+    } catch {
+      if (reqId === unreadReqId) set({ unreadSummary: null });
+    }
+  },
+  markFilesSeen: async (items, upToVersion) => {
+    const { rootId, unreadSummary } = get();
+    const watch = useEcFolderWatchStore.getState();
+    const version = upToVersion ?? unreadSummary?.version ?? (watch.root?.id === rootId ? watch.root.version : undefined);
+    if (rootId == null || version == null || !items.length) return 0;
+    const result = await ecWatchSeenBatch({ rootId, version, items });
+    if (!result.ok || Number(result.rootId) !== rootId || get().rootId !== rootId) return 0;
+    if (watch.root?.id === rootId && watch.root.seenRevision < result.seenRevision) {
+      useEcFolderWatchStore.setState({ root: { ...watch.root, seenRevision: result.seenRevision } });
+    }
+    await get().refreshUnreadSummary();
+    if (get().inbox) await get().loadInbox();
+    const { useOverviewStore } = await import("../echem/overview/store");
+    await useOverviewStore.getState().refreshSeenRows(rootId, result.version, result.seenRevision);
+    return result.updated;
+  },
   ignores: [],
   xrdTagsByDatasetId: {},
   unlinkedCount: DEFAULT_UNLINKED,
@@ -740,6 +795,19 @@ export const useHubStore = create<HubState>((set, get) => {
   viewTab: "archive",
   selectedSchemeId: null,
   selectedSampleId: null,
+  overviewIntent: null,
+  openOverview: (intent) => set((s) => ({
+    viewTab: "overview",
+    overviewIntent: { ...intent, seq: (s.overviewIntent?.seq ?? 0) + 1 },
+  })),
+  clearOverviewIntent: () => set({ overviewIntent: null }),
+  newDataSnapshot: null,
+  setNewDataSnapshot: (newDataSnapshot) => set({ newDataSnapshot }),
+  consumeNewDataSnapshot: () => {
+    const snap = get().newDataSnapshot;
+    if (snap) set({ newDataSnapshot: null });
+    return snap;
+  },
 
   inbox: null,
   inboxLoading: false,
@@ -851,6 +919,7 @@ export const useHubStore = create<HubState>((set, get) => {
       refs: data.refs,
       xrdLinks: data.xrdLinks,
       ecLinks: data.ecLinks,
+      resolvedEcByFileId: data.resolvedEcByFileId ?? {},
       ignores: data.ignores,
       xrdTagsByDatasetId: data.xrdTagsByDatasetId,
       selectedSchemeId,
@@ -1062,6 +1131,7 @@ export const useHubStore = create<HubState>((set, get) => {
     bumpRevision();
     const effectiveRootId = get().rootId ?? readFolderWatchRootId();
     await get().loadHub(effectiveRootId);
+    await get().refreshUnreadSummary();
     if (opts?.reloadInbox || get().viewTab === "inbox" || get().inbox != null) {
       await get().loadInbox(get().rootId ?? effectiveRootId, get().inboxScopeKey, {
         scopeKeys: get().inboxScopeKeys,
@@ -1114,6 +1184,8 @@ export const useHubStore = create<HubState>((set, get) => {
         syncSelectionOverviewTarget(null);
       }
     }
+    if (changed) set({ unreadSummary: null, resolvedEcByFileId: {} });
+    void get().refreshUnreadSummary();
     if (opts?.reload || changed) {
       const scope = get().inboxScopeKey;
       const multi = { scopeKeys: get().inboxScopeKeys, directKeys: get().inboxDirectKeys };
@@ -1164,6 +1236,8 @@ export const useHubStore = create<HubState>((set, get) => {
       version: target.version,
     });
     syncSelectionOverviewTarget(canonical);
+    set({ unreadSummary: null });
+    void get().refreshUnreadSummary();
 
     const multi = { scopeKeys: fields.inboxScopeKeys, directKeys: fields.inboxDirectKeys };
     void get().refreshUnlinkedCount(targetRootId, fields.inboxScopeKey, multi);
@@ -1185,6 +1259,8 @@ export const useHubStore = create<HubState>((set, get) => {
       );
     }
     set({ inboxScopeKey: "", inboxScopeKeys: undefined, inboxDirectKeys: undefined, ...resetSelection() });
+    set({ unreadSummary: null });
+    void get().refreshUnreadSummary();
     void get().loadInbox(effectiveRootId, "", { scopeKeys: undefined, directKeys: undefined });
     void get().refreshUnlinkedCount(effectiveRootId, "", { scopeKeys: undefined, directKeys: undefined });
   },

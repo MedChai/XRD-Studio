@@ -6,6 +6,7 @@ export const HUB_COPY = {
   title: "总样品库",
   tabs: {
     archive: "档案",
+    overview: "性能总览",
     inbox: "收件箱",
   },
   scheme: {

@@ -5,6 +5,7 @@ import { ArrowLeft, FileDown, Plus } from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
 import { COMPARE_COLORS } from "../../../services/engine";
 import { useSelectionStore, useUiStore } from "../../../stores";
+import { openHubOverview } from "../../hub/performance/openHubOverview";
 import { chiArchiveItem, useEcArchive } from "../EcArchiveDialog";
 import { ChiChart, eisTraces, type AxisRange, type Trace, type View } from "./ChiChart";
 import {
@@ -363,7 +364,6 @@ export function ChiCompareView({
   compareSeq: number;
 }) {
   const overviewTarget = useSelectionStore((s) => s.overviewTarget);
-  const selectOverview = useSelectionStore((s) => s.selectOverview);
   const [technique, setTechnique] = useState<Technique>(() => {
     const firstPicked = selectedIds?.length ? docs.find((d) => d.id === selectedIds[0]) : docs[0];
     return firstPicked?.kind === "EIS" ? "EIS" : "CV";
@@ -452,7 +452,7 @@ export function ChiCompareView({
           <div className="chi-figure-heading flex-wrap gap-2">
             <div className="flex items-center gap-2">
               {overviewTarget && (
-                <Button kind="ghost" className="h-7 px-2 text-[11px]" onClick={() => selectOverview()}>
+                <Button kind="ghost" className="h-7 px-2 text-[11px]" onClick={() => openHubOverview({ entry: "hub", testFilter: technique === "EIS" ? "eis" : "cv" })}>
                   <ArrowLeft size={13} /> 返回总览
                 </Button>
               )}

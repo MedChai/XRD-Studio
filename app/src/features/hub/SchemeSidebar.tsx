@@ -3,7 +3,9 @@ import * as Popover from "@radix-ui/react-popover";
 import { ChevronDown, ChevronRight, Link2, MoreHorizontal, Plus, X } from "lucide-react";
 import { Button } from "../../components/controls";
 import type { HubSample, HubScheme } from "../../types/hub";
+import { t as i18n } from "../../i18n";
 import { HUB_COLOR_PALETTE, HUB_COPY, hubText as t } from "./copy";
+import { openHubOverview } from "./performance/openHubOverview";
 import { RefPickerDialog } from "./RefPickerDialog";
 import { useHubStore } from "./store";
 import { useArchiveUndo } from "./inbox/archiveUndo";
@@ -104,16 +106,24 @@ export function SchemeSidebar() {
             const moved = samples.find(x => x.id === Number(e.dataTransfer.getData(mime)));
             if (moved && moved.schemeId !== sc.id) void moveSample(moved.id, sc.id);
           }}>
-          <div className="hub-line" style={{gap: 2}}>
-            <button className="hub-line flex-1 text-left font-semibold" title={sc.name} onClick={() => {
+          <div className="hub-line group/scheme" style={{gap: 2}}>
+            <button className="hub-line min-w-0 flex-1 text-left font-semibold" title={sc.name} onClick={() => {
               selectScheme(sc.id);
               setCollapsed(folded ? collapsed.filter(id => id !== sc.id) : [...collapsed, sc.id]);
             }}>
               {folded ? <ChevronRight size={13}/> : <ChevronDown size={13}/>}
               <i className="size-2 shrink-0 rounded-sm" style={{background: sc.color || "var(--accent)"}}/>
-              <span className="truncate">{sc.name}</span><small>{own.length}</small>
+              <span className="truncate">{sc.name}</span><small className="shrink-0">{own.length}</small>
             </button>
-            <button className="hub-action text-[11px]" onClick={() => {
+            <button
+              type="button"
+              className="hub-action hidden px-1.5 text-[10.5px] text-[var(--accent)] group-hover/scheme:inline-flex group-focus-within/scheme:inline-flex"
+              title={`${i18n.archivePerformance.same}「${sc.name}」`}
+              onClick={() => openHubOverview({ schemeId: sc.id, schemeName: sc.name })}
+            >
+              {i18n.archivePerformance.same}
+            </button>
+            <button className="hub-action shrink-0 px-1.5 text-[11px]" onClick={() => {
               setCollapsed(prev => prev.filter(id => id !== sc.id)); setEditor({ schemeId: sc.id, sample: null });
             }}>{t.newSample}</button>
             <Popover.Root>

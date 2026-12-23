@@ -166,7 +166,8 @@ class EcDiskCache:
         ).fetchone()
         return dict(row) if row else None
 
-    def get_tier1(self, content_sha256: str, kind: str, schema_ver: int | None = None) -> dict | None:
+    def get_tier1(self, content_sha256: str, kind: str, schema_ver: int | None = None,
+                  *, read_only: bool = False) -> dict | None:
         key = (content_sha256, kind, schema_version(kind) if schema_ver is None else schema_ver)
         row = self._connection().execute(f"SELECT * FROM ec_tier1_cache WHERE {_KEY}", key).fetchone()
         if row is None:
@@ -192,6 +193,8 @@ class EcDiskCache:
                 raise ValueError("invalid CHI schema")
             return data
         except (zlib.error, ValueError, TypeError, KeyError):
+            if read_only:
+                return None
             with self._write() as conn:
                 conn.execute(f"DELETE FROM ec_tier1_cache WHERE {_KEY} AND payload=?", (*key, row["payload"]))
             return None

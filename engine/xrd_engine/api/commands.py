@@ -35,7 +35,7 @@ from ..electrochem.chi import ChiError
 from ..electrochem.chi_workspace import ChiWorkspace
 from ..electrochem.classify import classify_path, is_chi_file
 from ..electrochem.ec_replicates import ReplicateStore
-from ..electrochem.folder_watch import FolderWatch, FolderWatchError
+from ..electrochem.folder_watch import FolderWatch, FolderWatchError, watch_root_id
 from ..electrochem.hub_store import HubStore
 from ..electrochem.overview import ElectrochemOverview, export_overview_table
 from ..high_ni import HighNiProfile, analyze_high_ni, default_profile
@@ -68,7 +68,7 @@ from ..services.data_store import DataStore, sha256_of_file
 from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.7.1"
+ENGINE_VERSION = "0.7.5"
 
 
 class EngineError(Exception):
@@ -2149,11 +2149,17 @@ class Engine:
     def _cmd_ec_watch_cancel(self, p: dict) -> dict:
         return self.folder_watch.cancel(p.get("taskId"))
 
+    def _cmd_ec_watch_unread_summary(self, p: dict) -> dict:
+        return self.ec_overview.unread_summary(p)
+
     def _cmd_ec_watch_seen(self, p: dict) -> dict:
-        key, version = p.get("key"), p.get("version")
+        version = p.get("upToVersion") if p.get("upToVersion") is not None else p.get("version")
+        if "items" in p and p["items"] is not None:
+            return self.folder_watch.mark_items_seen(p.get("rootId"), p["items"], version)
+        key = p.get("key")
         if not isinstance(key, str) or type(version) is not int:
             raise EngineError("请选择要标记为已看的条目")
-        return self.folder_watch.mark_seen(p.get("rootId"), key, p.get("subtree") is True, version)
+        return self.folder_watch.mark_seen(watch_root_id(p.get("rootId")), key, p.get("subtree") is True, version)
 
     def _cmd_ec_watch_rename(self, p: dict) -> dict:
         result = self.folder_watch.rename(p.get("rootId"), p.get("key"), p.get("newName"))
