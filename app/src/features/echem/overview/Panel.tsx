@@ -935,6 +935,7 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
 
   const handleApplyScope = useCallback((nextTarget: OverviewTarget) => {
     useSelectionStore.getState().selectOverview(nextTarget);
+    useHubStore.getState().applyScope(nextTarget, { persist: true });
   }, []);
 
   const chartRateControl = useMemo(
@@ -1249,13 +1250,15 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
               const rootName = watchRoot.path.split(/[\\/]/).pop() || watchRoot.path;
               const saved = readSavedCustomScope(watchRoot.id);
               if (!saved) {
-                useSelectionStore.getState().selectOverview({
+                const wholeTarget: OverviewTarget = {
                   rootId: watchRoot.id,
                   scopeKey: "",
                   scopeName: rootName,
                   version: watchRoot.version,
                   customScope: false,
-                });
+                };
+                useSelectionStore.getState().selectOverview(wholeTarget);
+                useHubStore.getState().applyScope(wholeTarget, { persist: false });
                 return;
               }
               const reqId = ++openRootReqIdRef.current;
@@ -1263,25 +1266,27 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
                 if (openRootReqIdRef.current !== reqId) return;
                 if (useSelectionStore.getState().activeWorkspace !== "ec") return;
                 if (!res.ok) {
-                  useSelectionStore.getState().selectOverview({
+                  const wholeTarget: OverviewTarget = {
                     rootId: watchRoot.id,
                     scopeKey: "",
                     scopeName: rootName,
                     version: watchRoot.version,
                     customScope: false,
-                  });
+                  };
+                  useSelectionStore.getState().selectOverview(wholeTarget);
+                  useHubStore.getState().applyScope(wholeTarget, { persist: false });
                   return;
                 }
                 const pruned = pruneDeletedScopes(res.data, saved);
                 if (pruned.fellBackToRoot) clearSavedCustomScope(watchRoot.id);
                 else if (pruned.prunedCount > 0) saveCustomScope(watchRoot.id, { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys });
-                useSelectionStore.getState().selectOverview(
-                  buildCustomOverviewTarget(
-                    { rootId: watchRoot.id, version: res.data.version },
-                    { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys },
-                    rootName,
-                  ),
+                const nextTarget = buildCustomOverviewTarget(
+                  { rootId: watchRoot.id, version: res.data.version },
+                  { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys },
+                  rootName,
                 );
+                useSelectionStore.getState().selectOverview(nextTarget);
+                useHubStore.getState().applyScope(nextTarget, { persist: false });
               });
             }}
           >

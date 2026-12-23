@@ -21,6 +21,9 @@ function loadTs(relative, imports = {}, globals = {}) {
       if (name === "./scopeTree" || name === "../echem/overview/scopeTree") {
         return loadTs("features/echem/overview/scopeTree.ts");
       }
+      if (name === "./scopeStorage" || name === "../echem/overview/scopeStorage") {
+        return loadTs("features/echem/overview/scopeStorage.ts", {}, globals);
+      }
       if (name.endsWith("package.json")) return { version: "0.0.0-test" };
       return require(name);
     },

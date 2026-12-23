@@ -29,7 +29,9 @@ function load(file) {
     if (name.endsWith("/stores")) {
       return { useSelectionStore: (select) => select({ activeWorkspace: "hub" }), useUiStore: { getState: () => ({ showToast() {}, dismissToast() {}, toast: null }) } };
     }
-    if (name.endsWith("/folderWatch") || name.endsWith("/echem/open") || name.endsWith("/Toast")) return {};
+    if (name.endsWith("/folderWatch")) return { useEcFolderWatchStore: (select = s => s) => select({ root: null }), ecOverviewFolders: async () => ({ ok: false, error: "mock" }) };
+    if (name.endsWith("/echem/open") || name.endsWith("/Toast")) return {};
+    if (name.includes("echem/overview/ScopePickerPopover")) return { ScopePickerPopover: () => null };
     if (name.endsWith("/controls")) return { Button: "button" };
     if (!name.startsWith(".")) return require(name);
     const base = path.posix.join(path.posix.dirname(file), name);

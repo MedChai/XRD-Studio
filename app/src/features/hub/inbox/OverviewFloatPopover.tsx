@@ -1,7 +1,12 @@
 import * as Popover from "@radix-ui/react-popover";
-import { ChevronDown, ChevronUp, Folder, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Folder } from "lucide-react";
 import { useMemo, type CSSProperties } from "react";
-import { CapsuleButton, CapsuleIsland } from "../../../components/CapsuleIsland";
+import { CapsuleIsland } from "../../../components/CapsuleIsland";
+import {
+  formatScopeDetailList,
+  formatScopeLabel,
+  hasExplicitMultiScope,
+} from "../../echem/overview/scopeTree";
 import { HUB_COPY, hubText as t } from "../copy";
 import { useHubStore } from "../store";
 import { pendingLedger, type InboxCategory, type Pack, type TestType } from "./model";
@@ -23,7 +28,9 @@ export interface OverviewProps {
 
 export function OverviewFloatPopover({ packs, visible, category, onCategory, test, onTest, busy }: OverviewProps) {
   const inbox = useHubStore(s => s.inbox);
-  const scope = useHubStore(s => s.inboxScopeKey);
+  const inboxScopeKey = useHubStore(s => s.inboxScopeKey);
+  const inboxScopeKeys = useHubStore(s => s.inboxScopeKeys);
+  const inboxDirectKeys = useHubStore(s => s.inboxDirectKeys);
   const ec = useHubStore(s => s.inboxPool === "ec");
   const pending = useHubStore(s => s.inboxState === "pending");
   const search = useHubStore(s => s.inboxSearch);
@@ -34,7 +41,13 @@ export function OverviewFloatPopover({ packs, visible, category, onCategory, tes
   const waiting = (ec ? counts?.ecPending : counts?.xrdPending) ?? 0;
   const total = linked + waiting;
   const percent = total ? Math.round(100 * linked / total) : 0;
-  const path = scope || inbox?.rootPath || "";
+  const hasScoped = Boolean(inboxScopeKey) || hasExplicitMultiScope({ scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys });
+  const scopeLabel = hasScoped
+    ? formatScopeLabel({ scopeKey: inboxScopeKey, scopeName: "", scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys })
+    : shortName(inbox?.rootPath || "整个总文件夹");
+  const scopeTitle = hasScoped
+    ? formatScopeDetailList({ scopeKey: inboxScopeKey, scopeName: "", scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys }).join("\n")
+    : (inbox?.rootPath || "整个总文件夹");
   const filtered = category !== "all" || test !== "all";
   return <CapsuleIsland size="sm" className="hub-pill hub-overview" data-filtered={filtered}>
     <Popover.Root>
@@ -67,14 +80,11 @@ export function OverviewFloatPopover({ packs, visible, category, onCategory, tes
           </div>
         </section>}
         <div className="hub-line hub-muted border-t border-[var(--divider)] pt-2 text-[11px]">
-          {ec && path && <><Folder size={13} className="shrink-0"/><span className="truncate" title={path}>{shortName(path)}</span></>}
-          {ec && scope && <button className="shrink-0 text-[var(--accent)]" onClick={clearInboxScope}>{HUB_COPY.inbox.cluster.clearScope}</button>}
+          {ec && scopeLabel && <><Folder size={13} className="shrink-0"/><span className="truncate" title={scopeTitle}>{scopeLabel}</span></>}
+          {ec && hasScoped && <button className="shrink-0 text-[var(--accent)]" onClick={clearInboxScope}>{HUB_COPY.inbox.cluster.clearScope}</button>}
           <Popover.Close className="hub-action ml-auto">{t.collapse}<ChevronUp size={12}/></Popover.Close>
         </div>
       </Popover.Content></Popover.Portal>
     </Popover.Root>
-    {ec && scope && <CapsuleButton className="hub-scope" title={`${scope} · ${HUB_COPY.inbox.cluster.clearScope}`} onClick={clearInboxScope}>
-      <span className="truncate">{shortName(scope)}</span><X size={12} className="shrink-0"/>
-    </CapsuleButton>}
   </CapsuleIsland>;
 }

@@ -1,9 +1,11 @@
 import * as Popover from "@radix-ui/react-popover";
-import { ChevronDown, Folder, ListChecks, RefreshCw, Search, X } from "lucide-react";
-import { useRef, type ReactNode } from "react";
+import { ChevronDown, ListChecks, RefreshCw, Search, X } from "lucide-react";
+import { useMemo, useRef, type ReactNode } from "react";
 import { CapsuleButton, CapsuleDivider, CapsuleIsland, CapsuleSegment } from "../../../components/CapsuleIsland";
 import { FloatingCapsuleDock } from "../../../components/FloatingCapsuleDock";
-import { formatScopeDetailList, formatScopeLabel, hasExplicitMultiScope } from "../../echem/overview/scopeTree";
+import { useEcFolderWatchStore } from "../../echem/folderWatch";
+import { ScopePickerPopover } from "../../echem/overview/ScopePickerPopover";
+import { buildCustomOverviewTarget, hasExplicitMultiScope } from "../../echem/overview/scopeTree";
 import type { HubInboxState } from "../../../types/hub";
 import { HUB_COPY, hubText as t } from "../copy";
 import { useHubStore } from "../store";
@@ -32,19 +34,30 @@ export function InboxToolbar({ navigation, query, changeQuery, ...overview }: Pr
   const state = useHubStore(s => s.inboxState);
   const view = useHubStore(s => s.inboxViewMode);
   const counts = useHubStore(s => s.inbox?.counts);
+  const rootId = useHubStore(s => s.rootId);
+  const rootVersion = useHubStore(s => s.inbox?.rootVersion ?? 1);
+  const rootPath = useHubStore(s => s.inbox?.rootPath ?? "");
   const loading = useHubStore(s => s.inboxLoading || s.loading);
   const inboxScopeKey = useHubStore(s => s.inboxScopeKey);
   const inboxScopeKeys = useHubStore(s => s.inboxScopeKeys);
   const inboxDirectKeys = useHubStore(s => s.inboxDirectKeys);
-  const { setInboxViewMode, setInboxPool, setInboxState, selectAllVisible, invertVisibleSelection, clearSelection, clearInboxScope, loadInbox } = useHubStore.getState();
+  const watchRoot = useEcFolderWatchStore(s => s.root);
+  const { setInboxViewMode, setInboxPool, setInboxState, selectAllVisible, invertVisibleSelection, clearSelection, applyScope, clearInboxScope, loadInbox } = useHubStore.getState();
   const ec = pool === "ec";
+  const effectiveRootId = rootId ?? watchRoot?.id ?? null;
+  const effectiveRootName = (watchRoot?.path || rootPath).split(/[\\/]/).filter(Boolean).pop() || "整个总文件夹";
+  const effectiveVersion = watchRoot && watchRoot.id === effectiveRootId ? watchRoot.version : rootVersion;
   const hasScopedFilter = ec && (Boolean(inboxScopeKey) || hasExplicitMultiScope({ scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys }));
-  const scopedLabel = hasScopedFilter
-    ? formatScopeLabel({ scopeKey: inboxScopeKey, scopeName: "", scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys })
-    : "";
-  const scopedTitle = hasScopedFilter
-    ? `当前限定范围：\n${formatScopeDetailList({ scopeKey: inboxScopeKey, scopeName: "", scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys }).join("\n")}`
-    : "";
+  const currentScopeTarget = useMemo(() => {
+    if (effectiveRootId == null) return null;
+    const selection =
+      (inboxScopeKeys?.length ?? 0) > 0 || (inboxDirectKeys?.length ?? 0) > 0
+        ? { scopeKeys: inboxScopeKeys ?? [], directKeys: inboxDirectKeys ?? [] }
+        : inboxScopeKey
+          ? { scopeKeys: [inboxScopeKey], directKeys: [] }
+          : { scopeKeys: [""], directKeys: [] };
+    return buildCustomOverviewTarget({ rootId: effectiveRootId, version: effectiveVersion }, selection, effectiveRootName);
+  }, [effectiveRootId, effectiveVersion, effectiveRootName, inboxScopeKey, inboxScopeKeys, inboxDirectKeys]);
   const search = useRef<HTMLInputElement>(null);
   const placeholder = ec ? HUB_COPY.inbox.searchPlaceholder : t.xrdSearch;
   const actions = <>
@@ -65,13 +78,16 @@ export function InboxToolbar({ navigation, query, changeQuery, ...overview }: Pr
           linked: `${HUB_COPY.inbox.states.linked} ${(ec ? counts?.ecLinked : counts?.xrdLinked) ?? 0}`,
         }} change={setInboxState}/>
       </CapsuleIsland>
-      {hasScopedFilter && (
-        <CapsuleIsland size="sm" className="hub-pill gap-1 pl-2.5 pr-1 text-[11px]" data-hub-scope-chip="true" title={scopedTitle}>
-          <Folder size={12} className="shrink-0 text-[var(--accent)]" />
-          <span className="max-w-[180px] truncate">限定范围：{scopedLabel}</span>
-          <CapsuleButton circle className="h-5 w-5" title="清除目录范围限定，查看整个总文件夹" aria-label="清除限定范围" onClick={() => clearInboxScope()}>
-            <X size={11} />
-          </CapsuleButton>
+      {ec && currentScopeTarget && (
+        <CapsuleIsland size="sm" className="hub-pill p-0.5">
+          <ScopePickerPopover
+            variant="capsule"
+            target={currentScopeTarget}
+            rootName={effectiveRootName}
+            tooltipPrefix="当前共享文件夹范围"
+            onApply={(next) => applyScope(next, { persist: true, reloadInbox: true })}
+            onClear={hasScopedFilter ? clearInboxScope : undefined}
+          />
         </CapsuleIsland>
       )}
     </div>

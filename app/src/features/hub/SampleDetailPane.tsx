@@ -5,6 +5,12 @@ import { useSelectionStore, useUiStore } from "../../stores";
 import type { HubEcLink, HubEcRole, HubSample, HubXrdLink, HubXrdRole } from "../../types/hub";
 import { useEcFolderWatchStore } from "../echem/folderWatch";
 import { jumpToEcFile, jumpToXrdDataset } from "../echem/open";
+import { ScopePickerPopover } from "../echem/overview/ScopePickerPopover";
+import {
+  buildCustomOverviewTarget,
+  hasExplicitMultiScope,
+  matchesScopeFilter,
+} from "../echem/overview/scopeTree";
 import { useOverviewStore } from "../echem/overview/store";
 import { effectiveEcRole, HUB_COPY, hubText as t } from "./copy";
 import { CopyPath } from "./inbox/ClusterDetailDrawer";
@@ -16,8 +22,15 @@ type Link = HubXrdLink | HubEcLink;
 type GroupKey = "xrd" | Exclude<HubEcRole, "auto">;
 const groups: GroupKey[] = ["xrd", "cycling", "rate_test", "gitt", "activation", "cv", "eis", "other"];
 
+function folderOfRelPath(relPath: string | null | undefined): string {
+  const norm = String(relPath ?? "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const idx = norm.lastIndexOf("/");
+  return idx >= 0 ? norm.slice(0, idx) : "";
+}
+
 function overview(sample: HubSample) {
   const root = useEcFolderWatchStore.getState().root;
+  const hub = useHubStore.getState();
   const selection = useSelectionStore.getState();
   const store = useOverviewStore.getState();
   store.setTab("cex");
@@ -26,10 +39,23 @@ function overview(sample: HubSample) {
   store.setHubSampleFilter(sample.id);
   selection.setWorkspaceReturnContext({ fromWorkspace: "hub", sampleId: sample.id, label: t.archive(sample.name) });
   useUiStore.getState().setLibraryView("cex");
-  selection.selectOverview(root ? { rootId: root.id, scopeKey: "", scopeName: root.path.split(/[\\/]/).pop() || root.path, version: root.version } : null);
+  if (!root) {
+    selection.selectOverview(null);
+    return;
+  }
+  const rootName = root.path.split(/[\\/]/).pop() || root.path;
+  const curSelection =
+    (hub.inboxScopeKeys?.length ?? 0) > 0 || (hub.inboxDirectKeys?.length ?? 0) > 0
+      ? { scopeKeys: hub.inboxScopeKeys ?? [], directKeys: hub.inboxDirectKeys ?? [] }
+      : hub.inboxScopeKey
+        ? { scopeKeys: [hub.inboxScopeKey], directKeys: [] }
+        : { scopeKeys: [""], directKeys: [] };
+  selection.selectOverview(
+    buildCustomOverviewTarget({ rootId: root.id, version: root.version }, curSelection, rootName),
+  );
 }
 
-function RecordRow({ link, sample }: { link: Link; sample: HubSample }) {
+function RecordRow({ link, sample, outOfScope = false }: { link: Link; sample: HubSample; outOfScope?: boolean }) {
   const { updateXrdLink, updateEcLink } = useHubStore.getState();
   const { unlink } = useArchiveUndo();
   const origin = { sampleId: sample.id, sampleName: sample.name };
@@ -51,6 +77,14 @@ function RecordRow({ link, sample }: { link: Link; sample: HubSample }) {
       onClick={() => xrd ? jumpToXrdDataset(link.datasetId, origin) : void jumpToEcFile({ ...origin, path: link.currentPath, kind: link.kind,
         role: effectiveEcRole(link.role, link.summary?.programType, link.kind) })}>
       <span className="flex-1 truncate">{title}</span>
+      {outOfScope && (
+        <span
+          className="shrink-0 rounded bg-[var(--bg-sidebar)] px-1.5 py-0 text-[10px] text-[var(--text-tertiary)]"
+          title="该文件不在当前筛选的文件夹范围内（已归档记录仍完整保留）"
+        >
+          范围外
+        </span>
+      )}
       {!xrd && !link.online && <span title={HUB_COPY.ec.offline}><CloudOff className="hub-warn" size={14}/></span>}
       {!xrd && link.summary?.healthFlag && link.summary.healthFlag !== "ok" && <small className="hub-warn">{HUB_COPY.ec.health[link.summary.healthFlag]}</small>}
       <span className="hub-muted max-w-[44%] truncate text-[11px]">{details}</span>
@@ -78,7 +112,33 @@ function Archive({ sample }: { sample: HubSample }) {
   const refs = useHubStore(s => s.refs);
   const xrd = useHubStore(s => s.xrdLinks);
   const ec = useHubStore(s => s.ecLinks);
+  const rootId = useHubStore(s => s.rootId);
+  const inboxScopeKey = useHubStore(s => s.inboxScopeKey);
+  const inboxScopeKeys = useHubStore(s => s.inboxScopeKeys);
+  const inboxDirectKeys = useHubStore(s => s.inboxDirectKeys);
   const openInbox = useHubStore(s => s.openInbox);
+  const applyScope = useHubStore(s => s.applyScope);
+  const clearInboxScope = useHubStore(s => s.clearInboxScope);
+  const watchRoot = useEcFolderWatchStore(s => s.root);
+  const effectiveRootId = rootId ?? watchRoot?.id ?? null;
+  const effectiveRootName = watchRoot?.path ? (watchRoot.path.split(/[\\/]/).pop() || watchRoot.path) : "整个总文件夹";
+  const effectiveVersion = watchRoot && watchRoot.id === effectiveRootId ? watchRoot.version : 1;
+  const hasScopedFilter = Boolean(inboxScopeKey) || hasExplicitMultiScope({ scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys });
+  const scopeFilter = useMemo(() => ({
+    scopeKey: inboxScopeKey,
+    scopeKeys: inboxScopeKeys,
+    directKeys: inboxDirectKeys,
+  }), [inboxScopeKey, inboxScopeKeys, inboxDirectKeys]);
+  const currentScopeTarget = useMemo(() => {
+    if (effectiveRootId == null) return null;
+    const sel =
+      (inboxScopeKeys?.length ?? 0) > 0 || (inboxDirectKeys?.length ?? 0) > 0
+        ? { scopeKeys: inboxScopeKeys ?? [], directKeys: inboxDirectKeys ?? [] }
+        : inboxScopeKey
+          ? { scopeKeys: [inboxScopeKey], directKeys: [] }
+          : { scopeKeys: [""], directKeys: [] };
+    return buildCustomOverviewTarget({ rootId: effectiveRootId, version: effectiveVersion }, sel, effectiveRootName);
+  }, [effectiveRootId, effectiveVersion, effectiveRootName, inboxScopeKey, inboxScopeKeys, inboxDirectKeys]);
   const scheme = schemes.find(sc => sc.id === sample.schemeId);
   const [edit, setEdit] = useState(false);
   const [long, setLong] = useState(false);
@@ -121,6 +181,22 @@ function Archive({ sample }: { sample: HubSample }) {
         setCollapsed(prev => ({ ...prev, [key]: false }));
         requestAnimationFrame(() => sections.current.get(key)?.scrollIntoView({ block: "start" }));
       }}>{label} {items.length}</button>)}
+      {currentScopeTarget && (
+        <div className="ml-auto flex shrink-0 items-center gap-1.5" data-hub-archive-scope="true">
+          <span className="hidden text-[11px] text-[var(--text-tertiary)] sm:inline" title="仅过滤收件箱与待归类计数；已归档样品与 XRD 关联始终完整保留">
+            文件夹范围
+          </span>
+          <ScopePickerPopover
+            compact
+            align="end"
+            target={currentScopeTarget}
+            rootName={effectiveRootName}
+            tooltipPrefix="当前共享文件夹范围（档案完整保留）"
+            onApply={(next) => applyScope(next, { persist: true })}
+            onClear={hasScopedFilter ? clearInboxScope : undefined}
+          />
+        </div>
+      )}
     </nav>
     {list.map(({key, items, label}) => <section className="mb-3 scroll-mt-11" key={key} ref={el => {
       if (el) sections.current.set(key, el); else sections.current.delete(key);
@@ -133,7 +209,14 @@ function Archive({ sample }: { sample: HubSample }) {
       </div>
       {!collapsed[key] && <>
         {!items.length && <p className="hub-muted p-2">{HUB_COPY.xrd.empty}</p>}
-        {(showAll[key] ? items : items.slice(0,4)).map(link => <RecordRow key={"id" in link ? link.id : link.digest} link={link} sample={sample}/>)}
+        {(showAll[key] ? items : items.slice(0,4)).map(link => {
+          const isOut =
+            hasScopedFilter
+            && !("datasetId" in link)
+            && link.online
+            && !matchesScopeFilter(folderOfRelPath(link.currentRelPath || link.lastRelPath), scopeFilter);
+          return <RecordRow key={"id" in link ? link.id : link.digest} link={link} sample={sample} outOfScope={isOut}/>;
+        })}
         {items.length > 4 && <button className="hub-action hub-muted mt-1" onClick={() => setShowAll({ ...showAll, [key]: !showAll[key] })}>
           {showAll[key] ? t.less : t.all(items.length)}
         </button>}

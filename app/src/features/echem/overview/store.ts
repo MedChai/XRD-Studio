@@ -855,7 +855,7 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
         if (afterTarget && afterTarget.rootId === rootId) {
           void get().loadUnlinkedCount(afterTarget);
         }
-        // 刷新全局 Hub 时严格沿用 Hub 自身的范围，避免把总览的窄范围写进全局顶栏徽标
+        // 性能总览与总样品库共享同一份生效文件夹范围：按当前共享范围同步刷新顶栏徽标与收件箱
         void import("../../hub/store").then(({ useHubStore }) => {
           const hs = useHubStore.getState();
           const hubMulti = { scopeKeys: hs.inboxScopeKeys, directKeys: hs.inboxDirectKeys };

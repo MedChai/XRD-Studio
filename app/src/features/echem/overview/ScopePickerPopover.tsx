@@ -22,6 +22,7 @@ import {
   buildCustomOverviewTarget,
   buildScopeTree,
   computeCheckState,
+  encodeScopeKey,
   expandScopeToLeaves,
   filterScopeTree,
   formatScopeDetailList,
@@ -67,10 +68,22 @@ export function ScopePickerPopover({
   target,
   rootName,
   onApply,
+  onClear,
+  variant = "default",
+  compact = false,
+  align = "start",
+  tooltipPrefix = "当前文件夹范围",
+  triggerProps,
 }: {
   target: OverviewTarget;
   rootName?: string;
   onApply: (nextTarget: OverviewTarget) => void;
+  onClear?: () => void;
+  variant?: "default" | "capsule";
+  compact?: boolean;
+  align?: "start" | "center" | "end";
+  tooltipPrefix?: string;
+  triggerProps?: Record<string, string | undefined>;
 }) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -82,20 +95,25 @@ export function ScopePickerPopover({
   const [selectedLeaves, setSelectedLeaves] = useState<Set<string>>(() => new Set());
 
   const resolvedRootName = rootName || foldersResp?.rootName || "整个总文件夹";
-  const isCustom = hasExplicitMultiScope(target);
+  const isCustom = hasExplicitMultiScope(target) || Boolean(target.scopeKey);
+  const encodedScope = useMemo(() => encodeScopeKey(target), [target]);
   const triggerLabel = useMemo(() => {
     if (!target.scopeKey && !isCustom) return "整个总文件夹";
     return formatScopeLabel(target, "整个总文件夹");
   }, [target, isCustom]);
   const tooltipLines = useMemo(() => formatScopeDetailList(target), [target]);
 
+  const targetRef = useRef(target);
+  targetRef.current = target;
+
   useEffect(() => {
     if (!open) return;
     let alive = true;
+    const snap = targetRef.current;
     setLoading(true);
     setError("");
     setQuery("");
-    void ecOverviewFolders(target.rootId)
+    void ecOverviewFolders(snap.rootId)
       .then((res) => {
         if (!alive) return;
         if (!res.ok) {
@@ -106,9 +124,9 @@ export function ScopePickerPopover({
         const data = res.data;
         setFoldersResp(data);
         const initialLeaves = expandScopeToLeaves(data, {
-          scopeKey: target.scopeKey,
-          scopeKeys: target.scopeKeys,
-          directKeys: target.directKeys,
+          scopeKey: snap.scopeKey,
+          scopeKeys: snap.scopeKeys,
+          directKeys: snap.directKeys,
         });
         setSelectedLeaves(initialLeaves);
         // 默认展开第一层目录，便于一眼看到子批次
@@ -130,7 +148,7 @@ export function ScopePickerPopover({
     return () => {
       alive = false;
     };
-  }, [open, target.rootId, target.scopeKey, target.scopeKeys, target.directKeys, target.version]);
+  }, [open, target.rootId, encodedScope, target.version]);
 
   const tree = useMemo(
     () => (foldersResp ? buildScopeTree(foldersResp) : null),
@@ -303,28 +321,84 @@ export function ScopePickerPopover({
     );
   };
 
+  const triggerButton = (
+    <Popover.Trigger asChild>
+      <button
+        type="button"
+        data-overview-scope-trigger="true"
+        {...triggerProps}
+        title={`${tooltipPrefix}：\n${tooltipLines.join("\n")}\n点击可多选子文件夹（与性能总览 / 总样品库同步）`}
+        className={cn(
+          variant === "capsule"
+            ? "inline-flex h-full max-w-[200px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors hover:bg-[var(--hover)]"
+            : cn(
+                "inline-flex shrink-0 items-center gap-1.5 rounded-full border font-medium transition-colors",
+                compact ? "h-6 max-w-[200px] px-2 text-[11px]" : "h-7 max-w-[260px] px-2.5 text-[12px]",
+                isCustom
+                  ? "border-[color-mix(in_srgb,var(--accent)_42%,var(--divider))] bg-[color-mix(in_srgb,var(--accent)_10%,var(--bg-panel))] text-[var(--text-primary)]"
+                  : "border-[var(--divider)] bg-[var(--bg-panel)] text-[var(--text-primary)] hover:bg-[var(--hover)]",
+              ),
+          variant === "capsule" && isCustom && "text-[var(--accent)]",
+        )}
+      >
+        <Folder size={compact ? 11 : 13} className="shrink-0 text-[var(--accent)]" />
+        <span className="truncate">{triggerLabel}</span>
+        <ChevronDown size={compact ? 10 : 12} className="shrink-0 text-[var(--text-secondary)]" />
+      </button>
+    </Popover.Trigger>
+  );
+
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
-      <Popover.Trigger asChild>
-        <button
-          type="button"
-          data-overview-scope-trigger="true"
-          title={`当前统计范围：\n${tooltipLines.join("\n")}\n点击可多选子文件夹`}
+      {variant === "capsule" ? (
+        <div
           className={cn(
-            "inline-flex h-7 max-w-[260px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors",
-            isCustom
-              ? "border-[color-mix(in_srgb,var(--accent)_42%,var(--divider))] bg-[color-mix(in_srgb,var(--accent)_10%,var(--bg-panel))] text-[var(--text-primary)]"
-              : "border-[var(--divider)] bg-[var(--bg-panel)] text-[var(--text-primary)] hover:bg-[var(--hover)]",
+            "inline-flex h-full max-w-[236px] items-center gap-0.5 rounded-full",
+            isCustom && "bg-[color-mix(in_srgb,var(--accent)_10%,transparent)]",
           )}
+          data-hub-scope-chip={isCustom ? "true" : undefined}
         >
-          <Folder size={13} className="shrink-0 text-[var(--accent)]" />
-          <span className="truncate">{triggerLabel}</span>
-          <ChevronDown size={12} className="shrink-0 text-[var(--text-secondary)]" />
-        </button>
-      </Popover.Trigger>
+          {triggerButton}
+          {isCustom && onClear && (
+            <button
+              type="button"
+              aria-label="清除限定范围"
+              title="回到整个总文件夹（同步更新性能总览与总样品库）"
+              onClick={(e) => {
+                e.stopPropagation();
+                onClear();
+              }}
+              className="mr-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
+            >
+              <X size={11} />
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="inline-flex shrink-0 items-center gap-0.5">
+          {triggerButton}
+          {isCustom && onClear && (
+            <button
+              type="button"
+              aria-label="清除限定范围"
+              title="回到整个总文件夹（同步更新性能总览与总样品库）"
+              onClick={(e) => {
+                e.stopPropagation();
+                onClear();
+              }}
+              className={cn(
+                "inline-flex shrink-0 items-center justify-center rounded-full border border-[var(--divider)] bg-[var(--bg-panel)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text-primary)]",
+                compact ? "h-5 w-5" : "h-6 w-6",
+              )}
+            >
+              <X size={11} />
+            </button>
+          )}
+        </div>
+      )}
       <Popover.Portal>
         <Popover.Content
-          align="start"
+          align={align}
           sideOffset={6}
           collisionPadding={10}
           data-overview-scope-popover="true"

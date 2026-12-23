@@ -23,6 +23,7 @@ import {
 } from "./folderWatch";
 import { clearSavedCustomScope, readSavedCustomScope, saveCustomScope } from "./overview/scopeStorage";
 import { buildCustomOverviewTarget, pruneDeletedScopes } from "./overview/scopeTree";
+import { useHubStore } from "../hub/store";
 import { ecCommand } from "./open";
 import { lastEcCopyDir, lastEcDir, rememberEcCopyDir, rememberEcDir } from "./recent";
 import "./ecFolder.css";
@@ -447,26 +448,31 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                     cancelPrewarm();
                     if (menuEntry.key !== "") {
                       overviewOpenReqIdRef.current += 1;
-                      // 左侧栏右键具体子文件夹：临时单看该子目录，不破坏用户保存的多选记忆
-                      useSelectionStore.getState().selectOverview({
-                        rootId: root.id,
-                        scopeKey: menuEntry.key,
-                        scopeName: menuEntry.name,
-                        version: root.version,
-                        customScope: false,
-                      });
+                      // 左侧栏右键具体子文件夹：性能总览与总样品库共享同一份生效范围并持久化
+                      const rootName = root.path.split(/[\\/]/).pop() || root.path;
+                      const nextTarget = buildCustomOverviewTarget(
+                        { rootId: root.id, version: root.version },
+                        { scopeKeys: [menuEntry.key], directKeys: [] },
+                        rootName,
+                      );
+                      useSelectionStore.getState().selectOverview(nextTarget);
+                      useHubStore.getState().applyScope(nextTarget, { persist: true });
                       return;
                     }
                     const saved = readSavedCustomScope(root.id);
                     if (!saved) {
                       overviewOpenReqIdRef.current += 1;
-                      useSelectionStore.getState().selectOverview({
+                      const wholeTarget = {
                         rootId: root.id,
                         scopeKey: "",
                         scopeName: menuEntry.name,
                         version: root.version,
+                        scopeKeys: [""],
+                        directKeys: [],
                         customScope: false,
-                      });
+                      };
+                      useSelectionStore.getState().selectOverview(wholeTarget);
+                      useHubStore.getState().applyScope(wholeTarget, { persist: false });
                       return;
                     }
                     const targetRootId = root.id;
@@ -475,13 +481,17 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                       if (overviewOpenReqIdRef.current !== reqId) return;
                       if (rootRef.current?.id !== targetRootId) return;
                       if (!res.ok) {
-                        useSelectionStore.getState().selectOverview({
+                        const wholeTarget = {
                           rootId: targetRootId,
                           scopeKey: "",
                           scopeName: menuEntry.name,
                           version: root.version,
+                          scopeKeys: [""],
+                          directKeys: [],
                           customScope: false,
-                        });
+                        };
+                        useSelectionStore.getState().selectOverview(wholeTarget);
+                        useHubStore.getState().applyScope(wholeTarget, { persist: false });
                         return;
                       }
                       const pruned = pruneDeletedScopes(res.data, saved);
@@ -493,13 +503,13 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                           directKeys: pruned.directKeys,
                         });
                       }
-                      useSelectionStore.getState().selectOverview(
-                        buildCustomOverviewTarget(
-                          { rootId: targetRootId, version: res.data.version },
-                          { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys },
-                          menuEntry.name,
-                        ),
+                      const nextTarget = buildCustomOverviewTarget(
+                        { rootId: targetRootId, version: res.data.version },
+                        { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys },
+                        menuEntry.name,
                       );
+                      useSelectionStore.getState().selectOverview(nextTarget);
+                      useHubStore.getState().applyScope(nextTarget, { persist: false });
                     });
                   }}>
                     <Table2 size={14} /> {copy.overview}

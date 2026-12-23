@@ -291,6 +291,8 @@ interface SelectionState {
   selectCex: (sampleId?: number | null, cellId?: number | null) => void;
   selectChi: (sampleId?: number | null, chiId?: number | null) => void;
   selectOverview: (target?: OverviewTarget | null) => void;
+  /** 仅同步共享的文件夹范围目标，不切换当前工作区。 */
+  setOverviewTarget: (target: OverviewTarget | null) => void;
   toggleCurve: (key: string) => void;
   setSelectedPeak: (index: number | null) => void;
 }
@@ -371,6 +373,8 @@ export const useSelectionStore = create<SelectionState>((set) => ({
       cexActive: true, ecDocKind: "overview",
       overviewTarget: target === undefined ? s.overviewTarget : target,
     })),
+  setOverviewTarget: (overviewTarget) =>
+    set({ overviewTarget }),
   toggleCurve: (key) =>
     set((s) => {
       const cur = new Set(s.hiddenCurves ?? []);

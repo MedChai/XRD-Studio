@@ -1,4 +1,5 @@
 import type { HubInboxEcItem, HubInboxPool, HubInboxXrdItem, HubSample, HubScheme, HubBatchCreateResult } from "../../../types/hub";
+import { encodeScopeKey, hasExplicitMultiScope, matchesScopeFilter } from "../../echem/overview/scopeTree";
 import { HUB_COLOR_PALETTE, hubProgramLabel, hubText as t } from "../copy";
 import { visibleInboxItemKeys, type HubState } from "../store";
 
@@ -112,10 +113,23 @@ export function inboxPacks(s: HubState, xrdQuery = ""): Pack[] {
   }
   // Older payloads may return the entire root even for a scoped request.
   const normalize = (path: string) => path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
-  const scope = normalize(s.inboxScopeKey);
   const byKey = new Map(s.inbox.ecItems.map(i => [i.itemKey,i]));
-  if (scope && normalize(s.inbox.scopeKey ?? "") !== scope) {
-    for (const i of s.inbox.ecItems) if (!normalize(i.relativePath).startsWith(`${scope}/`)) visible.delete(i.itemKey);
+  const hasMultiScope = hasExplicitMultiScope({ scopeKeys: s.inboxScopeKeys, directKeys: s.inboxDirectKeys });
+  if (hasMultiScope) {
+    const reqEnc = encodeScopeKey({ scopeKey: s.inboxScopeKey, scopeKeys: s.inboxScopeKeys, directKeys: s.inboxDirectKeys });
+    const respEnc = encodeScopeKey({ scopeKey: s.inbox.scopeKey ?? "", scopeKeys: s.inbox.scopeKeys, directKeys: s.inbox.directKeys });
+    if (reqEnc !== respEnc) {
+      for (const i of s.inbox.ecItems) {
+        if (!matchesScopeFilter(i.folderPath, { scopeKey: s.inboxScopeKey, scopeKeys: s.inboxScopeKeys, directKeys: s.inboxDirectKeys })) {
+          visible.delete(i.itemKey);
+        }
+      }
+    }
+  } else {
+    const scope = normalize(s.inboxScopeKey);
+    if (scope && normalize(s.inbox.scopeKey ?? "") !== scope) {
+      for (const i of s.inbox.ecItems) if (!normalize(i.relativePath).startsWith(`${scope}/`)) visible.delete(i.itemKey);
+    }
   }
   const packs: Pack[] = [];
   for (const c of s.inbox.ecClusters) {

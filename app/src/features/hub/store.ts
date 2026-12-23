@@ -26,8 +26,18 @@ import {
   hubXrdUnlink,
   hubXrdUpdate,
 } from "../../services/hubApi";
-import { useEcFolderWatchStore } from "../echem/folderWatch";
-import { resolveTargetRequestScope } from "../echem/overview/scopeTree";
+import { ecOverviewFolders, useEcFolderWatchStore } from "../echem/folderWatch";
+import { clearSavedCustomScope, readSavedCustomScope, saveCustomScope } from "../echem/overview/scopeStorage";
+import {
+  buildCustomOverviewTarget,
+  encodeScopeKey,
+  hasExplicitMultiScope,
+  isWholeRootScope,
+  normalizeMultiScope,
+  pruneDeletedScopes,
+  resolveTargetRequestScope,
+} from "../echem/overview/scopeTree";
+import type { OverviewTarget } from "../echem/overview/model";
 import { useSelectionStore, useUiStore } from "../../stores";
 import type {
   HubBatchCreateGroupInput,
@@ -223,6 +233,19 @@ export interface HubState {
   syncAfterMutation: (opts?: { reloadInbox?: boolean }) => Promise<void>;
   refreshAfterXrdMutation: () => Promise<void>;
   setWatchRoot: (rootId: number | null, opts?: { reload?: boolean }) => void;
+  applyScope: (
+    target:
+      | OverviewTarget
+      | {
+          rootId: number | null;
+          scopeKey?: string;
+          scopeKeys?: string[];
+          directKeys?: string[];
+          scopeName?: string;
+          version?: number;
+        },
+    opts?: { persist?: boolean; reloadInbox?: boolean },
+  ) => void;
   clearInboxScope: () => void;
 
   // Navigation
@@ -352,6 +375,7 @@ let hubLoadReqId = 0;
 let inboxLoadReqId = 0;
 let unlinkedCountReqId = 0;
 let openInboxGen = 0;
+let scopeRestoreGen = 0;
 
 function isInvalidRootError(error: string | null | undefined): boolean {
   if (!error) return false;
@@ -364,6 +388,95 @@ function readFolderWatchRootId(): number | null {
   } catch {
     return null;
   }
+}
+
+function readWatchRootMeta(): { id: number; version: number; name: string } | null {
+  try {
+    const root = useEcFolderWatchStore.getState().root;
+    if (!root) return null;
+    const rawPath = root.path ?? "";
+    return {
+      id: root.id,
+      version: root.version ?? 1,
+      name: rawPath ? (rawPath.split(/[\\/]/).pop() || rawPath) : "整个总文件夹",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function syncSelectionOverviewTarget(target: OverviewTarget | null) {
+  try {
+    const sel = useSelectionStore.getState();
+    if (typeof sel.setOverviewTarget !== "function") return;
+    const cur = sel.overviewTarget;
+    if (cur === null && target === null) return;
+    if (
+      cur
+      && target
+      && cur.rootId === target.rootId
+      && encodeScopeKey(cur) === encodeScopeKey(target)
+      && cur.version === target.version
+      && cur.scopeName === target.scopeName
+    ) {
+      return;
+    }
+    sel.setOverviewTarget(target);
+  } catch {
+    /* headless unit test fallback */
+  }
+}
+
+function scopeFieldsFromSelection(selection: { scopeKeys?: string[]; directKeys?: string[] } | null): {
+  inboxScopeKey: string;
+  inboxScopeKeys?: string[];
+  inboxDirectKeys?: string[];
+} {
+  if (!selection) {
+    return { inboxScopeKey: "", inboxScopeKeys: undefined, inboxDirectKeys: undefined };
+  }
+  const norm = normalizeMultiScope(selection.scopeKeys, selection.directKeys);
+  if (isWholeRootScope(norm.scopeKeys, norm.directKeys)) {
+    return { inboxScopeKey: "", inboxScopeKeys: undefined, inboxDirectKeys: undefined };
+  }
+  const fallbackKey =
+    norm.scopeKeys.length === 1 && norm.directKeys.length === 0 ? norm.scopeKeys[0] : "";
+  return {
+    inboxScopeKey: fallbackKey,
+    inboxScopeKeys: norm.scopeKeys,
+    inboxDirectKeys: norm.directKeys,
+  };
+}
+
+function buildCanonicalScopeTarget(
+  rootId: number,
+  selection: { scopeKeys?: string[]; directKeys?: string[] },
+  opts?: { version?: number; rootName?: string },
+): OverviewTarget {
+  const watchMeta = readWatchRootMeta();
+  const version = opts?.version ?? (watchMeta?.id === rootId ? watchMeta.version : 1);
+  const rootName = opts?.rootName || (watchMeta?.id === rootId ? watchMeta.name : "整个总文件夹");
+  const norm = normalizeMultiScope(selection.scopeKeys, selection.directKeys);
+  return buildCustomOverviewTarget({ rootId, version }, norm, rootName);
+}
+
+function selectionFromScopeInput(input: {
+  scopeKey?: string;
+  scopeKeys?: string[];
+  directKeys?: string[];
+}): { scopeKeys: string[]; directKeys: string[] } {
+  const resolved = resolveTargetRequestScope({
+    scopeKey: input.scopeKey ?? "",
+    scopeKeys: input.scopeKeys,
+    directKeys: input.directKeys,
+  });
+  if (resolved.scopeKeys || resolved.directKeys) {
+    return normalizeMultiScope(resolved.scopeKeys, resolved.directKeys);
+  }
+  if (resolved.scopeKey) {
+    return normalizeMultiScope([resolved.scopeKey], []);
+  }
+  return { scopeKeys: [""], directKeys: [] };
 }
 
 function notify(kind: "success" | "error", text: string) {
@@ -539,6 +652,72 @@ export const useHubStore = create<HubState>((set, get) => {
 
   const currentRoot = () => get().rootId ?? readFolderWatchRootId();
 
+  function restoreSavedIfFirstRoot(
+    resolvedRootId: number | null,
+    prevRootId: number | null,
+    lostRoot: boolean,
+  ): { scopeKeys: string[]; directKeys: string[] } | null {
+    if (lostRoot || prevRootId != null || resolvedRootId == null) return null;
+    const cur = get();
+    const hadScopeAlready =
+      Boolean(cur.inboxScopeKey)
+      || hasExplicitMultiScope({ scopeKeys: cur.inboxScopeKeys, directKeys: cur.inboxDirectKeys });
+    if (hadScopeAlready) return null;
+    return readSavedCustomScope(resolvedRootId);
+  }
+
+  function verifyAndPruneSavedScope(
+    rootId: number,
+    saved: { scopeKeys: string[]; directKeys: string[] },
+    gen: number,
+  ) {
+    if (typeof ecOverviewFolders !== "function") return;
+    void ecOverviewFolders(rootId)
+      .then((res) => {
+        if (gen !== scopeRestoreGen) return;
+        if (get().rootId !== rootId) return;
+        if (!res.ok) return;
+        const pruned = pruneDeletedScopes(res.data, saved);
+        if (pruned.fellBackToRoot) {
+          clearSavedCustomScope(rootId);
+        } else if (pruned.prunedCount > 0) {
+          saveCustomScope(rootId, { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys });
+        }
+        const rootName = res.data.rootName || readWatchRootMeta()?.name || "整个总文件夹";
+        const nextTarget = buildCustomOverviewTarget(
+          { rootId, version: res.data.version },
+          { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys },
+          rootName,
+        );
+        syncSelectionOverviewTarget(nextTarget);
+        const nextFields = scopeFieldsFromSelection(
+          pruned.fellBackToRoot ? null : { scopeKeys: pruned.scopeKeys, directKeys: pruned.directKeys },
+        );
+        const cur = get();
+        const curEnc = encodeScopeKey({
+          scopeKey: cur.inboxScopeKey,
+          scopeKeys: cur.inboxScopeKeys,
+          directKeys: cur.inboxDirectKeys,
+        });
+        const nextEnc = encodeScopeKey({
+          scopeKey: nextFields.inboxScopeKey,
+          scopeKeys: nextFields.inboxScopeKeys,
+          directKeys: nextFields.inboxDirectKeys,
+        });
+        if (curEnc !== nextEnc) {
+          set({ ...nextFields, ...resetSelection() });
+          const multi = { scopeKeys: nextFields.inboxScopeKeys, directKeys: nextFields.inboxDirectKeys };
+          void get().refreshUnlinkedCount(rootId, nextFields.inboxScopeKey, multi);
+          if (get().viewTab === "inbox" || get().inbox != null) {
+            void get().loadInbox(rootId, nextFields.inboxScopeKey, multi);
+          }
+        }
+      })
+      .catch(() => {
+        /* ignore background folder check failure */
+      });
+  }
+
   return {
   rootId: null,
   rootKey: "",
@@ -625,13 +804,17 @@ export const useHubStore = create<HubState>((set, get) => {
       return;
     }
     const data = res.data;
+    const prevRootId = get().rootId;
     const resolvedRootId = data.rootId ?? null;
     const lostRoot = rootId != null && resolvedRootId == null;
     if (lostRoot) {
       inboxLoadReqId++;
       unlinkedCountReqId++;
       openInboxGen++;
+      scopeRestoreGen++;
     }
+    const restoredSaved = restoreSavedIfFirstRoot(resolvedRootId, prevRootId, lostRoot);
+    const restoredFields = restoredSaved ? scopeFieldsFromSelection(restoredSaved) : null;
     const prevScheme = get().selectedSchemeId;
     const prevSample = get().selectedSampleId;
     const schemeStillThere = prevScheme != null && data.schemes.some((s) => s.id === prevScheme);
@@ -660,7 +843,9 @@ export const useHubStore = create<HubState>((set, get) => {
             expandedClusterKeys: [],
             unlinkedCount: DEFAULT_UNLINKED,
           }
-        : {}),
+        : restoredFields
+          ? restoredFields
+          : {}),
       schemes: data.schemes,
       samples: data.samples,
       refs: data.refs,
@@ -677,6 +862,12 @@ export const useHubStore = create<HubState>((set, get) => {
       loading: false,
       error: null,
     });
+    if (restoredSaved && resolvedRootId != null) {
+      syncSelectionOverviewTarget(buildCanonicalScopeTarget(resolvedRootId, restoredSaved));
+      verifyAndPruneSavedScope(resolvedRootId, restoredSaved, ++scopeRestoreGen);
+    } else if (lostRoot) {
+      syncSelectionOverviewTarget(null);
+    }
     if (reqId !== hubLoadReqId) return;
     await get().refreshUnlinkedCount(
       resolvedRootId,
@@ -729,6 +920,24 @@ export const useHubStore = create<HubState>((set, get) => {
     const inbox = res.data;
     const resolvedRootId = inbox.rootId ?? null;
     const lostRoot = rootId != null && resolvedRootId == null;
+    const restoredSaved = restoreSavedIfFirstRoot(resolvedRootId, get().rootId, lostRoot);
+    if (restoredSaved && resolvedRootId != null) {
+      const restoredFields = scopeFieldsFromSelection(restoredSaved);
+      const reqEnc = encodeScopeKey(reqScope);
+      const nextEnc = encodeScopeKey({
+        scopeKey: restoredFields.inboxScopeKey,
+        scopeKeys: restoredFields.inboxScopeKeys,
+        directKeys: restoredFields.inboxDirectKeys,
+      });
+      set({ rootId: resolvedRootId, ...restoredFields });
+      syncSelectionOverviewTarget(buildCanonicalScopeTarget(resolvedRootId, restoredSaved));
+      verifyAndPruneSavedScope(resolvedRootId, restoredSaved, ++scopeRestoreGen);
+      if (reqEnc !== nextEnc) {
+        const multi = { scopeKeys: restoredFields.inboxScopeKeys, directKeys: restoredFields.inboxDirectKeys };
+        void get().loadInbox(resolvedRootId, restoredFields.inboxScopeKey, multi);
+        return;
+      }
+    }
     const visible = new Set(visibleInboxItemKeys({ ...get(), inbox }));
     const { focusedClusterKey, focusedItemKey, drawerClusterKey } = get();
     const hasCluster = (key: string | null) => inbox.ecClusters.some((c) =>
@@ -759,6 +968,10 @@ export const useHubStore = create<HubState>((set, get) => {
         ignoredEcCount: inbox.counts.ecIgnored,
       },
     });
+    if (lostRoot) {
+      scopeRestoreGen++;
+      syncSelectionOverviewTarget(null);
+    }
     get().reconcileSelection([...visible]);
   },
 
@@ -800,6 +1013,27 @@ export const useHubStore = create<HubState>((set, get) => {
     }
     const nextRootId = res.data.rootId ?? null;
     const lostRoot = rootId != null && nextRootId == null;
+    const restoredSaved = restoreSavedIfFirstRoot(nextRootId, get().rootId, lostRoot);
+    if (restoredSaved && nextRootId != null) {
+      const restoredFields = scopeFieldsFromSelection(restoredSaved);
+      const reqEnc = encodeScopeKey(reqScope);
+      const nextEnc = encodeScopeKey({
+        scopeKey: restoredFields.inboxScopeKey,
+        scopeKeys: restoredFields.inboxScopeKeys,
+        directKeys: restoredFields.inboxDirectKeys,
+      });
+      set({ rootId: nextRootId, ...restoredFields });
+      syncSelectionOverviewTarget(buildCanonicalScopeTarget(nextRootId, restoredSaved));
+      verifyAndPruneSavedScope(nextRootId, restoredSaved, ++scopeRestoreGen);
+      if (reqEnc !== nextEnc) {
+        const multi = { scopeKeys: restoredFields.inboxScopeKeys, directKeys: restoredFields.inboxDirectKeys };
+        void get().refreshUnlinkedCount(nextRootId, restoredFields.inboxScopeKey, multi);
+        if (get().viewTab === "inbox" || get().inbox != null) {
+          void get().loadInbox(nextRootId, restoredFields.inboxScopeKey, multi);
+        }
+        return;
+      }
+    }
     set({
       ...(lostRoot
         ? {
@@ -818,6 +1052,10 @@ export const useHubStore = create<HubState>((set, get) => {
           : {}),
       unlinkedCount: res.data,
     });
+    if (lostRoot) {
+      scopeRestoreGen++;
+      syncSelectionOverviewTarget(null);
+    }
   },
 
   syncAfterMutation: async (opts) => {
@@ -853,12 +1091,13 @@ export const useHubStore = create<HubState>((set, get) => {
       inboxLoadReqId++;
       unlinkedCountReqId++;
       openInboxGen++;
+      const restoreGen = ++scopeRestoreGen;
+      const saved = nextRootId != null ? readSavedCustomScope(nextRootId) : null;
+      const restoredFields = scopeFieldsFromSelection(saved);
       set({
         rootId: nextRootId,
         rootKey: "",
-        inboxScopeKey: "",
-        inboxScopeKeys: undefined,
-        inboxDirectKeys: undefined,
+        ...restoredFields,
         inbox: null,
         loading: false,
         inboxLoading: false,
@@ -866,12 +1105,18 @@ export const useHubStore = create<HubState>((set, get) => {
         expandedClusterKeys: [],
         unlinkedCount: DEFAULT_UNLINKED,
       });
+      if (nextRootId != null && saved) {
+        syncSelectionOverviewTarget(buildCanonicalScopeTarget(nextRootId, saved));
+        if (opts?.reload !== false) {
+          verifyAndPruneSavedScope(nextRootId, saved, restoreGen);
+        }
+      } else {
+        syncSelectionOverviewTarget(null);
+      }
     }
     if (opts?.reload || changed) {
-      const scope = changed ? "" : get().inboxScopeKey;
-      const multi = changed
-        ? { scopeKeys: undefined, directKeys: undefined }
-        : { scopeKeys: get().inboxScopeKeys, directKeys: get().inboxDirectKeys };
+      const scope = get().inboxScopeKey;
+      const multi = { scopeKeys: get().inboxScopeKeys, directKeys: get().inboxDirectKeys };
       void get().loadHub(nextRootId);
       if (hadInboxVisible) {
         void get().loadInbox(nextRootId, scope, multi);
@@ -879,10 +1124,67 @@ export const useHubStore = create<HubState>((set, get) => {
     }
   },
 
+  applyScope: (target, opts) => {
+    const prev = get();
+    const targetRootId = target.rootId !== undefined ? target.rootId : (prev.rootId ?? readFolderWatchRootId());
+    if (targetRootId == null) return;
+    const norm = selectionFromScopeInput(target);
+    const whole = isWholeRootScope(norm.scopeKeys, norm.directKeys);
+    const fields = scopeFieldsFromSelection(whole ? null : norm);
+    const shouldPersist = opts?.persist !== false;
+    if (shouldPersist) {
+      if (whole) clearSavedCustomScope(targetRootId);
+      else saveCustomScope(targetRootId, norm);
+    }
+    openInboxGen++;
+    scopeRestoreGen++;
+    inboxLoadReqId++;
+    unlinkedCountReqId++;
+    const curEnc = encodeScopeKey({
+      scopeKey: prev.inboxScopeKey,
+      scopeKeys: prev.inboxScopeKeys,
+      directKeys: prev.inboxDirectKeys,
+    });
+    const nextEnc = encodeScopeKey({
+      scopeKey: fields.inboxScopeKey,
+      scopeKeys: fields.inboxScopeKeys,
+      directKeys: fields.inboxDirectKeys,
+    });
+    const rootChanged = prev.rootId !== targetRootId;
+    const scopeChanged = rootChanged || curEnc !== nextEnc;
+
+    set({
+      rootId: targetRootId,
+      ...fields,
+      ...(scopeChanged ? resetSelection() : {}),
+      ...(rootChanged ? { rootKey: "", inbox: null, expandedClusterKeys: [] } : {}),
+    });
+
+    const canonical = buildCanonicalScopeTarget(targetRootId, norm, {
+      version: target.version,
+    });
+    syncSelectionOverviewTarget(canonical);
+
+    const multi = { scopeKeys: fields.inboxScopeKeys, directKeys: fields.inboxDirectKeys };
+    void get().refreshUnlinkedCount(targetRootId, fields.inboxScopeKey, multi);
+    if (opts?.reloadInbox === true || (opts?.reloadInbox !== false && (prev.viewTab === "inbox" || prev.inbox != null))) {
+      void get().loadInbox(targetRootId, fields.inboxScopeKey, multi);
+    }
+  },
+
   clearInboxScope: () => {
     openInboxGen++;
-    set({ inboxScopeKey: "", inboxScopeKeys: undefined, inboxDirectKeys: undefined, ...resetSelection() });
+    scopeRestoreGen++;
+    inboxLoadReqId++;
+    unlinkedCountReqId++;
     const effectiveRootId = get().rootId ?? readFolderWatchRootId();
+    if (effectiveRootId != null) {
+      clearSavedCustomScope(effectiveRootId);
+      syncSelectionOverviewTarget(
+        buildCanonicalScopeTarget(effectiveRootId, { scopeKeys: [""], directKeys: [] }),
+      );
+    }
+    set({ inboxScopeKey: "", inboxScopeKeys: undefined, inboxDirectKeys: undefined, ...resetSelection() });
     void get().loadInbox(effectiveRootId, "", { scopeKeys: undefined, directKeys: undefined });
     void get().refreshUnlinkedCount(effectiveRootId, "", { scopeKeys: undefined, directKeys: undefined });
   },
@@ -906,12 +1208,43 @@ export const useHubStore = create<HubState>((set, get) => {
       explicitRoot !== undefined ? explicitRoot : (prevRootId ?? readFolderWatchRootId());
     const rootChanged = prevRootId !== nextRootId;
     const hasExplicitScope = opts?.scopeKey !== undefined || opts?.scopeKeys !== undefined || opts?.directKeys !== undefined;
-    const nextScopeKey =
-      opts?.scopeKey !== undefined ? opts.scopeKey : (hasExplicitScope || rootChanged ? "" : get().inboxScopeKey);
-    const nextScopeKeys =
-      hasExplicitScope ? opts?.scopeKeys : (rootChanged ? undefined : get().inboxScopeKeys);
-    const nextDirectKeys =
-      hasExplicitScope ? opts?.directKeys : (rootChanged ? undefined : get().inboxDirectKeys);
+
+    let nextScopeKey: string;
+    let nextScopeKeys: string[] | undefined;
+    let nextDirectKeys: string[] | undefined;
+    if (hasExplicitScope) {
+      const norm = selectionFromScopeInput({
+        scopeKey: opts?.scopeKey,
+        scopeKeys: opts?.scopeKeys,
+        directKeys: opts?.directKeys,
+      });
+      const whole = isWholeRootScope(norm.scopeKeys, norm.directKeys);
+      const fields = scopeFieldsFromSelection(whole ? null : norm);
+      nextScopeKey = fields.inboxScopeKey;
+      nextScopeKeys = fields.inboxScopeKeys;
+      nextDirectKeys = fields.inboxDirectKeys;
+      if (nextRootId != null) {
+        scopeRestoreGen++;
+        if (whole) clearSavedCustomScope(nextRootId);
+        else saveCustomScope(nextRootId, norm);
+        syncSelectionOverviewTarget(buildCanonicalScopeTarget(nextRootId, norm));
+      }
+    } else if (rootChanged) {
+      const saved = nextRootId != null ? readSavedCustomScope(nextRootId) : null;
+      const fields = scopeFieldsFromSelection(saved);
+      nextScopeKey = fields.inboxScopeKey;
+      nextScopeKeys = fields.inboxScopeKeys;
+      nextDirectKeys = fields.inboxDirectKeys;
+      if (nextRootId != null && saved) {
+        syncSelectionOverviewTarget(buildCanonicalScopeTarget(nextRootId, saved));
+        verifyAndPruneSavedScope(nextRootId, saved, ++scopeRestoreGen);
+      }
+    } else {
+      nextScopeKey = get().inboxScopeKey;
+      nextScopeKeys = get().inboxScopeKeys;
+      nextDirectKeys = get().inboxDirectKeys;
+    }
+
     if (rootChanged) {
       hubLoadReqId++;
       inboxLoadReqId++;
