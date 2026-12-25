@@ -537,11 +537,11 @@ test("Item 22 B2: annotateCells refreshes Hub with Hub's own scope and uses late
   assert.equal(metaCalls.length, 1);
   assert.equal(metaCalls[0].scopeKey, "other-b");
 
-  // Hub refresh used Hub's own scope, NOT overview's narrow-a
+  // Hub refresh used Hub's own scope via loadInbox (skipping redundant refreshUnlinkedCount when inbox is open/loaded).
   const unlinkedCall = hubCalls.find((c) => c[0] === "unlinked");
   const inboxCall = hubCalls.find((c) => c[0] === "inbox");
-  assert.deepEqual(unlinkedCall, ["unlinked", 1, "hub-own-scope", { scopeKeys: ["hub-sub-a"], directKeys: ["hub-dir-b"] }]);
-  assert.deepEqual(inboxCall, ["inbox", 1, "hub-own-scope", { scopeKeys: ["hub-sub-a"], directKeys: ["hub-dir-b"] }]);
+  assert.equal(unlinkedCall, undefined);
+  assert.deepEqual(inboxCall, ["inbox", 1, "hub-own-scope", { scopeKeys: ["hub-sub-a"], directKeys: ["hub-dir-b"] }, { silent: true }]);
 });
 
 test("Item 22 B3: ReplicateTable forwards scopeKeys and directKeys on both jumpToHubInbox calls", () => {

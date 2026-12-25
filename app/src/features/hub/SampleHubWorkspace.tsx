@@ -18,7 +18,13 @@ function HubNavigation() {
   const pending = useHubStore(s => s.unlinkedCount);
   const origin = useSelectionStore(s => s.workspaceReturnContext);
   const setViewTab = useHubStore(s => s.setViewTab);
-  const total = pending.totalPendingEcCount + pending.pendingXrdCount;
+  const validEc = pending.validPendingEcCount ?? pending.totalPendingEcCount ?? 0;
+  const totalEc = pending.totalPendingEcCount ?? validEc;
+  const pendingXrd = pending.pendingXrdCount ?? 0;
+  const badgeCount = validEc + pendingXrd;
+  const inboxTitle = totalEc > validEc
+    ? `待归类有效主版 ${validEc} 份 · XRD ${pendingXrd} 条（含异常/旧版共 ${totalEc} 份电化学文件）`
+    : `待归类：电化学 ${validEc} 份 · XRD ${pendingXrd} 条`;
   return <CapsuleIsland size="sm" className="hub-pill hub-nav">
     {origin && origin.fromWorkspace !== "hub" && <CapsuleButton title={`${t.back(origin.label)} (Alt+←)`}
       aria-label={t.back(origin.label)} onClick={returnFromWorkspace}>
@@ -26,8 +32,9 @@ function HubNavigation() {
     </CapsuleButton>}
     <CapsuleSegment>
       {(["archive", "overview", "inbox"] as const).map(value => <CapsuleButton key={value} active={tab === value}
+        title={value === "inbox" ? inboxTitle : undefined}
         onClick={() => { if (tab !== value) setViewTab(value); }}>
-        {HUB_COPY.tabs[value]}{value === "inbox" && tab !== "inbox" && total > 0 && <span className="hub-count">{total}</span>}
+        {HUB_COPY.tabs[value]}{value === "inbox" && tab !== "inbox" && badgeCount > 0 && <span className="hub-count tabular">{badgeCount}</span>}
       </CapsuleButton>)}
     </CapsuleSegment>
   </CapsuleIsland>;

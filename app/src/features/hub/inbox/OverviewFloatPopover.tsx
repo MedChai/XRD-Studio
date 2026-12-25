@@ -24,9 +24,10 @@ export interface OverviewProps {
   test: TestType;
   onTest: (value: TestType) => void;
   busy: boolean;
+  onlyNew?: boolean;
 }
 
-export function OverviewFloatPopover({ packs, visible, category, onCategory, test, onTest, busy }: OverviewProps) {
+export function OverviewFloatPopover({ packs, visible, category, onCategory, test, onTest, busy, onlyNew = false }: OverviewProps) {
   const inbox = useHubStore(s => s.inbox);
   const inboxScopeKey = useHubStore(s => s.inboxScopeKey);
   const inboxScopeKeys = useHubStore(s => s.inboxScopeKeys);
@@ -48,7 +49,7 @@ export function OverviewFloatPopover({ packs, visible, category, onCategory, tes
   const scopeTitle = hasScoped
     ? formatScopeDetailList({ scopeKey: inboxScopeKey, scopeName: "", scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys }).join("\n")
     : (inbox?.rootPath || "整个总文件夹");
-  const filtered = category !== "all" || test !== "all";
+  const filtered = category !== "all" || test !== "all" || onlyNew;
   return <CapsuleIsland size="sm" className="hub-pill hub-overview" data-filtered={filtered}>
     <Popover.Root>
       <Popover.Trigger className="hub-overview-trigger tabular" title={t.filters}>
@@ -68,7 +69,7 @@ export function OverviewFloatPopover({ packs, visible, category, onCategory, tes
         </div>
         {ec && pending ? <section>
           <div className="hub-line hub-muted mb-1 justify-between text-[11px]">
-            {search.trim() || test !== "all" ? t.inRange : t.pendingList}<span>{t.currentView} {t.count(visible.length)}</span>
+            {search.trim() || test !== "all" || onlyNew ? t.inRange : t.pendingList}<span>{onlyNew ? "仅看新加入 · " : ""}{t.currentView} {t.count(visible.length)}</span>
           </div>
           <PrescreenBanner {...{ ledger, category, onCategory, visible, busy }}/>
         </section> : <button className="hub-action justify-between" onClick={() => setInboxState("pending")}>{t.pendingAll} {waiting}</button>}

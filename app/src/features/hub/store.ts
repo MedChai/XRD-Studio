@@ -73,6 +73,14 @@ import type {
   HubXrdTag,
 } from "../../types/hub";
 import { HUB_COPY } from "./copy";
+import {
+  applyOptimisticEcLink,
+  applyOptimisticIgnore,
+  applyOptimisticRestore,
+  applyOptimisticXrdLink,
+  type OptimisticResult,
+  type OptimisticTargetState,
+} from "./optimistic";
 
 export const HUB_DRAG_MIME = "application/x-rusalka-hub";
 export const MAX_TRAY_SLOTS = 9;
@@ -187,6 +195,7 @@ export interface HubState {
   unreadSummary: WatchUnreadSummaryResponse | null;
   refreshUnreadSummary: () => Promise<void>;
   markFilesSeen: (items: WatchSeenItem[], upToVersion?: number) => Promise<number>;
+  patchEcLinksExcluded: (updates: { digest?: string; fileId?: number | null; excluded: boolean }[]) => void;
   ignores: HubInboxIgnore[];
   xrdTagsByDatasetId: Record<number, HubXrdTag[]>;
   unlinkedCount: HubUnlinkedCountPayload;
@@ -228,9 +237,11 @@ export interface HubState {
   inboxTargetSampleId: number | null;
   inboxFilterByView: HubInboxFilterByView;
   submitting: boolean;
+  pendingKeys: string[];
   inboxSearch: string;
   inboxOnlyConflict: boolean;
   inboxOnlyValid: boolean;
+  inboxOnlyNew: boolean;
 
   focusedClusterKey: string | null;
   focusedItemKey: string | null;
@@ -248,10 +259,15 @@ export interface HubState {
   _undoTimer: number | null;
 
   // Data loading
-  loadHub: (rootId?: number | null) => Promise<void>;
-  loadInbox: (rootId?: number | null, scopeKey?: string, scopeMulti?: { scopeKeys?: string[]; directKeys?: string[] }) => Promise<void>;
+  loadHub: (rootId?: number | null, opts?: { skipUnlinkedCount?: boolean; silent?: boolean }) => Promise<void>;
+  loadInbox: (
+    rootId?: number | null,
+    scopeKey?: string,
+    scopeMulti?: { scopeKeys?: string[]; directKeys?: string[] },
+    opts?: { silent?: boolean },
+  ) => Promise<void>;
   refreshUnlinkedCount: (rootId?: number | null, scopeKey?: string, scopeMulti?: { scopeKeys?: string[]; directKeys?: string[] }) => Promise<void>;
-  syncAfterMutation: (opts?: { reloadInbox?: boolean }) => Promise<void>;
+  syncAfterMutation: (opts?: { reloadInbox?: boolean; silent?: boolean }) => Promise<void>;
   refreshAfterXrdMutation: () => Promise<void>;
   setWatchRoot: (rootId: number | null, opts?: { reload?: boolean }) => void;
   applyScope: (
@@ -280,6 +296,8 @@ export interface HubState {
       scopeKeys?: string[];
       directKeys?: string[];
       targetSampleId?: number | null;
+      /** 仅在明确需要「仅看新加入」的入口（如总览「去收件箱归类」）传 true。 */
+      onlyNew?: boolean;
     },
   ) => void;
   openSample: (sampleId: number) => void;
@@ -309,6 +327,7 @@ export interface HubState {
   setInboxSearch: (q: string) => number;
   setInboxOnlyConflict: (v: boolean) => number;
   setInboxOnlyValid: (v: boolean) => number;
+  setInboxOnlyNew: (v: boolean) => number;
   setFocus: (opts: { clusterKey?: string | null; itemKey?: string | null }) => void;
   toggleClusterExpanded: (clusterKey: string) => void;
   advanceFocus: () => void;
@@ -558,7 +577,7 @@ function ecItemToLinkInput(item: HubInboxEcItem): HubEcLinkInput {
   };
 }
 
-const emptyFilter: HubInboxFilter = { search: "", onlyConflict: false, onlyValid: false };
+const emptyFilter: HubInboxFilter = { search: "", onlyConflict: false, onlyValid: false, onlyNew: false };
 const resetSelection = () => ({
   selectedItemKeys: [] as string[], selectionAnchorKey: null, drawerClusterKey: null,
   focusedClusterKey: null, focusedItemKey: null,
@@ -567,10 +586,15 @@ const resetSelection = () => ({
 function viewFilter(s: HubState, pool: HubInboxPool, state: HubInboxState, patch?: Partial<HubInboxFilter>) {
   const key = `${pool}:${state}` as const;
   const filter = { ...(s.inboxFilterByView[key] ?? emptyFilter), ...patch };
-  if (pool !== "ec" || state !== "pending") filter.onlyValid = filter.onlyConflict = false;
+  // 「仅看新加入」是单次会话意图，不写入按视图持久化的筛选记忆：离开收件箱或普通重开时一律复位。
+  if (pool !== "ec" || state !== "pending") filter.onlyValid = filter.onlyConflict = filter.onlyNew = false;
+  filter.onlyNew = false;
   return {
     inboxPool: pool, inboxState: state, inboxFilterByView: { ...s.inboxFilterByView, [key]: filter },
     inboxSearch: filter.search, inboxOnlyValid: filter.onlyValid, inboxOnlyConflict: filter.onlyConflict,
+    // 收件箱内调整搜索/健康筛选不打断单次「仅看新加入」；切出 ec:pending 自动失效。
+    // 普通 openInbox 会在展开后显式覆写 inboxOnlyNew，保证重新进入时默认关闭。
+    inboxOnlyNew: Boolean(s.inboxOnlyNew) && pool === "ec" && state === "pending",
     ...(patch ? {} : resetSelection()),
   };
 }
@@ -590,6 +614,7 @@ export function visibleInboxItemKeys(s: HubState): string[] {
     if (i.state !== inboxState) return false;
     const cluster = clusters.get(i.clusterKey);
     if (s.inboxOnlyConflict && !cluster?.hasConflictHint) return false;
+    if (s.inboxOnlyNew && i.changeKind !== "new") return false;
     const health = i.summary?.healthFlag;
     if (s.inboxOnlyValid && (health === "dead" || health === "no_discharge" || i.snapshotRole === "duplicate")) return false;
     return matches(i.fileName, i.relativePath, i.summary?.channel ?? "", cluster?.title ?? "");
@@ -620,14 +645,142 @@ let undoSequence = 0;
 let dockFeedbackSequence = 0;
 
 export const useHubStore = create<HubState>((set, get) => {
-  async function submit<T>(fallback: T, work: () => Promise<T>): Promise<T> {
-    if (get().submitting) return fallback;
-    set({ submitting: true });
-    try {
-      return await work();
-    } finally {
-      set({ submitting: false });
+  let mutationTail: Promise<void> = Promise.resolve();
+  let queuedMutations = 0;
+  let scopeEpoch = 0;
+  let needsSync = false;
+  let syncReloadInbox = false;
+  let syncEpoch = 0;
+  let optimisticOpSeq = 0;
+  interface PendingOptimisticOp {
+    id: number;
+    epoch: number;
+    apply: (s: OptimisticTargetState) => OptimisticResult | null;
+  }
+  let activeOptimisticOps: PendingOptimisticOp[] = [];
+
+  function bumpScopeEpoch() {
+    scopeEpoch++;
+    activeOptimisticOps = [];
+    if (get().pendingKeys.length) set({ pendingKeys: [] });
+  }
+
+  function registerOptimisticOp(
+    epoch: number,
+    apply: (s: OptimisticTargetState) => OptimisticResult | null,
+  ): number {
+    const id = ++optimisticOpSeq;
+    activeOptimisticOps.push({ id, epoch, apply });
+    return id;
+  }
+
+  function unregisterOptimisticOp(id: number) {
+    activeOptimisticOps = activeOptimisticOps.filter((op) => op.id !== id);
+  }
+
+  function projectOptimisticOntoInbox(
+    inbox: HubInboxPayload,
+    ecLinks: HubEcLink[],
+    unlinkedCount: HubUnlinkedCountPayload,
+  ): { inbox: HubInboxPayload; ecLinks: HubEcLink[]; unlinkedCount: HubUnlinkedCountPayload } {
+    const ops = activeOptimisticOps.filter((op) => op.epoch === scopeEpoch);
+    if (!ops.length) return { inbox, ecLinks, unlinkedCount };
+    let cur: OptimisticTargetState = {
+      inbox,
+      ecLinks,
+      unlinkedCount,
+      selectedItemKeys: get().selectedItemKeys,
+      selectionAnchorKey: get().selectionAnchorKey,
+      drawerClusterKey: get().drawerClusterKey,
+    };
+    for (const op of ops) {
+      const res = op.apply(cur);
+      if (res?.patch) {
+        cur = {
+          ...cur,
+          ...(res.patch.inbox ? { inbox: res.patch.inbox } : {}),
+          ...(res.patch.ecLinks ? { ecLinks: res.patch.ecLinks } : {}),
+          ...(res.patch.unlinkedCount ? { unlinkedCount: res.patch.unlinkedCount } : {}),
+        };
+      }
     }
+    return { inbox: cur.inbox ?? inbox, ecLinks: cur.ecLinks, unlinkedCount: cur.unlinkedCount };
+  }
+
+  function projectOptimisticOntoEcLinks(ecLinks: HubEcLink[]): HubEcLink[] {
+    const ops = activeOptimisticOps.filter((op) => op.epoch === scopeEpoch);
+    const curInbox = get().inbox;
+    if (!ops.length || !curInbox) return ecLinks;
+    return projectOptimisticOntoInbox(curInbox, ecLinks, get().unlinkedCount).ecLinks;
+  }
+
+  function markNeedsSync(reloadInbox = false, epoch = scopeEpoch) {
+    if (epoch !== scopeEpoch) return;
+    needsSync = true;
+    if (reloadInbox) syncReloadInbox = true;
+    syncEpoch = epoch;
+  }
+
+  function setDockFeedbackSafe(
+    fb: Omit<HubDockFeedback, "id" | "timestamp">,
+    opts?: { preserveError?: boolean },
+  ) {
+    if (opts?.preserveError && fb.tone === "success" && get().dockFeedback?.tone === "error") {
+      return;
+    }
+    get().setDockFeedback(fb);
+  }
+
+  function enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
+    queuedMutations++;
+    const run = mutationTail.then(async () => {
+      try {
+        return await task();
+      } finally {
+        queuedMutations = Math.max(0, queuedMutations - 1);
+        if (queuedMutations === 0 && needsSync) {
+          const reload = syncReloadInbox;
+          const epoch = syncEpoch;
+          needsSync = false;
+          syncReloadInbox = false;
+          if (epoch === scopeEpoch) {
+            await get().syncAfterMutation({ reloadInbox: reload, silent: true });
+          }
+        }
+      }
+    });
+    mutationTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  function addPendingKeys(keys: string[]) {
+    if (!keys.length) return;
+    set((s) => {
+      const next = new Set(s.pendingKeys);
+      for (const k of keys) next.add(k);
+      return { pendingKeys: [...next] };
+    });
+  }
+
+  function removePendingKeys(keys: string[]) {
+    if (!keys.length) return;
+    const drop = new Set(keys);
+    set((s) => ({ pendingKeys: s.pendingKeys.filter((k) => !drop.has(k)) }));
+  }
+
+  function submit<T>(fallback: T, work: () => Promise<T>): Promise<T> {
+    if (get().submitting) return Promise.resolve(fallback);
+    set({ submitting: true });
+    return enqueueMutation(async () => {
+      try {
+        return await work();
+      } finally {
+        set({ submitting: false });
+      }
+    });
   }
 
   function record(
@@ -639,6 +792,7 @@ export const useHubStore = create<HubState>((set, get) => {
       feedbackTone?: HubDockFeedback["tone"];
       feedbackText?: string;
       emitDockFeedback?: boolean;
+      preserveError?: boolean;
     },
   ): HubUndoEntry | null {
     if (!undoOps.length) return null;
@@ -653,11 +807,14 @@ export const useHubStore = create<HubState>((set, get) => {
     };
     get().pushUndo(entry);
     if (opts?.emitDockFeedback !== false) {
-      get().setDockFeedback({
-        tone: opts?.feedbackTone ?? "success",
-        text: opts?.feedbackText ?? message,
-        undoEntryId: entry.id,
-      });
+      setDockFeedbackSafe(
+        {
+          tone: opts?.feedbackTone ?? "success",
+          text: opts?.feedbackText ?? message,
+          undoEntryId: entry.id,
+        },
+        { preserveError: opts?.preserveError !== false },
+      );
     }
     return entry;
   }
@@ -727,11 +884,13 @@ export const useHubStore = create<HubState>((set, get) => {
           directKeys: nextFields.inboxDirectKeys,
         });
         if (curEnc !== nextEnc) {
+          bumpScopeEpoch();
           set({ ...nextFields, ...resetSelection() });
           const multi = { scopeKeys: nextFields.inboxScopeKeys, directKeys: nextFields.inboxDirectKeys };
-          void get().refreshUnlinkedCount(rootId, nextFields.inboxScopeKey, multi);
           if (get().viewTab === "inbox" || get().inbox != null) {
             void get().loadInbox(rootId, nextFields.inboxScopeKey, multi);
+          } else {
+            void get().refreshUnlinkedCount(rootId, nextFields.inboxScopeKey, multi);
           }
         }
       })
@@ -768,6 +927,29 @@ export const useHubStore = create<HubState>((set, get) => {
       if (reqId === unreadReqId) set({ unreadSummary: null });
     }
   },
+  patchEcLinksExcluded: (updates) => {
+    if (!updates.length) return;
+    const byDigest = new Map<string, boolean>();
+    const byFileId = new Map<number, boolean>();
+    for (const item of updates) {
+      if (item.digest) byDigest.set(item.digest.toLowerCase(), item.excluded);
+      if (item.fileId != null) byFileId.set(item.fileId, item.excluded);
+    }
+    const match = (digest?: string | null, fileId?: number | null): boolean | undefined => {
+      if (fileId != null && byFileId.has(fileId)) return byFileId.get(fileId);
+      return digest ? byDigest.get(digest.toLowerCase()) : undefined;
+    };
+    set((s) => ({
+      ecLinks: s.ecLinks.map((link) => {
+        const next = match(link.currentDigest || link.digest, link.currentFileId);
+        return next === undefined ? link : { ...link, excluded: next };
+      }),
+      resolvedEcByFileId: Object.fromEntries(Object.entries(s.resolvedEcByFileId).map(([fid, entry]) => {
+        const next = match(entry.digest, entry.fileId);
+        return next === undefined ? [fid, entry] : [fid, { ...entry, excluded: next }];
+      })),
+    }));
+  },
   markFilesSeen: async (items, upToVersion) => {
     const { rootId, unreadSummary } = get();
     const watch = useEcFolderWatchStore.getState();
@@ -778,6 +960,24 @@ export const useHubStore = create<HubState>((set, get) => {
     if (watch.root?.id === rootId && watch.root.seenRevision < result.seenRevision) {
       useEcFolderWatchStore.setState({ root: { ...watch.root, seenRevision: result.seenRevision } });
     }
+    const seenKeys = new Set(items.map((item) => `${item.fileId}:${(item.digest || "").toLowerCase()}`));
+    const seenDigests = new Set(items.map((item) => (item.digest || "").toLowerCase()).filter(Boolean));
+    // 先就地清掉本地 ecLinks / resolvedEcByFileId 的变化标记，徽标与计数立即刷新。
+    set((s) => ({
+      ecLinks: s.ecLinks.map((link) => {
+        if (!link.online || link.currentFileId == null) return link;
+        const d = (link.currentDigest || link.digest).toLowerCase();
+        return seenKeys.has(`${link.currentFileId}:${d}`) || seenDigests.has(d)
+          ? { ...link, changeKind: "seen" as const }
+          : link;
+      }),
+      resolvedEcByFileId: Object.fromEntries(Object.entries(s.resolvedEcByFileId).map(([fid, entry]) => {
+        const d = (entry.digest || "").toLowerCase();
+        return seenKeys.has(`${entry.fileId}:${d}`) || seenDigests.has(d)
+          ? [fid, { ...entry, changeKind: "seen" as const }]
+          : [fid, entry];
+      })),
+    }));
     await get().refreshUnreadSummary();
     if (get().inbox) await get().loadInbox();
     const { useOverviewStore } = await import("../echem/overview/store");
@@ -798,6 +998,7 @@ export const useHubStore = create<HubState>((set, get) => {
   overviewIntent: null,
   openOverview: (intent) => set((s) => ({
     viewTab: "overview",
+    inboxOnlyNew: false,
     overviewIntent: { ...intent, seq: (s.overviewIntent?.seq ?? 0) + 1 },
   })),
   clearOverviewIntent: () => set({ overviewIntent: null }),
@@ -820,11 +1021,13 @@ export const useHubStore = create<HubState>((set, get) => {
   drawerClusterKey: null,
   inboxTargetSampleId: null,
   submitting: false,
+  pendingKeys: [],
   undoStack: [],
   inboxState: "pending",
   inboxSearch: "",
   inboxOnlyConflict: false,
   inboxOnlyValid: false,
+  inboxOnlyNew: false,
 
   focusedClusterKey: null,
   focusedItemKey: null,
@@ -840,18 +1043,20 @@ export const useHubStore = create<HubState>((set, get) => {
   undoBanner: null,
   _undoTimer: null,
 
-  loadHub: async (rootIdArg) => {
+  loadHub: async (rootIdArg, opts) => {
     const reqId = ++hubLoadReqId;
+    const startEpoch = scopeEpoch;
     const rootId =
       rootIdArg !== undefined ? rootIdArg : (get().rootId ?? readFolderWatchRootId());
-    set({ loading: true, error: null });
+    if (!opts?.silent) set({ loading: true, error: null });
     const res = await hubLoad({ rootId });
-    if (reqId !== hubLoadReqId) return;
+    if (reqId !== hubLoadReqId || startEpoch !== scopeEpoch) return;
     if (!res.ok) {
       if (isInvalidRootError(res.error)) {
         inboxLoadReqId++;
         unlinkedCountReqId++;
         openInboxGen++;
+        bumpScopeEpoch();
         set({
           rootId: null,
           rootKey: "",
@@ -868,7 +1073,7 @@ export const useHubStore = create<HubState>((set, get) => {
         });
         return;
       }
-      set({ loading: false, error: res.error });
+      if (!opts?.silent) set({ loading: false, error: res.error });
       return;
     }
     const data = res.data;
@@ -880,6 +1085,7 @@ export const useHubStore = create<HubState>((set, get) => {
       unlinkedCountReqId++;
       openInboxGen++;
       scopeRestoreGen++;
+      bumpScopeEpoch();
     }
     const restoredSaved = restoreSavedIfFirstRoot(resolvedRootId, prevRootId, lostRoot);
     const restoredFields = restoredSaved ? scopeFieldsFromSelection(restoredSaved) : null;
@@ -918,7 +1124,7 @@ export const useHubStore = create<HubState>((set, get) => {
       samples: data.samples,
       refs: data.refs,
       xrdLinks: data.xrdLinks,
-      ecLinks: data.ecLinks,
+      ecLinks: projectOptimisticOntoEcLinks(data.ecLinks),
       resolvedEcByFileId: data.resolvedEcByFileId ?? {},
       ignores: data.ignores,
       xrdTagsByDatasetId: data.xrdTagsByDatasetId,
@@ -938,6 +1144,7 @@ export const useHubStore = create<HubState>((set, get) => {
       syncSelectionOverviewTarget(null);
     }
     if (reqId !== hubLoadReqId) return;
+    if (opts?.skipUnlinkedCount) return;
     await get().refreshUnlinkedCount(
       resolvedRootId,
       lostRoot ? "" : get().inboxScopeKey,
@@ -945,27 +1152,29 @@ export const useHubStore = create<HubState>((set, get) => {
     );
   },
 
-  loadInbox: async (rootIdArg, scopeKeyArg, scopeMultiArg) => {
+  loadInbox: async (rootIdArg, scopeKeyArg, scopeMultiArg, opts) => {
     const reqId = ++inboxLoadReqId;
+    const startEpoch = scopeEpoch;
     const rootId =
       rootIdArg !== undefined ? rootIdArg : (get().rootId ?? readFolderWatchRootId());
     const scopeKey = scopeKeyArg === undefined ? get().inboxScopeKey : scopeKeyArg;
     const scopeKeys = scopeMultiArg !== undefined ? scopeMultiArg.scopeKeys : get().inboxScopeKeys;
     const directKeys = scopeMultiArg !== undefined ? scopeMultiArg.directKeys : get().inboxDirectKeys;
     const reqScope = resolveTargetRequestScope({ scopeKey, scopeKeys, directKeys });
-    set({ inboxLoading: true, inboxError: null, error: null });
+    if (!opts?.silent) set({ inboxLoading: true, inboxError: null, error: null });
     const res = await hubInboxLoad({
       rootId,
       scopeKey: reqScope.scopeKey,
       ...(reqScope.scopeKeys ? { scopeKeys: reqScope.scopeKeys } : {}),
       ...(reqScope.directKeys ? { directKeys: reqScope.directKeys } : {}),
     });
-    if (reqId !== inboxLoadReqId) return;
+    if (reqId !== inboxLoadReqId || startEpoch !== scopeEpoch) return;
     if (!res.ok) {
       if (isInvalidRootError(res.error)) {
         hubLoadReqId++;
         unlinkedCountReqId++;
         openInboxGen++;
+        bumpScopeEpoch();
         set({
           rootId: null,
           rootKey: "",
@@ -980,10 +1189,10 @@ export const useHubStore = create<HubState>((set, get) => {
           expandedClusterKeys: [],
           unlinkedCount: DEFAULT_UNLINKED,
         });
-      } else {
+      } else if (!opts?.silent) {
         set({ inboxLoading: false, inboxError: res.error });
       }
-      notify("error", res.error);
+      if (!opts?.silent) notify("error", res.error);
       return;
     }
     const inbox = res.data;
@@ -1002,40 +1211,47 @@ export const useHubStore = create<HubState>((set, get) => {
       syncSelectionOverviewTarget(buildCanonicalScopeTarget(resolvedRootId, restoredSaved));
       verifyAndPruneSavedScope(resolvedRootId, restoredSaved, ++scopeRestoreGen);
       if (reqEnc !== nextEnc) {
+        bumpScopeEpoch();
         const multi = { scopeKeys: restoredFields.inboxScopeKeys, directKeys: restoredFields.inboxDirectKeys };
         void get().loadInbox(resolvedRootId, restoredFields.inboxScopeKey, multi);
         return;
       }
     }
-    const visible = new Set(visibleInboxItemKeys({ ...get(), inbox }));
+    if (lostRoot) bumpScopeEpoch();
+    const rawUnlinked: HubUnlinkedCountPayload = {
+      rootId: resolvedRootId,
+      rootPath: inbox.rootPath,
+      physicalPendingEcCount: inbox.counts.ecPhysicalPending,
+      shaDupSkippedCount: inbox.counts.ecShaDupSkipped,
+      totalPendingEcCount: inbox.counts.ecPending,
+      noDischargePendingCount: inbox.counts.ecNoDischargePending,
+      deadPendingCount: inbox.counts.ecDeadPending,
+      snapshotDupPendingCount: inbox.counts.ecSnapshotDupPending,
+      snapshotDupAllPendingCount: inbox.counts.ecSnapshotDupAllPending,
+      strictValidPendingEcCount: inbox.counts.ecValidPending,
+      validPendingEcCount: inbox.counts.ecValidPending,
+      pendingXrdCount: inbox.counts.xrdPending,
+      ignoredEcCount: inbox.counts.ecIgnored,
+      excludedUnlinkedEcCount: inbox.counts.excludedUnlinkedEcCount ?? 0,
+    };
+    const projected = projectOptimisticOntoInbox(inbox, get().ecLinks, rawUnlinked);
+    const nextInbox = projected.inbox;
+    const visible = new Set(visibleInboxItemKeys({ ...get(), inbox: nextInbox }));
     const { focusedClusterKey, focusedItemKey, drawerClusterKey } = get();
-    const hasCluster = (key: string | null) => inbox.ecClusters.some((c) =>
+    const hasCluster = (key: string | null) => nextInbox.ecClusters.some((c) =>
       c.clusterKey === key && c.itemKeys.some((k) => visible.has(k)));
 
     set({
       rootId: resolvedRootId,
       ...(lostRoot ? { rootKey: "", inboxScopeKey: "", inboxScopeKeys: undefined, inboxDirectKeys: undefined, expandedClusterKeys: [] } : {}),
-      inbox,
+      inbox: nextInbox,
+      ecLinks: projected.ecLinks,
       inboxLoading: false,
       inboxError: null,
       focusedClusterKey: hasCluster(focusedClusterKey) ? focusedClusterKey : null,
       drawerClusterKey: hasCluster(drawerClusterKey) ? drawerClusterKey : null,
       focusedItemKey: focusedItemKey && visible.has(focusedItemKey) ? focusedItemKey : null,
-      unlinkedCount: {
-        rootId: resolvedRootId,
-        rootPath: inbox.rootPath,
-        physicalPendingEcCount: inbox.counts.ecPhysicalPending,
-        shaDupSkippedCount: inbox.counts.ecShaDupSkipped,
-        totalPendingEcCount: inbox.counts.ecPending,
-        noDischargePendingCount: inbox.counts.ecNoDischargePending,
-        deadPendingCount: inbox.counts.ecDeadPending,
-        snapshotDupPendingCount: inbox.counts.ecSnapshotDupPending,
-        snapshotDupAllPendingCount: inbox.counts.ecSnapshotDupAllPending,
-        strictValidPendingEcCount: inbox.counts.ecValidPending,
-        validPendingEcCount: inbox.counts.ecValidPending,
-        pendingXrdCount: inbox.counts.xrdPending,
-        ignoredEcCount: inbox.counts.ecIgnored,
-      },
+      unlinkedCount: projected.unlinkedCount,
     });
     if (lostRoot) {
       scopeRestoreGen++;
@@ -1130,21 +1346,29 @@ export const useHubStore = create<HubState>((set, get) => {
   syncAfterMutation: async (opts) => {
     bumpRevision();
     const effectiveRootId = get().rootId ?? readFolderWatchRootId();
-    await get().loadHub(effectiveRootId);
+    const willReloadInbox = Boolean(opts?.reloadInbox || get().viewTab === "inbox" || get().inbox != null);
+    const silent = Boolean(opts?.silent);
+    await get().loadHub(effectiveRootId, { skipUnlinkedCount: willReloadInbox, silent });
     await get().refreshUnreadSummary();
-    if (opts?.reloadInbox || get().viewTab === "inbox" || get().inbox != null) {
-      await get().loadInbox(get().rootId ?? effectiveRootId, get().inboxScopeKey, {
-        scopeKeys: get().inboxScopeKeys,
-        directKeys: get().inboxDirectKeys,
-      });
+    if (willReloadInbox) {
+      await get().loadInbox(
+        get().rootId ?? effectiveRootId,
+        get().inboxScopeKey,
+        {
+          scopeKeys: get().inboxScopeKeys,
+          directKeys: get().inboxDirectKeys,
+        },
+        { silent },
+      );
     }
   },
 
   refreshAfterXrdMutation: async () => {
     bumpRevision();
     const effectiveRootId = get().rootId ?? readFolderWatchRootId();
-    await get().loadHub(effectiveRootId);
-    if (get().viewTab === "inbox" || get().inbox != null) {
+    const willReloadInbox = get().viewTab === "inbox" || get().inbox != null;
+    await get().loadHub(effectiveRootId, { skipUnlinkedCount: willReloadInbox });
+    if (willReloadInbox) {
       await get().loadInbox(get().rootId ?? effectiveRootId, get().inboxScopeKey, {
         scopeKeys: get().inboxScopeKeys,
         directKeys: get().inboxDirectKeys,
@@ -1161,6 +1385,7 @@ export const useHubStore = create<HubState>((set, get) => {
       inboxLoadReqId++;
       unlinkedCountReqId++;
       openInboxGen++;
+      bumpScopeEpoch();
       const restoreGen = ++scopeRestoreGen;
       const saved = nextRootId != null ? readSavedCustomScope(nextRootId) : null;
       const restoredFields = scopeFieldsFromSelection(saved);
@@ -1224,6 +1449,7 @@ export const useHubStore = create<HubState>((set, get) => {
     });
     const rootChanged = prev.rootId !== targetRootId;
     const scopeChanged = rootChanged || curEnc !== nextEnc;
+    if (scopeChanged) bumpScopeEpoch();
 
     set({
       rootId: targetRootId,
@@ -1240,9 +1466,10 @@ export const useHubStore = create<HubState>((set, get) => {
     void get().refreshUnreadSummary();
 
     const multi = { scopeKeys: fields.inboxScopeKeys, directKeys: fields.inboxDirectKeys };
-    void get().refreshUnlinkedCount(targetRootId, fields.inboxScopeKey, multi);
     if (opts?.reloadInbox === true || (opts?.reloadInbox !== false && (prev.viewTab === "inbox" || prev.inbox != null))) {
       void get().loadInbox(targetRootId, fields.inboxScopeKey, multi);
+    } else {
+      void get().refreshUnlinkedCount(targetRootId, fields.inboxScopeKey, multi);
     }
   },
 
@@ -1251,6 +1478,7 @@ export const useHubStore = create<HubState>((set, get) => {
     scopeRestoreGen++;
     inboxLoadReqId++;
     unlinkedCountReqId++;
+    bumpScopeEpoch();
     const effectiveRootId = get().rootId ?? readFolderWatchRootId();
     if (effectiveRootId != null) {
       clearSavedCustomScope(effectiveRootId);
@@ -1262,11 +1490,11 @@ export const useHubStore = create<HubState>((set, get) => {
     set({ unreadSummary: null });
     void get().refreshUnreadSummary();
     void get().loadInbox(effectiveRootId, "", { scopeKeys: undefined, directKeys: undefined });
-    void get().refreshUnlinkedCount(effectiveRootId, "", { scopeKeys: undefined, directKeys: undefined });
   },
 
   setViewTab: (viewTab) => {
-    set({ viewTab });
+    // 切页签离开/重开收件箱都复位单次「仅看新加入」意图；需要时由「去收件箱归类」显式开启。
+    set({ viewTab, inboxOnlyNew: false });
     if (viewTab === "inbox") {
       const effectiveRootId = get().rootId ?? readFolderWatchRootId();
       void get().loadInbox(effectiveRootId, get().inboxScopeKey, {
@@ -1326,9 +1554,14 @@ export const useHubStore = create<HubState>((set, get) => {
       inboxLoadReqId++;
       unlinkedCountReqId++;
     }
+    if (rootChanged || hasExplicitScope) {
+      bumpScopeEpoch();
+    }
     set((s) => ({
       viewTab: "inbox",
       ...viewFilter(s, pool ?? s.inboxPool, state ?? s.inboxState),
+      // 仅显式要求时才开启「仅看新加入」；普通进入收件箱一律复位。
+      inboxOnlyNew: Boolean(opts?.onlyNew) && (pool ?? s.inboxPool) === "ec" && (state ?? s.inboxState) === "pending",
       inboxTargetSampleId: opts?.targetSampleId ?? null,
       magnetSampleId: null,
       rootId: nextRootId,
@@ -1350,7 +1583,7 @@ export const useHubStore = create<HubState>((set, get) => {
         : {}),
     }));
     void (async () => {
-      await get().loadHub(nextRootId);
+      await get().loadHub(nextRootId, { skipUnlinkedCount: true });
       if (gen !== openInboxGen) return;
       const latestRootId = get().rootId;
       await get().loadInbox(latestRootId, get().inboxScopeKey, {
@@ -1364,6 +1597,7 @@ export const useHubStore = create<HubState>((set, get) => {
     const sample = get().samples.find((s) => s.id === sampleId);
     set((s) => ({
       viewTab: "archive",
+      inboxOnlyNew: false,
       selectedSampleId: sampleId,
       selectedSchemeId: sample?.schemeId ?? s.selectedSchemeId,
     }));
@@ -1384,6 +1618,13 @@ export const useHubStore = create<HubState>((set, get) => {
   setInboxSearch: (search) => updateFilter({ search }),
   setInboxOnlyConflict: (onlyConflict) => updateFilter({ onlyConflict }),
   setInboxOnlyValid: (onlyValid) => updateFilter({ onlyValid }),
+  setInboxOnlyNew: (onlyNew) => {
+    set((s) => ({
+      inboxOnlyNew: Boolean(onlyNew) && s.inboxPool === "ec" && s.inboxState === "pending",
+    }));
+    if (!get().selectedItemKeys.length && get().selectionAnchorKey == null) return 0;
+    return get().reconcileSelection(visibleInboxItemKeys(get()));
+  },
   setInboxViewMode: (inboxViewMode) => set({ inboxViewMode, drawerClusterKey: null }),
   setDrawerClusterKey: (drawerClusterKey) => set({ drawerClusterKey }),
   setInboxTargetSampleId: (inboxTargetSampleId) => set({ inboxTargetSampleId }),
@@ -1542,13 +1783,16 @@ export const useHubStore = create<HubState>((set, get) => {
     set({ undoBanner: null, _undoTimer: null });
   },
 
-  undoEntry: (id) => submit<HubUndoBatchResult | null>(null, async () => {
+  undoEntry: (id) => enqueueMutation<HubUndoBatchResult | null>(async () => {
+    const startEpoch = scopeEpoch;
     const entry = get().undoStack.find((e) => e.id === id);
     if (!entry) return null;
     const res = await hubUndoBatch({ rootId: entry.rootId, ops: entry.undoOps });
     if (!res.ok) {
       notify("error", res.error);
-      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      if (startEpoch === scopeEpoch) {
+        get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      }
       return null;
     }
     const { failed, succeededCount } = res.data;
@@ -1562,18 +1806,59 @@ export const useHubStore = create<HubState>((set, get) => {
     if (failed.length) {
       const text = failed.map((f) => `#${f.index + 1} ${f.reason}`).join(" · ");
       notify("error", text);
-      get().setDockFeedback({ tone: "warn", text, undoEntryId: updated?.id ?? null });
+      if (startEpoch === scopeEpoch) {
+        get().setDockFeedback({ tone: "warn", text, undoEntryId: updated?.id ?? null });
+      }
     } else {
       notify("success", HUB_COPY.inbox.undoneToast);
-      get().setDockFeedback({ tone: "success", text: HUB_COPY.inbox.undoneToast, undoEntryId: null });
+      if (startEpoch === scopeEpoch) {
+        get().setDockFeedback({ tone: "success", text: HUB_COPY.inbox.undoneToast, undoEntryId: null });
+      }
     }
-    if (succeededCount) await get().syncAfterMutation();
+    if (succeededCount) {
+      markNeedsSync(false, startEpoch);
+    }
     return res.data;
   }),
-  undoLatest: async () => {
+  undoLatest: () => enqueueMutation<HubUndoBatchResult | null>(async () => {
+    const startEpoch = scopeEpoch;
     const stack = get().undoStack;
-    return stack.length ? get().undoEntry(stack[stack.length - 1].id) : null;
-  },
+    const latest = stack.length ? stack[stack.length - 1] : null;
+    if (!latest) return null;
+    const id = latest.id;
+    const res = await hubUndoBatch({ rootId: latest.rootId, ops: latest.undoOps });
+    if (!res.ok) {
+      notify("error", res.error);
+      if (startEpoch === scopeEpoch) {
+        get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      }
+      return null;
+    }
+    const { failed, succeededCount } = res.data;
+    const indices = new Set(failed.map((f) => f.index));
+    const remaining = latest.undoOps.filter((_, index) => indices.has(index));
+    const updated = remaining.length ? { ...latest, count: remaining.length, undoOps: remaining, failed } : null;
+    set((s) => ({
+      undoStack: s.undoStack.flatMap((e) => e.id !== id ? [e] : updated ? [updated] : []),
+      undoBanner: s.undoBanner?.id === id ? updated : s.undoBanner,
+    }));
+    if (failed.length) {
+      const text = failed.map((f) => `#${f.index + 1} ${f.reason}`).join(" · ");
+      notify("error", text);
+      if (startEpoch === scopeEpoch) {
+        get().setDockFeedback({ tone: "warn", text, undoEntryId: updated?.id ?? null });
+      }
+    } else {
+      notify("success", HUB_COPY.inbox.undoneToast);
+      if (startEpoch === scopeEpoch) {
+        get().setDockFeedback({ tone: "success", text: HUB_COPY.inbox.undoneToast, undoEntryId: null });
+      }
+    }
+    if (succeededCount) {
+      markNeedsSync(false, startEpoch);
+    }
+    return res.data;
+  }),
   undoLastAction: async () => { await get().undoLatest(); },
 
   saveScheme: async (params) => {
@@ -1650,30 +1935,59 @@ export const useHubStore = create<HubState>((set, get) => {
   },
 
   linkXrdBatch: (datasetIds, sampleId, role) => get().linkXrd({ datasetIds, sampleId, role, withUndo: true }),
-  linkXrd: ({ sampleId, datasetIds, role = "as_prepared", setPrimary = false, withUndo = false }) =>
-    submit(false, async () => {
-      if (!datasetIds.length) return false;
-      const res = await hubXrdLink({
-        sampleId, datasetIds: [...new Set(datasetIds)], role, setPrimary, skipExisting: withUndo && !setPrimary,
-      });
-      if (!res.ok) {
-        notify("error", res.error);
-        get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+  linkXrd: ({ sampleId, datasetIds, role = "as_prepared", setPrimary = false, withUndo = false }) => {
+    const uniqueIds = [...new Set(datasetIds)];
+    if (!uniqueIds.length) return Promise.resolve(false);
+    const pendingSet = new Set(get().pendingKeys);
+    const eligibleIds = uniqueIds.filter((id) => !pendingSet.has(`xrd:${id}`));
+    if (!eligibleIds.length) return Promise.resolve(false);
+    const targetKeys = eligibleIds.map((id) => `xrd:${id}`);
+    const startEpoch = scopeEpoch;
+    const opt = applyOptimisticXrdLink(get(), sampleId, eligibleIds);
+    if (opt) set(opt.patch);
+    const opId = registerOptimisticOp(startEpoch, (s) => applyOptimisticXrdLink(s, sampleId, eligibleIds));
+    addPendingKeys(targetKeys);
+    return enqueueMutation(async () => {
+      try {
+        const res = await hubXrdLink({
+          sampleId, datasetIds: eligibleIds, role, setPrimary, skipExisting: withUndo && !setPrimary,
+        });
+        unregisterOptimisticOp(opId);
+        removePendingKeys(targetKeys);
+        const sameScope = startEpoch === scopeEpoch;
+        if (!res.ok) {
+          if (sameScope && opt) set(opt.rollback(get()));
+          notify("error", res.error);
+          if (sameScope) get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+          return false;
+        }
+        const count = res.data.undoOps.filter((op) => op.kind === "unlink_xrd").length;
+        if (withUndo) {
+          record(HUB_COPY.inbox.assignedToast(count, sampleName(sampleId)), count, res.data.undoOps, get().rootId, {
+            emitDockFeedback: sameScope,
+            preserveError: true,
+          });
+        } else {
+          const msg = HUB_COPY.inbox.assignedToast(res.data.links.length, sampleName(sampleId));
+          notify("success", msg);
+          if (sameScope && res.data.links.length > 0) {
+            setDockFeedbackSafe({ tone: "success", text: msg, undoEntryId: null }, { preserveError: true });
+          }
+        }
+        markNeedsSync(false, startEpoch);
+        return true;
+      } catch (err) {
+        unregisterOptimisticOp(opId);
+        removePendingKeys(targetKeys);
+        const sameScope = startEpoch === scopeEpoch;
+        if (sameScope && opt) set(opt.rollback(get()));
+        const message = err instanceof Error ? err.message : "归类失败，已撤销本地更改";
+        notify("error", message);
+        if (sameScope) get().setDockFeedback({ tone: "error", text: message, undoEntryId: null });
         return false;
       }
-      const count = res.data.undoOps.filter((op) => op.kind === "unlink_xrd").length;
-      if (withUndo) {
-        record(HUB_COPY.inbox.assignedToast(count, sampleName(sampleId)), count, res.data.undoOps);
-      } else {
-        const msg = HUB_COPY.inbox.assignedToast(res.data.links.length, sampleName(sampleId));
-        notify("success", msg);
-        if (res.data.links.length > 0) {
-          get().setDockFeedback({ tone: "success", text: msg, undoEntryId: null });
-        }
-      }
-      await get().syncAfterMutation();
-      return true;
-    }),
+    });
+  },
 
   updateXrdLink: async (params) => {
     const res = await hubXrdUpdate(params);
@@ -1695,32 +2009,63 @@ export const useHubStore = create<HubState>((set, get) => {
     return true;
   },
 
-  linkEcByKeys: (sampleId, itemKeys, withUndo = true) => submit(false, async () => {
+  linkEcByKeys: (sampleId, itemKeys, withUndo = true) => {
     const state = get();
+    const pendingSet = new Set(state.pendingKeys);
     // Legacy direct calls may explicitly unignore a known item without opening the ignored tab.
-    const direct = !withUndo && !state.inboxSearch && !state.inboxOnlyValid && !state.inboxOnlyConflict;
-    const keys = new Set(direct ? itemKeys : explicitKeys(state, itemKeys));
-    const items = (state.inbox?.ecItems ?? [])
-      .filter((i) => keys.has(i.itemKey) && i.linkedSampleId !== sampleId)
-      .map(ecItemToLinkInput);
-    if (!items.length) return false;
+    const direct = !withUndo && !state.inboxSearch && !state.inboxOnlyValid && !state.inboxOnlyConflict && !state.inboxOnlyNew;
+    const rawKeys = (direct ? itemKeys : explicitKeys(state, itemKeys)).filter((k) => !pendingSet.has(k));
+    const keys = new Set(rawKeys);
+    const matchedItems = (state.inbox?.ecItems ?? [])
+      .filter((i) => keys.has(i.itemKey) && i.linkedSampleId !== sampleId);
+    if (!matchedItems.length) return Promise.resolve(false);
+    const targetKeys = matchedItems.map((i) => i.itemKey);
+    const items = matchedItems.map(ecItemToLinkInput);
     const rootId = currentRoot();
-    const res = await hubEcLink({ sampleId, rootId, items });
-    if (!res.ok) {
-      notify("error", res.error);
-      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
-      return false;
-    }
-    const msg = HUB_COPY.inbox.assignedToast(items.length, sampleName(sampleId));
-    if (withUndo) {
-      record(msg, items.length, res.data.undoOps, rootId);
-    } else {
-      notify("success", msg);
-      get().setDockFeedback({ tone: "success", text: msg, undoEntryId: null });
-    }
-    await get().syncAfterMutation({ reloadInbox: true });
-    return true;
-  }),
+    const startEpoch = scopeEpoch;
+
+    // 0ms synchronous optimistic update (clears selection, does not auto-select next card).
+    const opt = applyOptimisticEcLink(state, sampleId, targetKeys);
+    if (opt) set(opt.patch);
+    const opId = registerOptimisticOp(startEpoch, (s) => applyOptimisticEcLink(s, sampleId, targetKeys));
+    addPendingKeys(targetKeys);
+
+    return enqueueMutation(async () => {
+      try {
+        const res = await hubEcLink({ sampleId, rootId, items, hydrate: false });
+        unregisterOptimisticOp(opId);
+        removePendingKeys(targetKeys);
+        const sameScope = startEpoch === scopeEpoch;
+        if (!res.ok) {
+          if (sameScope && opt) set(opt.rollback(get()));
+          notify("error", res.error);
+          if (sameScope) get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+          return false;
+        }
+        const msg = HUB_COPY.inbox.assignedToast(items.length, sampleName(sampleId));
+        if (withUndo) {
+          record(msg, items.length, res.data.undoOps, rootId, {
+            emitDockFeedback: sameScope,
+            preserveError: true,
+          });
+        } else {
+          notify("success", msg);
+          if (sameScope) setDockFeedbackSafe({ tone: "success", text: msg, undoEntryId: null }, { preserveError: true });
+        }
+        markNeedsSync(false, startEpoch);
+        return true;
+      } catch (err) {
+        unregisterOptimisticOp(opId);
+        removePendingKeys(targetKeys);
+        const sameScope = startEpoch === scopeEpoch;
+        if (sameScope && opt) set(opt.rollback(get()));
+        const message = err instanceof Error ? err.message : "归类失败，已回滚";
+        notify("error", message);
+        if (sameScope) get().setDockFeedback({ tone: "error", text: message, undoEntryId: null });
+        return false;
+      }
+    });
+  },
 
   updateEcLink: async (params) => {
     const res = await hubEcUpdate({
@@ -1745,56 +2090,138 @@ export const useHubStore = create<HubState>((set, get) => {
     return true;
   },
 
-  ignoreByKeys: (itemKeys, reasonCode = "manual", reason = "", withUndo = true) => submit(0, async () => {
-    const inbox = get().inbox;
-    if (!inbox) return 0;
-    const keys = new Set(reasonCode === "manual" ? explicitKeys(get(), itemKeys) : itemKeys);
+  ignoreByKeys: (itemKeys, reasonCode = "manual", reason = "", withUndo = true) => {
+    const state = get();
+    const inbox = state.inbox;
+    if (!inbox) return Promise.resolve(0);
+    const pendingSet = new Set(state.pendingKeys);
+    const rawKeys = (reasonCode === "manual" ? explicitKeys(state, itemKeys) : itemKeys).filter((k) => !pendingSet.has(k));
+    const keys = new Set(rawKeys);
     const items: HubInboxIgnoreInput[] = [];
+    const targetKeys: string[] = [];
     for (const item of inbox.ecItems) {
-      if (keys.has(item.itemKey)) items.push({ itemKind: "ec", digest: item.digest, reasonCode, reason,
-        relativePath: item.relativePath, fileName: item.fileName });
+      if (keys.has(item.itemKey) && item.state !== "linked") {
+        items.push({
+          itemKind: "ec",
+          digest: item.digest,
+          reasonCode,
+          reason,
+          relativePath: item.relativePath,
+          fileName: item.fileName,
+        });
+        targetKeys.push(item.itemKey);
+      }
     }
     for (const item of inbox.xrdItems) {
-      if (keys.has(item.itemKey)) items.push({ itemKind: "xrd", datasetId: item.datasetId, reasonCode, reason, fileName: item.name });
-    }
-    if (!items.length) return 0;
-    const rootId = currentRoot();
-    const res = await hubInboxIgnore({ rootId, items });
-    if (!res.ok) {
-      notify("error", res.error);
-      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
-      return 0;
-    }
-    const count = res.data.ignored.length;
-    if (count) {
-      const message = HUB_COPY.inbox.prescreen.ignoredToast(count);
-      if (withUndo) {
-        record(message, count, res.data.undoOps, rootId);
-      } else {
-        notify("success", message);
-        get().setDockFeedback({ tone: "success", text: message, undoEntryId: null });
+      if (keys.has(item.itemKey) && item.state !== "linked") {
+        items.push({
+          itemKind: "xrd",
+          datasetId: item.datasetId,
+          reasonCode,
+          reason,
+          fileName: item.name,
+        });
+        targetKeys.push(item.itemKey);
       }
-      await get().syncAfterMutation({ reloadInbox: true });
     }
-    return count;
-  }),
+    if (!items.length) return Promise.resolve(0);
+    const rootId = currentRoot();
+    const startEpoch = scopeEpoch;
 
-  restoreByKeys: (itemKeys) => submit(0, async () => {
-    const keys = [...new Set(itemKeys)];
-    if (!keys.length) return 0;
-    const res = await hubInboxRestore({ itemKeys: keys });
-    if (!res.ok) {
-      notify("error", res.error);
-      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
-      return 0;
-    }
-    const count = res.data.restored.length;
-    if (count) {
-      record(HUB_COPY.inbox.restoredToast(count), count, res.data.undoOps);
-      await get().syncAfterMutation({ reloadInbox: true });
-    }
-    return count;
-  }),
+    const opt = applyOptimisticIgnore(state, targetKeys, reasonCode, reason);
+    if (opt) set(opt.patch);
+    const opId = registerOptimisticOp(startEpoch, (s) => applyOptimisticIgnore(s, targetKeys, reasonCode, reason));
+    addPendingKeys(targetKeys);
+
+    return enqueueMutation(async () => {
+      try {
+        const res = await hubInboxIgnore({ rootId, items });
+        unregisterOptimisticOp(opId);
+        removePendingKeys(targetKeys);
+        const sameScope = startEpoch === scopeEpoch;
+        if (!res.ok) {
+          if (sameScope && opt) set(opt.rollback(get()));
+          notify("error", res.error);
+          if (sameScope) get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+          return 0;
+        }
+        const count = res.data.ignored.length;
+        if (count) {
+          const message = HUB_COPY.inbox.prescreen.ignoredToast(count);
+          if (withUndo) {
+            record(message, count, res.data.undoOps, rootId, {
+              emitDockFeedback: sameScope,
+              preserveError: true,
+            });
+          } else {
+            notify("success", message);
+            if (sameScope) setDockFeedbackSafe({ tone: "success", text: message, undoEntryId: null }, { preserveError: true });
+          }
+          markNeedsSync(false, startEpoch);
+        } else if (sameScope && opt) {
+          set(opt.rollback(get()));
+        }
+        return count;
+      } catch (err) {
+        unregisterOptimisticOp(opId);
+        removePendingKeys(targetKeys);
+        const sameScope = startEpoch === scopeEpoch;
+        if (sameScope && opt) set(opt.rollback(get()));
+        const message = err instanceof Error ? err.message : "忽略失败，已回滚";
+        notify("error", message);
+        if (sameScope) get().setDockFeedback({ tone: "error", text: message, undoEntryId: null });
+        return 0;
+      }
+    });
+  },
+
+  restoreByKeys: (itemKeys) => {
+    const state = get();
+    const pendingSet = new Set(state.pendingKeys);
+    const keys = [...new Set(itemKeys)].filter((k) => !pendingSet.has(k));
+    if (!keys.length) return Promise.resolve(0);
+    const startEpoch = scopeEpoch;
+
+    const opt = applyOptimisticRestore(state, keys);
+    if (opt) set(opt.patch);
+    const opId = registerOptimisticOp(startEpoch, (s) => applyOptimisticRestore(s, keys));
+    addPendingKeys(keys);
+
+    return enqueueMutation(async () => {
+      try {
+        const res = await hubInboxRestore({ itemKeys: keys });
+        unregisterOptimisticOp(opId);
+        removePendingKeys(keys);
+        const sameScope = startEpoch === scopeEpoch;
+        if (!res.ok) {
+          if (sameScope && opt) set(opt.rollback(get()));
+          notify("error", res.error);
+          if (sameScope) get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+          return 0;
+        }
+        const count = res.data.restored.length;
+        if (count) {
+          record(HUB_COPY.inbox.restoredToast(count), count, res.data.undoOps, get().rootId, {
+            emitDockFeedback: sameScope,
+            preserveError: true,
+          });
+          markNeedsSync(false, startEpoch);
+        } else if (sameScope && opt) {
+          set(opt.rollback(get()));
+        }
+        return count;
+      } catch (err) {
+        unregisterOptimisticOp(opId);
+        removePendingKeys(keys);
+        const sameScope = startEpoch === scopeEpoch;
+        if (sameScope && opt) set(opt.rollback(get()));
+        const message = err instanceof Error ? err.message : "恢复失败，已回滚";
+        notify("error", message);
+        if (sameScope) get().setDockFeedback({ tone: "error", text: message, undoEntryId: null });
+        return 0;
+      }
+    });
+  },
 
   assignItemKeysToSample: async (itemKeys, sampleId) => {
     const keys = explicitKeys(get(), itemKeys);
@@ -1814,26 +2241,31 @@ export const useHubStore = create<HubState>((set, get) => {
   },
 
   createAndLinkItems: (input) => submit<HubCreateAndLinkResult | null>(null, async () => {
+    const startEpoch = scopeEpoch;
     const params = { rootId: currentRoot(), ...creationParams(get(), input) };
     const res = await hubCreateAndLink(params);
     if (!res.ok) {
       notify("error", res.error);
-      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      if (startEpoch === scopeEpoch) get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
       return null;
     }
     const data = res.data;
     if (data.ok && data.sample) {
-      record(HUB_COPY.inbox.assignedToast(data.linkedCount, data.sample.name), data.linkedCount, data.undoOps, params.rootId);
-      await get().syncAfterMutation();
+      record(HUB_COPY.inbox.assignedToast(data.linkedCount, data.sample.name), data.linkedCount, data.undoOps, params.rootId, {
+        emitDockFeedback: startEpoch === scopeEpoch,
+        preserveError: true,
+      });
+      markNeedsSync(false, startEpoch);
     }
     return data;
   }),
   batchCreateAndLinkGroups: (groups) => submit<HubBatchCreateResult | null>(null, async () => {
+    const startEpoch = scopeEpoch;
     const rootId = currentRoot();
     const res = await hubBatchCreateAndLink({ groups: groups.map((group) => creationParams(get(), group)), rootId });
     if (!res.ok) {
       notify("error", res.error);
-      get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
+      if (startEpoch === scopeEpoch) get().setDockFeedback({ tone: "error", text: res.error, undoEntryId: null });
       return null;
     }
     const successes = res.data.results.filter((r) => r.ok);
@@ -1847,17 +2279,22 @@ export const useHubStore = create<HubState>((set, get) => {
         count,
         successes.flatMap((r) => r.undoOps),
         rootId,
-        failedCount > 0
-          ? { feedbackTone: "warn", feedbackText: `${baseText}（${failedCount} 组未完成）` }
-          : undefined,
+        {
+          emitDockFeedback: startEpoch === scopeEpoch,
+          preserveError: true,
+          ...(failedCount > 0
+            ? { feedbackTone: "warn" as const, feedbackText: `${baseText}（${failedCount} 组未完成）` }
+            : {}),
+        },
       );
-      await get().syncAfterMutation();
-    } else if (failedCount > 0) {
+      markNeedsSync(false, startEpoch);
+    } else if (failedCount > 0 && startEpoch === scopeEpoch) {
       get().setDockFeedback({ tone: "error", text: `${failedCount} 组新建并归入失败`, undoEntryId: null });
     }
     return res.data;
   }),
   linkEcByFileIds: (input) => submit<HubLinkByFilesResult | null>(null, async () => {
+    const startEpoch = scopeEpoch;
     const params = { rootId: currentRoot(), ...input };
     const res = await hubEcLinkByFiles(params);
     if (!res.ok) {
@@ -1881,11 +2318,12 @@ export const useHubStore = create<HubState>((set, get) => {
             : {}),
         },
       );
-      await get().syncAfterMutation();
+      markNeedsSync(false, startEpoch);
     }
     return res.data;
   }),
   ignoreEcByFileIds: (input) => submit<HubIgnoreByFilesResult | null>(null, async () => {
+    const startEpoch = scopeEpoch;
     const params = { rootId: currentRoot(), ...input };
     const res = await hubInboxIgnoreByFiles(params);
     if (!res.ok) {
@@ -1902,7 +2340,7 @@ export const useHubStore = create<HubState>((set, get) => {
         params.rootId,
         { emitDockFeedback: false },
       );
-      await get().syncAfterMutation();
+      markNeedsSync(false, startEpoch);
     }
     return res.data;
   }),

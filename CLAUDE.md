@@ -374,6 +374,11 @@ Inspector 参数预设区、峰表双击左界/右界。
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
   v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
   `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **0.7.6 总样品库体验优化、收件箱百倍提速与 UI 规范全面收口（基于 v0.7.5，业务库维持 `SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1`）**:
+  - **档案/收件箱体验与新旧数据分流**:档案页去除「范围外」切片（始终完整展示已归档文件与成绩）并修复侧栏右键污染共享范围；收件箱按含测试程序的直接子文件夹命名打包且仅展示待归类新文件；档案左侧栏与样品内支持「新加入 / 已更新」分开标示、快速筛选、「本样标为已读」及剔除站实时同步；总览「新数据」拆解未归类 / 已归档新加入 / 已归档已更新。
+  - **收件箱归类百倍提速与流畅连贯重构**:后端 `ec_cache.py` 新增 `ec_tier1_summary` 轻摘要缓存与 5000 条内存 LRU（不升 `SCHEMA_VERSION` / `CEX_TIER1_SCHEMA_VER`），`hub_store.py` 合并冗余 IPC 并支持 `hub.ec_link(hydrate=False)`、`db.py` 启用 WAL `PRAGMA synchronous=NORMAL`（181 份真实数据实测单次归类后端 ~623 ms → ~4 ms）；前端新增 `app/src/features/hub/optimistic.ts`，实现 0 ms 乐观移除 + FIFO 顺序队列 + 精准回滚 + `1-9` 快捷槽常驻不跳高 + 不自动选下一张 + 保持磁吸模式。
+  - **UI 设计规范全面收口（P0/P1/P2）**:`hub.css` 纳入 `@layer components` 修复 Tailwind v4 覆盖，透明收窄液态玻璃明细浮窗不挤列，`SlimChart` X 轴防重叠，档案性能速览防永转，全站统一 3 档液态玻璃与语义色 Token、精简档案头部与圆角卡片、统一深色多选岛、1280 宽屏 `@container` 防溢出、最低 `11px` 字号与 WCAG AA 对比度、自绘圆角复选框/下拉框，文案收口至 `app/src/i18n/zh.ts`。
+  - **回归测试增量**:`engine/tests/test_item28_inbox_archive.py`、`engine/tests/test_item29_inbox_perf.py`、`app/tests/item28-inbox-archive-filter.test.cjs` 与 `app/tests/item29-inbox-optimistic-and-ui.test.cjs`。
 - **0.7.5 总样品库三页签整合、档案性能速览、精简性能总览与新数据一键预览（基于 v0.7.1，业务库维持 `SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1`）**:
   - **三页签整合与共享范围**:总样品库统一承载 `档案 | 性能总览 | 收件箱`（原电化学工作区重复的性能总览入口收敛至此），左侧文件夹右键仍直达同一页（样品库进默认按样品、文件夹右键进默认看单颗）；曲线返回与 `Alt+←` 精准回到原页签和原行；性能总览与总样品库共享文件夹范围并实时双向同步与持久化记忆。
   - **档案页轻量性能速览（`app/src/features/hub/performance/`）**:顶部最多展示 3 张按测试分类的速览卡（常规循环均值±偏差与代表、倍率关键档、GITT/活化/CV/EIS 摘要），关联行内附带关键成绩数字；分离「档案置顶」「设为该样品的代表」「移入剔除站」；已剔除/范围外/离线各自折叠；方案悬停支持「看同方案」。

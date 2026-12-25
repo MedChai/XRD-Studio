@@ -112,7 +112,7 @@ export function TrayShortcuts({ bound, fit, ...actions }: Actions & { bound: Bou
       <Popover.Portal><Popover.Content side="top" sideOffset={8} collisionPadding={12} className="capsule-popover hub-choices w-[252px]">
         {binding ? <>
           <label className="hub-line p-1">{t.chooseShortcut}
-            <select className="hub-input flex-1" value={index} onChange={e => setIndex(Number(e.target.value))}>
+            <select className="hub-select flex-1" value={index} onChange={e => setIndex(Number(e.target.value))}>
               {Array.from({length: MAX_TRAY_SLOTS}, (_, n) => {
                 const slot = bound.find(b => b.slotIndex === n);
                 return <option key={n} value={n}>{n + 1}{slot && ` · ${t.replace} ${slot.sample.name}`}</option>;

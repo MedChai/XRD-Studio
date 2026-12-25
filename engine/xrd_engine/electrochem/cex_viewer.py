@@ -171,6 +171,7 @@ PLOT_CACHE_LIMIT = 48
 PROTOCOL_CACHE_LIMIT = 512
 PROCEDURE_CACHE_LIMIT = 256
 TIER1_CACHE_LIMIT = 256
+SUMMARY_CACHE_LIMIT = 5000
 
 
 def _stamp(path: Path) -> tuple[int, int]:
@@ -183,6 +184,7 @@ class CexViewer:
         self._owns_disk_cache = disk_cache is None
         self.disk_cache = disk_cache if disk_cache is not None else EcDiskCache(store.root / "cache")
         self.tier1_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
+        self.summary_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
         self.store = store
         self.db = db
         self.directory = store.root / "cache" / f"cex-{uuid4().hex}"
@@ -459,6 +461,7 @@ class CexViewer:
         doc.info.update(massMg=verified.mass_mg, sha256=doc.digest)
         self.gitt_last.pop(doc.id, None)
         self.tier1_cache.pop((old_digest, "cex"), None)
+        self.summary_cache.pop((old_digest, "cex"), None)
         self.disk_cache.invalidate_path(doc.source)
         for cache_key in [k for k in self.gitt_cache if k[0] == old_digest]:
             self.gitt_cache.pop(cache_key, None)
@@ -811,10 +814,25 @@ class CexViewer:
 
     def clear_summary_caches(self) -> None:
         self.tier1_cache.clear()
+        self.summary_cache.clear()
         self._first_views.clear()
         self.activation_cache.clear()
         self.protocol_cache.clear()
         self.procedure_cache.clear()
+
+    def get_summary(self, digest: str, kind: str = "cex") -> dict | None:
+        key = (digest, kind)
+        data = self.summary_cache.get(key)
+        if data is not None:
+            self.summary_cache.move_to_end(key)
+        return data
+
+    def put_summary(self, digest: str, summary: dict, kind: str = "cex") -> None:
+        key = (digest, kind)
+        self.summary_cache[key] = summary
+        self.summary_cache.move_to_end(key)
+        if len(self.summary_cache) > SUMMARY_CACHE_LIMIT:
+            self.summary_cache.popitem(last=False)
 
     def get_tier1(self, digest: str, kind: str = "cex") -> dict | None:
         key = (digest, kind)
@@ -827,6 +845,7 @@ class CexViewer:
         key = (digest, kind)
         self.tier1_cache[key] = tier1
         self.tier1_cache.move_to_end(key)
+        self.summary_cache.pop(key, None)
         if len(self.tier1_cache) > TIER1_CACHE_LIMIT:
             self.tier1_cache.popitem(last=False)
 

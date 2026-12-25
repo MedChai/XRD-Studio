@@ -83,6 +83,8 @@ export function returnFromWorkspace(): boolean {
     sel.selectHub();
     void import("../hub/store").then(({ useHubStore }) => {
       const hs = useHubStore.getState();
+      // 通过返回入口重新进入 Hub 时，单次「仅看新加入」意图必须复位，避免收件箱卡在旧筛选。
+      if (hs.inboxOnlyNew) hs.setInboxOnlyNew(false);
       // 绝不回滚用户在其他页面主动更改过的共享范围，只恢复原页签与定位上下文
       if (ctx.hubTab === "overview") {
         const savedSnap = hs.newDataSnapshot;

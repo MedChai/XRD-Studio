@@ -449,15 +449,15 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
                     cancelPrewarm();
                     if (menuEntry.key !== "") {
                       overviewOpenReqIdRef.current += 1;
-                      // 左侧栏右键具体子文件夹：性能总览与总样品库共享同一份生效范围并持久化
+                      // 左侧栏右键具体子文件夹：本次临时查看该范围，不覆盖已保存的自定义范围
                       const rootName = root.path.split(/[\\/]/).pop() || root.path;
                       const nextTarget = buildCustomOverviewTarget(
                         { rootId: root.id, version: root.version },
                         { scopeKeys: [menuEntry.key], directKeys: [] },
                         rootName,
                       );
-                      useHubStore.getState().applyScope(nextTarget, { persist: true });
-                      openHubOverview({ entry: "folder_menu", testFilter: "all", scopeTarget: nextTarget, persistScope: true });
+                      useHubStore.getState().applyScope(nextTarget, { persist: false });
+                      openHubOverview({ entry: "folder_menu", testFilter: "all", scopeTarget: nextTarget, persistScope: false });
                       return;
                     }
                     const saved = readSavedCustomScope(root.id);

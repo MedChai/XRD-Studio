@@ -1,15 +1,19 @@
 import * as Popover from "@radix-ui/react-popover";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { ArrowLeft, Check, ChevronDown, ChevronRight, FolderInput, Sparkles } from "lucide-react";
 import { CapsuleButton, CapsuleIsland, CapsuleSegment } from "../../../components/CapsuleIsland";
+import { FloatingCapsuleDock } from "../../../components/FloatingCapsuleDock";
 import { Button } from "../../../components/controls";
+import { t } from "../../../i18n";
 import type { HubSample, HubScheme } from "../../../types/hub";
 import { isCexSummary, isCvSummary, isEisSummary, type OverviewRow } from "../../echem/overview/model";
 import type { SlimNewDataTab, SlimSampleInfo } from "./slimOverviewModel";
 
+const nt = t.slimOverview.newData;
+
 function formatNewDataResult(row: OverviewRow): string {
-  if (row.state === "pending" || row.state === "loading") return "正在读取…";
-  if (row.state === "error") return row.error || "读取失败";
+  if (row.state === "pending" || row.state === "loading") return nt.loading;
+  if (row.state === "error") return row.error || nt.readFailed;
   if (isCexSummary(row)) {
     const s = row.summary;
     const parts: string[] = [];
@@ -21,11 +25,11 @@ function formatNewDataResult(row: OverviewRow): string {
     if (s.endSqDischarge != null && s.massMg && s.massMg > 0) {
       parts.push(`末放 ${s.endSqDischarge.toFixed(1)} mAh/g`);
     } else if (row.hasNoDischarge) {
-      parts.push("未放电");
+      parts.push(nt.noDischarge);
     } else if (!s.massMg) {
-      parts.push("缺质量");
+      parts.push(nt.missingMass);
     }
-    return parts.join(" · ") || "常规记录";
+    return parts.join(" · ") || nt.normalRecord;
   }
   if (isCvSummary(row)) {
     const s = row.summary;
@@ -38,7 +42,7 @@ function formatNewDataResult(row: OverviewRow): string {
     const s = row.summary;
     return `EIS · ${s.freqMinHz}–${s.freqMaxHz} Hz`;
   }
-  return "待核对";
+  return nt.pendingCheck;
 }
 
 function AssignSampleMenu({
@@ -61,7 +65,7 @@ function AssignSampleMenu({
       <Popover.Trigger asChild>
         <button type="button" className="hub-action text-[11px] text-[var(--accent)]">
           <FolderInput size={12} />
-          归入样品
+          {nt.assignSample}
         </button>
       </Popover.Trigger>
       <Popover.Portal>
@@ -69,12 +73,12 @@ function AssignSampleMenu({
           <input
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="搜样品名…"
+            placeholder={nt.searchSamplePlaceholder}
             className="hub-input text-[11.5px]"
           />
           <div className="flex max-h-52 flex-col gap-0.5 overflow-y-auto">
             {visible.length === 0 ? (
-              <span className="hub-muted p-1.5 text-[11px]">暂无匹配样品</span>
+              <span className="hub-muted p-1.5 text-[11px]">{nt.noMatchSample}</span>
             ) : (
               visible.map((s) => (
                 <button
@@ -87,7 +91,7 @@ function AssignSampleMenu({
                   }}
                 >
                   <span className="truncate">{s.name}</span>
-                  <span className="hub-muted truncate text-[10px]">{schemeById.get(s.schemeId) ?? ""}</span>
+                  <span className="hub-muted truncate text-[11px]">{schemeById.get(s.schemeId) ?? ""}</span>
                 </button>
               ))
             )}
@@ -99,6 +103,7 @@ function AssignSampleMenu({
 }
 
 export interface NewDataPreviewBarProps {
+  navigation?: ReactNode;
   tab: SlimNewDataTab;
   onTabChange: (tab: SlimNewDataTab) => void;
   totalCount: number;
@@ -110,13 +115,16 @@ export interface NewDataPreviewBarProps {
   schemes: readonly HubScheme[];
   samples: readonly HubSample[];
   loading: boolean;
+  pendingNewCount?: number;
   onBack: () => void;
+  onGoInbox?: () => void;
   onViewCurve: (row: OverviewRow) => void;
   onAssignRow: (row: OverviewRow, sampleId: number) => void;
   onMarkSeenRows: (rows: readonly OverviewRow[]) => void;
 }
 
 export function NewDataPreviewBar({
+  navigation,
   tab,
   onTabChange,
   totalCount,
@@ -128,7 +136,9 @@ export function NewDataPreviewBar({
   schemes,
   samples,
   loading,
+  pendingNewCount = 0,
   onBack,
+  onGoInbox,
   onViewCurve,
   onAssignRow,
   onMarkSeenRows,
@@ -152,11 +162,11 @@ export function NewDataPreviewBar({
           <span
             className={
               isNew
-                ? "hub-inline-chip hub-inline-chip-accent"
-                : "hub-inline-chip hub-inline-chip-warn"
+                ? "hub-inline-chip hub-inline-chip-new"
+                : "hub-inline-chip hub-inline-chip-updated"
             }
           >
-            {isNew ? "新加入" : "有更新"}
+            {isNew ? nt.statusNew : nt.statusUpdated}
           </span>
         </td>
         <td className="min-w-[180px] max-w-[320px] px-2 py-2">
@@ -168,23 +178,23 @@ export function NewDataPreviewBar({
           >
             {row.fileName}
           </button>
-          <div className="hub-muted truncate text-[10.5px]">{row.folderPath || "根目录"}</div>
+          <div className="hub-muted truncate text-[11px]">{row.folderPath || t.slimOverview.table.rootDir}</div>
         </td>
         <td className="min-w-[140px] px-2 py-2 text-[11.5px]">
           {info ? (
-            <span>已归入 {info.sampleName}</span>
+            <span>{nt.linkedTo(info.sampleName)}</span>
           ) : (
-            <span className="hub-warn">待归类</span>
+            <span className="hub-muted">{nt.pendingAssign}</span>
           )}
-          {isFolded && <span className="hub-inline-chip ml-1.5">已剔除/忽略</span>}
+          {isFolded && <span className="hub-inline-chip ml-1.5">{nt.excludedOrIgnored}</span>}
         </td>
         <td className="px-2 py-2 text-[11.5px] tabular-nums">
           {formatNewDataResult(row)}
         </td>
-        <td className="w-[210px] px-3 py-2">
-          <div className="flex items-center justify-end gap-1">
+        <td className="w-[216px] px-3 py-2">
+          <div className="flex items-center justify-start gap-1">
             <button type="button" className="hub-action text-[11px] text-[var(--accent)]" onClick={() => onViewCurve(row)}>
-              看曲线
+              {nt.viewCurve}
             </button>
             {!info && (
               <AssignSampleMenu
@@ -193,9 +203,9 @@ export function NewDataPreviewBar({
                 onAssign={(sampleId) => onAssignRow(row, sampleId)}
               />
             )}
-            <button type="button" className="hub-action text-[11px]" onClick={() => onMarkSeenRows([row])}>
+            <button type="button" className="hub-action ml-auto text-[11px]" onClick={() => onMarkSeenRows([row])}>
               <Check size={12} />
-              已读
+              {nt.markRead}
             </button>
           </div>
         </td>
@@ -204,57 +214,70 @@ export function NewDataPreviewBar({
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2 px-4 pb-4 pt-14" data-newdata-preview="true">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+    <div className="relative flex min-h-0 flex-1 flex-col gap-2 px-4 pb-4 pt-14" data-newdata-preview="true">
+      <FloatingCapsuleDock position="top" align="between" offsetPx={10} innerClassName="hub-toolbar">
+        <div className="hub-pills min-w-0">
+          {navigation}
           <CapsuleIsland size="sm" className="hub-pill">
-            <CapsuleButton onClick={onBack} title="返回并恢复进入前的筛选和选择">
+            <CapsuleButton onClick={onBack} title={nt.backTitle}>
               <ArrowLeft size={13} />
-              返回
+              {nt.back}
             </CapsuleButton>
           </CapsuleIsland>
           <CapsuleIsland size="sm" className="hub-pill">
             <CapsuleSegment>
               <CapsuleButton active={tab === "all"} onClick={() => onTabChange("all")}>
-                全部 {totalCount}
+                {nt.tabAll(totalCount)}
               </CapsuleButton>
               <CapsuleButton active={tab === "new"} onClick={() => onTabChange("new")}>
-                新加入 {newCount}
+                {nt.tabNew(newCount)}
               </CapsuleButton>
               <CapsuleButton active={tab === "updated"} onClick={() => onTabChange("updated")}>
-                有更新 {updatedCount}
+                {nt.tabUpdated(updatedCount)}
               </CapsuleButton>
             </CapsuleSegment>
           </CapsuleIsland>
+          {pendingNewCount > 0 && onGoInbox && (
+            <CapsuleIsland size="sm" className="hub-pill hub-new-pill is-pop">
+              <CapsuleButton accent data-newdata-go-inbox="true" title={nt.goInboxTitle} onClick={onGoInbox}>
+                <FolderInput size={12} />
+                <span className="tabular-nums">{nt.goInbox(pendingNewCount)}</span>
+              </CapsuleButton>
+            </CapsuleIsland>
+          )}
         </div>
 
-        <Button
-          kind="primary"
-          disabled={displayedCount === 0}
-          onClick={markVisible}
-          data-newdata-mark-visible="true"
-        >
-          <Check size={13} />
-          本页已显示的 {displayedCount} 份标为已读
-        </Button>
-      </div>
+        <div className="hub-pills shrink-0">
+          <CapsuleIsland size="sm" className="hub-pill">
+            <CapsuleButton
+              primary
+              disabled={displayedCount === 0}
+              onClick={markVisible}
+              data-newdata-mark-visible="true"
+            >
+              <Check size={13} />
+              <span className="tabular-nums">{nt.markVisibleRead(displayedCount)}</span>
+            </CapsuleButton>
+          </CapsuleIsland>
+        </div>
+      </FloatingCapsuleDock>
 
       {!loading && totalCount === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-[var(--radius-card)] border border-[var(--divider)] bg-[var(--bg-panel)] p-8">
           <Sparkles size={24} className="text-[var(--accent)]" />
-          <p className="text-[14px] font-medium">这次的新数据都看过了</p>
-          <Button kind="secondary" onClick={onBack}>返回性能总览</Button>
+          <p className="text-[14px] font-medium">{nt.allReadTitle}</p>
+          <Button kind="secondary" onClick={onBack}>{nt.backToOverview}</Button>
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-auto rounded-[var(--radius-card)] border border-[var(--divider)] bg-[var(--bg-panel)]">
           <table className="w-full border-collapse text-left text-[12px]">
             <thead className="sticky top-0 z-10 border-b border-[var(--divider)] bg-[var(--bg-sidebar)] text-[11px] text-[var(--text-secondary)]">
               <tr>
-                <th className="px-3 py-2 font-medium">状态</th>
-                <th className="px-2 py-2 font-medium">文件</th>
-                <th className="px-2 py-2 font-medium">样品归属</th>
-                <th className="px-2 py-2 font-medium">最新结果</th>
-                <th className="px-3 py-2 text-right font-medium">操作</th>
+                <th className="px-3 py-2 font-medium">{nt.colStatus}</th>
+                <th className="px-2 py-2 font-medium">{nt.colFile}</th>
+                <th className="px-2 py-2 font-medium">{nt.colOwnership}</th>
+                <th className="px-2 py-2 font-medium">{nt.colResult}</th>
+                <th className="w-[216px] px-3 py-2 text-left font-medium">{nt.colAction}</th>
               </tr>
             </thead>
             <tbody>
@@ -269,7 +292,7 @@ export function NewDataPreviewBar({
                       onClick={() => setFoldedOpen((v) => !v)}
                     >
                       {showFolded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                      另有 {excludedOrIgnoredRows.length} 份已剔除或已忽略
+                      {nt.foldedCount(excludedOrIgnoredRows.length)}
                     </button>
                   </td>
                 </tr>

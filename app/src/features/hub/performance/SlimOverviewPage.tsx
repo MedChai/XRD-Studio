@@ -13,6 +13,7 @@ import {
 import { CapsuleButton, CapsuleIsland } from "../../../components/CapsuleIsland";
 import { Button } from "../../../components/controls";
 import { FloatingCapsuleDock } from "../../../components/FloatingCapsuleDock";
+import { t } from "../../../i18n";
 import { ecOverviewExport, ecOverviewList } from "../../../services/engine";
 import { hubEcLink } from "../../../services/hubApi";
 import { useSelectionStore, useUiStore } from "../../../stores";
@@ -80,6 +81,7 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
 
   const overviewRows = useOverviewStore((s) => s.rows);
   const overviewTarget = useOverviewStore((s) => s.target);
+  const overviewError = useOverviewStore((s) => s.error);
   const loadingList = useOverviewStore((s) => s.loadingList);
   const loadingBatch = useOverviewStore((s) => s.loadingBatch);
   const batchDone = useOverviewStore((s) => s.batchDone);
@@ -584,14 +586,20 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
     if (newDataActive) void loadNewDataList();
   }, [scopeTarget, loadTarget, refreshUnreadSummary, newDataActive, loadNewDataList]);
 
-  if (effectiveRootId == null || !scopeTarget) {
+  const st = t.slimOverview;
+  const folderMissing =
+    effectiveRootId == null
+    || !scopeTarget
+    || (!watchRoot && overviewRows.length === 0 && !loadingList && !loadingBatch && Boolean(overviewError));
+
+  if (folderMissing) {
     return (
       <div className="relative flex min-h-0 flex-1 flex-col">
         <FloatingCapsuleDock position="top" align="left" offsetPx={10}>{navigation}</FloatingCapsuleDock>
         <div className="hub-muted flex flex-1 flex-col items-center justify-center gap-3 p-6">
-          <p className="text-[13px]">还没有选择电化学监控文件夹，请先去左侧选择文件夹。</p>
+          <p className="text-[13px]">{st.noFolderHint}</p>
           <Button kind="secondary" onClick={() => useSelectionStore.getState().selectCex()}>
-            去选电化学文件夹
+            {st.chooseFolder}
           </Button>
         </div>
       </div>
@@ -599,8 +607,8 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
   }
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-app)]" data-slim-overview-page="true">
-      {!newDataActive ? (
+    <div className="hub-slim-canvas relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-app)]" data-slim-overview-page="true">
+      {!newDataActive && (
         <SlimFilters
           navigation={navigation}
           scopeTarget={scopeTarget}
@@ -643,12 +651,11 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
           onExportCurrent={() => void handleExport(false)}
           onRefresh={handleRefresh}
         />
-      ) : (
-        <FloatingCapsuleDock position="top" align="left" offsetPx={10}>{navigation}</FloatingCapsuleDock>
       )}
 
       {newDataActive ? (
         <NewDataPreviewBar
+          navigation={navigation}
           tab={newDataTab}
           onTabChange={setNewDataTab}
           totalCount={newDataParts.totalCount}
@@ -660,19 +667,23 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
           schemes={schemes}
           samples={samples}
           loading={newDataLoading}
+          pendingNewCount={unreadSummary?.pendingNewCount ?? 0}
           onBack={exitNewDataPreview}
+          onGoInbox={() => {
+            useHubStore.getState().openInbox("ec", "pending", { onlyNew: true });
+          }}
           onViewCurve={handleOpenCurve}
           onAssignRow={(row, sampleId) => void handleAssignRowToSample(row, sampleId)}
           onMarkSeenRows={(rows) => void handleMarkSeenRows(rows)}
         />
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col pt-12">
+        <div className="flex min-h-0 flex-1 flex-col pt-14">
           {undoExclude && (
             <div className="mx-3 mt-1 flex items-center gap-2 rounded-lg border border-[var(--divider)] bg-[var(--bg-panel)] px-3 py-1.5 text-[11.5px]" role="status">
-              <span>已将 {undoExclude.count} 份文件移入剔除站</span>
+              <span>{st.excludedToast(undoExclude.count)}</span>
               <button type="button" className="hub-action ml-auto text-[var(--accent)]" onClick={() => void handleUndoExclude()}>
                 <RotateCcw size={12} />
-                撤销
+                {st.undo}
               </button>
               <button type="button" className="hub-action" onClick={() => setUndoExclude(null)}><X size={12} /></button>
             </div>
@@ -733,30 +744,30 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
         </div>
       )}
 
-      {/* 底部浮空操作岛：仅在有勾选时弹出 */}
+      {/* 底部浮空操作岛：仅在有勾选时弹出（与收件箱一致走 dark tone） */}
       {!newDataActive && selectedIds.size > 0 && (
         <FloatingCapsuleDock position="bottom" align="center" offsetPx={12}>
-          <CapsuleIsland size="md" className="hub-island" data-slim-selection-dock="true">
-            <span className="px-2 text-[12px] font-medium tabular-nums">已选 {selectedIds.size} 份</span>
-            <CapsuleButton onClick={handleCompareSelected}>
+          <CapsuleIsland size="md" tone="dark" className="hub-island" data-slim-selection-dock="true">
+            <span className="px-2 text-[12px] font-medium tabular-nums">{st.selectedCount(selectedIds.size)}</span>
+            <CapsuleButton tone="dark" onClick={handleCompareSelected}>
               <GitCompare size={13} />
-              对比曲线
+              {st.compareCurves}
             </CapsuleButton>
-            <CapsuleButton onClick={() => void handleExport(true)}>
+            <CapsuleButton tone="dark" onClick={() => void handleExport(true)}>
               <Download size={13} />
-              导出所选
+              {st.exportSelected}
             </CapsuleButton>
 
             <Popover.Root open={excludePopoverOpen} onOpenChange={setExcludePopoverOpen}>
               <Popover.Trigger asChild>
-                <CapsuleButton className="text-[var(--danger)]">
+                <CapsuleButton tone="dark" className="text-[var(--danger)]">
                   <Trash2 size={13} />
-                  移入剔除站
+                  {st.moveToTrash}
                 </CapsuleButton>
               </Popover.Trigger>
               <Popover.Portal>
                 <Popover.Content side="top" sideOffset={8} className="hub-popup flex w-64 flex-col gap-2 p-2.5 text-[11.5px]">
-                  <div className="font-medium">选择剔除理由</div>
+                  <div className="font-medium">{st.chooseExcludeReason}</div>
                   <div className="flex flex-wrap gap-1">
                     {BULK_EXCLUDE_QUICK_REASONS.map((r) => (
                       <button key={r} type="button" className="hub-chip h-[22px] text-[11px]" onClick={() => void handleBulkExclude(r)}>
@@ -768,10 +779,10 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
                     <input
                       value={excludeCustomReason}
                       onChange={(e) => setExcludeCustomReason(e.target.value)}
-                      placeholder="其他理由（选填）"
+                      placeholder={st.otherReasonPlaceholder}
                       className="hub-input flex-1 text-[11.5px]"
                     />
-                    <button type="submit" className="hub-action text-[var(--danger)]">确定</button>
+                    <button type="submit" className="hub-action text-[var(--danger)]">{st.confirm}</button>
                   </form>
                 </Popover.Content>
               </Popover.Portal>
@@ -779,9 +790,9 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
 
             <Popover.Root open={assignOpen} onOpenChange={setAssignOpen}>
               <Popover.Trigger asChild>
-                <CapsuleButton title="更多批量操作">
+                <CapsuleButton tone="dark" title={st.moreBatchTitle}>
                   <MoreHorizontal size={13} />
-                  更多
+                  {st.more}
                 </CapsuleButton>
               </Popover.Trigger>
               <Popover.Portal>
@@ -795,17 +806,17 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
                     }}
                   >
                     <Check size={12} />
-                    标为已读
+                    {t.slimOverview.newData.markRead}
                   </button>
                   <div className="border-t border-[var(--divider)] pt-1.5">
                     <div className="hub-muted mb-1 flex items-center gap-1 text-[11px]">
                       <FolderInput size={11} />
-                      归入样品
+                      {t.slimOverview.newData.assignSample}
                     </div>
                     <input
                       value={assignSearch}
                       onChange={(e) => setAssignSearch(e.target.value)}
-                      placeholder="搜样品…"
+                      placeholder={t.slimOverview.newData.searchSamplePlaceholder}
                       className="hub-input mb-1 w-full text-[11px]"
                     />
                     <div className="max-h-36 overflow-y-auto flex flex-col gap-0.5">
@@ -832,7 +843,7 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
               </Popover.Portal>
             </Popover.Root>
 
-            <CapsuleButton onClick={() => setSelectedIds(new Set())}>取消</CapsuleButton>
+            <CapsuleButton tone="dark" onClick={() => setSelectedIds(new Set())}>{t.hubCopy.sample.cancel}</CapsuleButton>
           </CapsuleIsland>
         </FloatingCapsuleDock>
       )}

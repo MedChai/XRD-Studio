@@ -92,7 +92,7 @@ export function CreateAndLinkDialog({ packs, slot, close, archive = false, visib
       <fieldset className="hub-form" disabled={busy}>
         {changed ? <p role="alert" className="hub-warn">{t.selectionChanged}</p> : keys.length > 0 && <p className="hub-muted">{t.taking(keys.length)}</p>}
         {schemes.length ? <label>{HUB_COPY.scheme.section}
-          <select className="hub-input" value={schemeId ?? ""} onChange={e => { setSchemeId(Number(e.target.value)); setConflict(undefined); }}>
+          <select className="hub-select" value={schemeId ?? ""} onChange={e => { setSchemeId(Number(e.target.value)); setConflict(undefined); }}>
             {schemes.map(sc => <option key={sc.id} value={sc.id}>{sc.name}</option>)}
           </select>
         </label> : <label>{t.firstScheme}<input className="hub-input" value={newScheme} onChange={e => { setNewScheme(e.target.value); setConflict(undefined); }}/></label>}

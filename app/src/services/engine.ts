@@ -1398,7 +1398,7 @@ async function mockCommand(
         path: String(payload.path ?? "mock_backup.xrdpkg"),
         manifest: {
           formatVersion: 1,
-          appVersion: "0.7.5",
+          appVersion: "0.7.6",
           scope: "library",
           exportedAt: new Date().toISOString(),
           includeTrash: false,

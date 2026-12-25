@@ -29,6 +29,11 @@ function createLoader() {
     if (!resolved) return require(relPath);
 
     const source = readFileSync(resolved, "utf8");
+    if (resolved.endsWith(".json")) {
+      const parsed = JSON.parse(source);
+      cache.set(absPath, { exports: parsed });
+      return parsed;
+    }
     const compiled = ts.transpileModule(source, {
       fileName: resolved,
       compilerOptions: {

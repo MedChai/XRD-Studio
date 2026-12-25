@@ -194,14 +194,14 @@ export function XrdQuickAssignPopover({
           align={align}
           sideOffset={6}
           onClick={(e) => e.stopPropagation()}
-          className="z-50 w-72 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-2.5 shadow-[var(--shadow-dialog)] backdrop-blur-2xl"
+          className="capsule-popover z-50 w-72 p-2.5"
         >
           <div className="mb-2 flex items-center justify-between gap-2 text-[12px]">
             <span className="font-semibold text-[var(--text-primary)]">
               {title ?? (isBatch ? `批量归入 ${ids.length} 条谱图` : HUB_COPY.xrd.assignTitle)}
             </span>
             {isBatch && (
-              <span className="shrink-0 rounded bg-[var(--selected)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+              <span className="shrink-0 rounded bg-[var(--selected)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
                 {ids.length} 条
               </span>
             )}
@@ -226,7 +226,7 @@ export function XrdQuickAssignPopover({
           </div>
 
           {isBatch ? (
-            <div className="mb-2 text-[10px] text-[var(--text-tertiary)]">
+            <div className="mb-2 text-[11px] text-[var(--text-tertiary)]">
               批量归入不自动设主代表谱图，归入后可按单条指定。
             </div>
           ) : (
@@ -235,7 +235,7 @@ export function XrdQuickAssignPopover({
                 type="checkbox"
                 checked={setPrimary}
                 onChange={(e) => setSetPrimary(e.target.checked)}
-                className="accent-[var(--accent)]"
+                className="hub-checkbox"
               />
               <Star size={11} className="text-[var(--warning)]" />
               <span>{HUB_COPY.xrd.assignPrimary}</span>
@@ -263,7 +263,7 @@ export function XrdQuickAssignPopover({
                 ) : (
                   grouped.map(({ scheme, samples: ss }) => (
                     <div key={scheme.id} className="mb-1 last:mb-0">
-                      <div className="px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-tertiary)]">
+                      <div className="px-1.5 py-0.5 text-[11px] font-semibold text-[var(--text-tertiary)]">
                         {scheme.name}
                       </div>
                       {ss.map((sample) => {
@@ -326,7 +326,7 @@ export function XrdQuickAssignPopover({
                 <select
                   value={selectedSchemeId}
                   onChange={(e) => setSelectedSchemeId(e.target.value)}
-                  className="cex-input h-7 w-full text-[11px]"
+                  className="hub-select h-7 w-full text-[11px]"
                 >
                   {schemes.map((sc) => (
                     <option key={sc.id} value={String(sc.id)}>{sc.name}</option>
@@ -406,7 +406,7 @@ export function XrdHubTagsPopover({
           e.stopPropagation();
           jump(first.sampleId);
         }}
-        className="tr flex max-w-[82px] shrink-0 items-center gap-0.5 rounded-full bg-[var(--selected)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:opacity-80"
+        className="tr flex max-w-[82px] shrink-0 items-center gap-0.5 rounded-full bg-[var(--selected)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:opacity-80"
       >
         <span className="truncate">{first.sampleName}</span>
       </button>
@@ -420,7 +420,7 @@ export function XrdHubTagsPopover({
           type="button"
           title={`${tooltip}\n点击查看全部 ${tags.length} 个归属样品`}
           onClick={(e) => e.stopPropagation()}
-          className="tr flex max-w-[92px] shrink-0 items-center gap-0.5 rounded-full bg-[var(--selected)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:opacity-80"
+          className="tr flex max-w-[92px] shrink-0 items-center gap-0.5 rounded-full bg-[var(--selected)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:opacity-80"
         >
           <span className="truncate">{first.sampleName}</span>
           <span className="shrink-0 font-semibold">+{tags.length - 1}</span>
@@ -431,9 +431,9 @@ export function XrdHubTagsPopover({
           align="start"
           sideOffset={4}
           onClick={(e) => e.stopPropagation()}
-          className="z-50 w-60 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-1.5 text-[12px] shadow-[var(--shadow-dialog)] backdrop-blur-2xl"
+          className="capsule-popover z-50 w-60 p-1.5 text-[12px]"
         >
-          <div className="mb-1 border-b border-[var(--divider)] px-2 pb-1 text-[10px] font-semibold text-[var(--text-tertiary)]">
+          <div className="mb-1 border-b border-[var(--divider)] px-2 pb-1 text-[11px] font-semibold text-[var(--text-tertiary)]">
             已归入 {tags.length} 个样品（点击跳转）
           </div>
           {tags.map((tag) => (
@@ -450,7 +450,7 @@ export function XrdHubTagsPopover({
                 <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
                   {tag.sampleName}
                 </div>
-                <div className="truncate text-[10px] text-[var(--text-tertiary)]">
+                <div className="truncate text-[11px] text-[var(--text-tertiary)]">
                   {tag.schemeName} · {HUB_COPY.xrd.roles[tag.role]}{tag.isPrimary ? " · 主代表" : ""}
                 </div>
               </div>

@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { CapsuleButton, CapsuleIsland } from "../../../components/CapsuleIsland";
 import { FloatingCapsuleDock } from "../../../components/FloatingCapsuleDock";
+import { t } from "../../../i18n";
 import type { HubSample, HubScheme, HubSchemeSampleRef } from "../../../types/hub";
 import type { WatchUnreadSummaryResponse } from "../../echem/folderWatch";
 import type { HubSchemeFilter, OverviewTarget } from "../../echem/overview/model";
@@ -23,6 +24,8 @@ import {
   type SlimConditionOption,
   type SlimTestFilter,
 } from "./slimOverviewModel";
+
+const ft = t.slimOverview.filters;
 
 const TEST_ORDER: SlimTestFilter[] = [
   "cycling",
@@ -127,11 +130,11 @@ function SampleSchemeContent({
         <input
           value={q}
           onChange={(e) => setQ(e.target.value)}
-          placeholder="搜索方案或样品…"
+          placeholder={ft.searchSchemePlaceholder}
           className="w-full bg-transparent text-[12px] outline-none"
         />
         {q && (
-          <button type="button" onClick={() => setQ("")} aria-label="清空" className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)]">
+          <button type="button" onClick={() => setQ("")} aria-label={ft.clear} className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)]">
             <X size={11} />
           </button>
         )}
@@ -143,7 +146,7 @@ function SampleSchemeContent({
           aria-pressed={schemeFilter === "all" && sampleFilter === "all"}
           onClick={() => pick(() => { onSelectSample("all"); onSelectScheme("all"); })}
         >
-          全部方案与样品
+          {ft.allSchemesAndSamples}
         </button>
         <button
           type="button"
@@ -151,7 +154,7 @@ function SampleSchemeContent({
           aria-pressed={schemeFilter === "unlinked" && sampleFilter === "all"}
           onClick={() => pick(() => { onSelectSample("all"); onSelectScheme("unlinked"); })}
         >
-          仅未归类文件
+          {ft.onlyUnlinked}
         </button>
         {filteredSchemes.map(({ scheme, own, refs: refList }) => (
           <div key={scheme.id} className="mt-1 border-t border-[var(--divider)] pt-1">
@@ -163,7 +166,7 @@ function SampleSchemeContent({
             >
               <i className="size-2 shrink-0 rounded-sm" style={{ background: scheme.color || "var(--accent)" }} />
               <span className="truncate">{scheme.name}</span>
-              <span className="hub-muted ml-auto text-[10.5px] font-normal">含对照</span>
+              <span className="hub-muted ml-auto text-[11px] font-normal">{ft.includeRef}</span>
             </button>
             <div className="ml-2 flex flex-col gap-0.5">
               {own.map((s) => (
@@ -187,7 +190,7 @@ function SampleSchemeContent({
                   onClick={() => pick(() => { onSelectScheme("all"); onSelectSample(sample.id); })}
                 >
                   <span className="truncate">{sample.name}</span>
-                  <span className="ml-auto rounded bg-[var(--hover)] px-1 text-[10px]">{ref.refLabel || "对照"}</span>
+                  <span className="ml-auto rounded bg-[var(--hover)] px-1 text-[11px]">{ref.refLabel || ft.refBadge}</span>
                 </button>
               ))}
             </div>
@@ -235,8 +238,8 @@ function TestMenuContent({
       ))}
       {testFilter === "cycling" && conditions.length > 0 && (
         <div className="mt-1 border-t border-[var(--divider)] pt-1">
-          <div className="px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-tertiary)]">
-            循环工况（倍率与电压）
+          <div className="px-2 py-0.5 text-[11px] font-medium text-[var(--text-tertiary)]">
+            {ft.cyclingConditions}
           </div>
           <button
             type="button"
@@ -244,7 +247,7 @@ function TestMenuContent({
             aria-pressed={!conditionKey}
             onClick={() => { onSelectCondition(""); onDone?.(); }}
           >
-            <span>全部工况</span>
+            <span>{ft.allConditions}</span>
           </button>
           {conditions.map((cond) => (
             <button
@@ -255,7 +258,7 @@ function TestMenuContent({
               onClick={() => { onSelectCondition(cond.key); onDone?.(); }}
             >
               <span className="truncate">{cond.label}</span>
-              <span className="hub-muted tabular-nums text-[10.5px]">{cond.count}</span>
+              <span className="hub-muted tabular-nums text-[11px]">{cond.count}</span>
             </button>
           ))}
         </div>
@@ -311,10 +314,10 @@ export function SlimFilters(props: SlimFiltersProps) {
   const sampleLabel = selectedSampleName
     ? selectedSampleName
     : schemeFilter === "unlinked"
-      ? "未归类"
+      ? ft.unlinked
       : selectedSchemeName
-        ? `方案 · ${selectedSchemeName}`
-        : "方案或样品";
+        ? ft.schemePrefix(selectedSchemeName)
+        : ft.schemeOrSample;
 
   const activeCondLabel = conditionKey ? conditions.find((c) => c.key === conditionKey)?.label : null;
   const testLabel = activeCondLabel ? `${SLIM_TEST_LABELS[testFilter]} · ${activeCondLabel}` : SLIM_TEST_LABELS[testFilter];
@@ -337,7 +340,7 @@ export function SlimFilters(props: SlimFiltersProps) {
               variant="capsule"
               target={scopeTarget}
               rootName={rootName}
-              tooltipPrefix="当前共享文件夹范围"
+              tooltipPrefix={ft.scopePrefix}
               onApply={onApplyScope}
               onClear={hasScopedFilter ? onClearScope : undefined}
             />
@@ -349,7 +352,7 @@ export function SlimFilters(props: SlimFiltersProps) {
           <Popover.Root open={schemeOpen} onOpenChange={setSchemeOpen}>
             <Popover.Trigger asChild>
               <CapsuleIsland size="sm" className="hub-pill">
-                <CapsuleButton active={sampleFilter !== "all" || schemeFilter !== "all"} title="筛选方案或样品">
+                <CapsuleButton active={sampleFilter !== "all" || schemeFilter !== "all"} title={ft.filterSchemeTitle}>
                   <span className="max-w-[126px] truncate">{sampleLabel}</span>
                   <ChevronDown size={12} />
                 </CapsuleButton>
@@ -374,7 +377,7 @@ export function SlimFilters(props: SlimFiltersProps) {
           <Popover.Root open={testOpen} onOpenChange={setTestOpen}>
             <Popover.Trigger asChild>
               <CapsuleIsland size="sm" className="hub-pill">
-                <CapsuleButton active={testFilter !== "all"} title="选择测试类型与工况">
+                <CapsuleButton active={testFilter !== "all"} title={ft.filterTestTitle}>
                   <span className="max-w-[152px] truncate">{testLabel}</span>
                   <ChevronDown size={12} />
                 </CapsuleButton>
@@ -401,9 +404,9 @@ export function SlimFilters(props: SlimFiltersProps) {
           <Popover.Root open={narrowOpen} onOpenChange={setNarrowOpen}>
             <Popover.Trigger asChild>
               <CapsuleIsland size="sm" className="hub-pill">
-                <CapsuleButton active={activeFilterCount > 0} title="筛选方案与测试">
+                <CapsuleButton active={activeFilterCount > 0} title={ft.filterNarrowTitle}>
                   <Filter size={13} />
-                  <span>筛选{activeFilterCount > 0 ? ` ${activeFilterCount}` : ""}</span>
+                  <span>{ft.filterLabel(activeFilterCount)}</span>
                 </CapsuleButton>
               </CapsuleIsland>
             </Popover.Trigger>
@@ -430,10 +433,10 @@ export function SlimFilters(props: SlimFiltersProps) {
                 </div>
                 <div className="flex justify-between border-t border-[var(--divider)] pt-1.5">
                   <button type="button" className="hub-action hub-muted text-[11.5px]" onClick={() => { onClearFilters(); setNarrowOpen(false); }}>
-                    清空筛选
+                    {ft.clearFilters}
                   </button>
                   <button type="button" className="hub-action text-[11.5px] text-[var(--accent)]" onClick={() => setNarrowOpen(false)}>
-                    完成
+                    {ft.done}
                   </button>
                 </div>
               </Popover.Content>
@@ -448,12 +451,12 @@ export function SlimFilters(props: SlimFiltersProps) {
             ref={searchRef}
             type="search"
             value={search}
-            aria-label="搜索文件、路径、样品、方案或通道"
-            placeholder="搜文件/样品/通道…"
+            aria-label={ft.searchAria}
+            placeholder={ft.searchPlaceholder}
             onChange={(e) => onSearchChange(e.target.value)}
           />
           {search && (
-            <button type="button" aria-label="清空搜索" onClick={(e) => { e.stopPropagation(); onSearchChange(""); }}>
+            <button type="button" aria-label={ft.clearSearch} onClick={(e) => { e.stopPropagation(); onSearchChange(""); }}>
               <X size={12} />
             </button>
           )}
@@ -462,10 +465,10 @@ export function SlimFilters(props: SlimFiltersProps) {
         {loading && (
           <CapsuleIsland size="sm" className="hub-pill px-2 text-[11px] tabular-nums text-[var(--text-secondary)]">
             <RefreshCw size={11} className="animate-spin text-[var(--accent)]" />
-            <span>已读 {batchDone}/{batchTotal || "…"}</span>
+            <span>{ft.loadedProgress(batchDone, batchTotal || "…")}</span>
             <button type="button" className="ml-1 inline-flex items-center gap-0.5 text-[var(--accent)] hover:underline" onClick={onCancelLoading}>
               <Square size={9} fill="currentColor" />
-              停止
+              {ft.stop}
             </button>
           </CapsuleIsland>
         )}
@@ -475,13 +478,13 @@ export function SlimFilters(props: SlimFiltersProps) {
         {unreadTotal > 0 && (
           <CapsuleIsland size="sm" className="hub-pill hub-slim-unread-island">
             <CapsuleButton
-              active
+              accent
               data-slim-unread-pill="true"
-              title={`查看当前范围内 ${unreadTotal} 份未读新数据或更新（新加入 ${unreadSummary?.newCount ?? 0}，有更新 ${unreadSummary?.updatedCount ?? 0}）`}
+              title={`查看当前范围内 ${unreadTotal} 份未读数据：未归类新数据 ${unreadSummary?.pendingNewCount ?? 0} · 已归档新加入 ${unreadSummary?.linkedNewCount ?? 0} · 已归档已更新 ${unreadSummary?.linkedUpdatedCount ?? 0}`}
               onClick={onOpenNewData}
             >
               <Sparkles size={13} />
-              <span>新数据 {unreadTotal}</span>
+              <span className="tabular-nums">{ft.newDataPill(unreadTotal)}</span>
             </CapsuleButton>
           </CapsuleIsland>
         )}
@@ -489,18 +492,18 @@ export function SlimFilters(props: SlimFiltersProps) {
         <CapsuleIsland size="sm" className="hub-pill">
           <CapsuleButton
             data-slim-trash-pill="true"
-            title="打开剔除站（统一管理已剔除文件）"
+            title={ft.trashTitle}
             onClick={onOpenBin}
           >
             <Trash2 size={13} className={excludedTotal > 0 ? "text-[var(--danger)]" : undefined} />
-            <span className="tabular-nums">剔除站 {excludedTotal}</span>
+            <span className="tabular-nums">{ft.trashPill(excludedTotal)}</span>
           </CapsuleButton>
         </CapsuleIsland>
 
         <Popover.Root>
           <Popover.Trigger asChild>
             <CapsuleIsland size="sm" className="hub-pill">
-              <CapsuleButton aria-label="更多操作" title="更多操作" disabled={disabled}>
+              <CapsuleButton circle aria-label={ft.moreActions} title={ft.moreActions} disabled={disabled}>
                 <MoreHorizontal size={14} />
               </CapsuleButton>
             </CapsuleIsland>
@@ -510,13 +513,13 @@ export function SlimFilters(props: SlimFiltersProps) {
               <Popover.Close asChild>
                 <button type="button" className="hub-action w-full justify-start" onClick={onExportCurrent}>
                   <Download size={13} />
-                  导出当前表
+                  {ft.exportCurrent}
                 </button>
               </Popover.Close>
               <Popover.Close asChild>
                 <button type="button" className="hub-action w-full justify-start" onClick={onRefresh}>
                   <RefreshCw size={13} />
-                  刷新 / 检查新数据
+                  {ft.refreshCheck}
                 </button>
               </Popover.Close>
               <Popover.Close asChild>

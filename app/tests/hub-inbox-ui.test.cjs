@@ -25,6 +25,7 @@ function load(file) {
   const exports = {};
   cache.set(file, exports);
   new Function("require", "exports", compiled)(name => {
+    if (name.endsWith("package.json")) return { version: "0.0.0-test" };
     if (name.endsWith("/hubApi")) return fakeApi;
     if (name.endsWith("/stores")) {
       return { useSelectionStore: (select) => select({ activeWorkspace: "hub" }), useUiStore: { getState: () => ({ showToast() {}, dismissToast() {}, toast: null }) } };
@@ -44,7 +45,8 @@ function load(file) {
   return exports;
 }
 const model = load("inbox/model.ts");
-const hub = load("store.ts").useHubStore;
+const hubMod = load("store.ts");
+const hub = hubMod.useHubStore;
 const { ClusterCard } = load("inbox/ClusterCard.tsx");
 const items = ["ok", "ok", "dead", "ok"].map((healthFlag, i) => ({
   itemKey: `ec:${i}`, digest: String(i), clusterKey: "pack", kind: "cex", state: "pending",
@@ -96,7 +98,10 @@ test("only explicit visible unique keys reach assignment, ignore, drag and creat
   await state().ignoreExplicitItemKeys([]);
   assert.equal(calls.length, 0);
   await state().assignItemKeysToSample(keys, 1);
+  // Optimistic removal immediately moves ec:0 out of pending; restore mock inbox before independent checks.
+  hub.setState({ inbox });
   await state().ignoreExplicitItemKeys(keys);
+  hub.setState({ inbox });
   const conflict = await state().createAndLinkItems({ schemeId: 2, pool: "ec", sampleName: "A", itemKeys: keys });
   assert.equal(conflict.conflict, "duplicate_sample_name");
   assert.equal(conflict.existingSample.ecCount, 3);
@@ -140,6 +145,7 @@ test("XRD without an EC folder supports original filename, batch, assignment and
   assert.deepEqual(model.inboxPacks(state(), "RAW-7")[0].keys, ["xrd:7"]);
   const [pack] = model.inboxPacks(state(), "batch-8");
   await state().assignItemKeysToSample(pack.keys, 5);
+  hub.setState({ inbox: { ...inbox, rootId: null } });
   await state().createAndLinkItems({ pool: "xrd", newSchemeName: "one", sampleName: "S", itemKeys: pack.keys });
   assert.deepEqual(calls.map(c => c.args.datasetIds), [[8], [8]]);
   assert.equal(calls[1].args.newSchemeName, "one");
@@ -289,4 +295,28 @@ test("XRD renders without EC root and ignored or linked selections offer only pe
     assert.doesNotMatch(html, /新建并归入|data-slot=/);
     assert.equal(html.includes("恢复待归类"), status === "ignored");
   }
+});
+
+test("Item 28: onlyNew narrows visible keys and guards assignment/submitted keys", async () => {
+  const kinds = ["new", "updated", "new", "new"];
+  const ecItems = items.map((it, i) => ({ ...it, changeKind: kinds[i] }));
+  hub.setState({ ...hub.getState(), inbox: { ...inbox, ecItems } });
+  state().setInboxOnlyNew(true);
+  assert.equal(state().inboxOnlyNew, true);
+  assert.deepEqual(hubMod.visibleInboxItemKeys(state()), ["ec:0", "ec:2", "ec:3"]);
+  // A stale selection holding an updated file is reconciled when onlyNew turns on.
+  state().setSelectedItemKeys(["ec:0", "ec:1"]);
+  assert.equal(state().setInboxOnlyNew(true), 1);
+  assert.deepEqual(state().selectedItemKeys, ["ec:0"]);
+  // Hidden updated file is dropped before reaching the engine.
+  assert.equal(await state().assignItemKeysToSample(["ec:0", "ec:1"], 1), true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args.items.map((i) => i.digest), ["0"]);
+  // A hidden file alone submits nothing.
+  calls.length = 0;
+  assert.equal(await state().assignItemKeysToSample(["ec:1"], 1), false);
+  assert.equal(calls.length, 0);
+  // Turning onlyNew off restores remaining pending files (ec:0 was optimistically linked above).
+  state().setInboxOnlyNew(false);
+  assert.deepEqual(hubMod.visibleInboxItemKeys(state()), ["ec:1", "ec:2", "ec:3"]);
 });

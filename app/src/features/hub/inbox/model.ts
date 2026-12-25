@@ -14,6 +14,8 @@ export interface Pack {
   conflict: string;
   tags: string[];
   counts: Record<Bucket, number>;
+  /** 包裹内待归类的「新加入」文件数（只统计 changeKind === "new"，不混入已更新） */
+  newCount: number;
 }
 
 export function bucket(i: Item): Bucket {
@@ -56,6 +58,7 @@ export function summarize(key: string, title: string, items: Item[], conflict = 
   const counts = { valid: 0, no_discharge: 0, dead: 0, old: 0 };
   const tags = new Map<string, number>();
   const rates = new Set<string>();
+  let newCount = 0;
   for (const i of items) {
     counts[bucket(i)]++;
     if ("datasetId" in i) {
@@ -65,9 +68,10 @@ export function summarize(key: string, title: string, items: Item[], conflict = 
       const label = program(i);
       tags.set(label, (tags.get(label) ?? 0) + 1);
       if (i.summary?.plannedRateLabel) rates.add(i.summary.plannedRateLabel);
+      if (i.state === "pending" && i.changeKind === "new") newCount++;
     }
   }
-  return { key, title, items, keys: items.map(i => i.itemKey), label: title, counts, conflict,
+  return { key, title, items, keys: items.map(i => i.itemKey), label: title, counts, conflict, newCount,
     tags: [...[...tags].sort((a,b) => b[1] - a[1]).map(([label, n]) => items.length > 1 ? `${label} ${n}` : label), ...rates] };
 }
 
@@ -150,11 +154,12 @@ export type TestType = "all" | "cycling" | "rate_test" | "gitt" | "standalone_ac
 
 // Take a fresh subset before computing counts, badges, details or submission keys.
 // A misplaced file is a warning on a package, separate from its health category.
-export function filterPacks(packs: Pack[], category: InboxCategory, test: TestType = "all"): Pack[] {
-  if (category === "all" && test === "all") return packs;
+export function filterPacks(packs: Pack[], category: InboxCategory, test: TestType = "all", onlyNew = false): Pack[] {
+  if (category === "all" && test === "all" && !onlyNew) return packs;
   const filtered: Pack[] = [];
   for (const p of packs) {
     const items = p.items.filter(i => {
+      if (onlyNew && ("datasetId" in i || i.state !== "pending" || i.changeKind !== "new")) return false;
       if (test !== "all" && ("datasetId" in i || i.summary?.programType?.toLowerCase() !== test)) return false;
       return category === "all" || category === "conflict" || bucket(i) === category;
     });

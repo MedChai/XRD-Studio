@@ -1,8 +1,11 @@
 import * as echarts from "echarts";
 import { useEffect, useMemo, useRef } from "react";
+import { t } from "../../../i18n";
 import { escapeHtml, isCexSummary, isCvSummary, isEisSummary, type OverviewRow } from "../../echem/overview/model";
 import type { ReplicateMetricKey } from "../../echem/overview/replicates";
 import { readRateStageSq, type SlimBucketRow, type SlimSampleInfo, type SlimTestFilter, type SlimViewMode } from "./slimOverviewModel";
+
+const ct = t.slimOverview.chart;
 
 const METRIC_OPTIONS: Record<"cycling", { key: ReplicateMetricKey; label: string; unit: string }[]> = {
   cycling: [
@@ -98,10 +101,12 @@ export function SlimChart({
   useEffect(() => {
     const el = elRef.current;
     if (!el || !hasData) return;
-    const isDark = document.documentElement.dataset.theme === "dark";
-    const textColor = isDark ? "#cbd5e1" : "#334155";
-    const gridColor = isDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.08)";
-    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#007aff";
+    const style = getComputedStyle(document.documentElement);
+    const readVar = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
+    const textColor = readVar("--text-secondary", "currentColor");
+    const gridColor = readVar("--plot-grid", "var(--divider)");
+    const accent = readVar("--accent", "var(--text-primary)");
+    const repColor = readVar("--warning", accent);
 
     let chart: echarts.ECharts | null = null;
 
@@ -143,16 +148,16 @@ export function SlimChart({
 
         chart.setOption({
           animation: false,
-          grid: { left: 16, right: 24, top: 20, bottom: bottomInset ? 36 : 28, containLabel: true },
+          grid: { left: 16, right: 24, top: 16, bottom: bottomInset ? 50 : 42, containLabel: true },
           tooltip: {
             trigger: "item",
             formatter: (param: { seriesName?: string; data?: Record<string, unknown>; name?: string }) => {
-              if (param.seriesName === "均值") {
+              if (param.seriesName === ct.seriesMean) {
                 const d = param.data as { value: number; n: number; sd: number | null; condition: string };
                 const sdText = d.sd != null ? ` ± ${d.sd.toFixed(1)}` : "";
                 return `${escapeHtml(param.name ?? "")}<br/>${escapeHtml(d.condition)}<br/>${escapeHtml(metricInfo.label)}: <b>${d.value.toFixed(1)}${sdText} ${escapeHtml(metricInfo.unit)}</b>（${d.n} 颗）`;
               }
-              if (param.seriesName === "单颗") {
+              if (param.seriesName === ct.seriesCell) {
                 const d = param.data as { value: [number, number]; name: string; isRep: boolean };
                 return `${escapeHtml(d.name)}${d.isRep ? " ★代表" : ""}<br/>${escapeHtml(metricInfo.label)}: <b>${d.value[0].toFixed(1)} ${escapeHtml(metricInfo.unit)}</b>`;
               }
@@ -164,8 +169,9 @@ export function SlimChart({
             min: 0,
             name: `${metricInfo.label} (${metricInfo.unit})`,
             nameLocation: "middle",
-            nameGap: 18,
-            axisLabel: { color: textColor, fontSize: 11 },
+            nameGap: 28,
+            nameTextStyle: { color: textColor, fontSize: 11 },
+            axisLabel: { color: textColor, fontSize: 11, margin: 8 },
             splitLine: { lineStyle: { color: gridColor } },
           },
           yAxis: {
@@ -176,14 +182,14 @@ export function SlimChart({
           },
           series: [
             {
-              name: "均值",
+              name: ct.seriesMean,
               type: "bar",
               barMaxWidth: 20,
               data: means,
               itemStyle: { color: accent, opacity: 0.28, borderRadius: [0, 4, 4, 0] },
             },
             {
-              name: "标准差",
+              name: ct.seriesSd,
               type: "custom",
               silent: true,
               renderItem: (_params: unknown, api: { value: (i: number) => number; coord: (p: [number, number]) => [number, number] }) => {
@@ -205,13 +211,13 @@ export function SlimChart({
               data: errorData,
             },
             {
-              name: "单颗",
+              name: ct.seriesCell,
               type: "scatter",
               data: memberPoints.map((pt) => ({
                 ...pt,
                 symbol: pt.isRep ? "path://M12 2l2.9 6.26L22 9.27l-5 4.87L18.18 21 12 17.77 5.82 21 7 14.14l-5-4.87 7.1-1.01L12 2z" : "circle",
                 symbolSize: pt.isRep ? 12 : 7,
-                itemStyle: { color: pt.isRep ? "#f59e0b" : accent },
+                itemStyle: { color: pt.isRep ? repColor : accent },
               })),
             },
           ],
@@ -219,7 +225,7 @@ export function SlimChart({
 
         chart.on("click", (params) => {
           const d = (params.data && typeof params.data === "object") ? (params.data as { bucketId?: string; fileId?: number }) : null;
-          if (params.seriesName === "单颗" && d?.fileId != null) {
+          if (params.seriesName === ct.seriesCell && d?.fileId != null) {
             onLocateFile(d.fileId);
           } else if (d?.bucketId) {
             onLocateSample(d.bucketId);
@@ -232,12 +238,12 @@ export function SlimChart({
         const barData = visibleRows.map((x) => ({
           value: x.val.value as number,
           fileId: x.row.fileId,
-          sampleName: x.info?.sampleName ?? "未归类",
+          sampleName: x.info?.sampleName ?? ct.unlinked,
           fileName: x.row.fileName,
         }));
         chart.setOption({
           animation: false,
-          grid: { left: 16, right: 24, top: 18, bottom: bottomInset ? 36 : 28, containLabel: true },
+          grid: { left: 16, right: 24, top: 16, bottom: bottomInset ? 50 : 42, containLabel: true },
           tooltip: {
             trigger: "item",
             formatter: (param: { data?: { value: number; sampleName: string; fileName: string } }) => {
@@ -251,8 +257,9 @@ export function SlimChart({
             min: 0,
             name: unit ? `${metricLabel} (${unit})` : metricLabel,
             nameLocation: "middle",
-            nameGap: 18,
-            axisLabel: { color: textColor, fontSize: 11 },
+            nameGap: 28,
+            nameTextStyle: { color: textColor, fontSize: 11 },
+            axisLabel: { color: textColor, fontSize: 11, margin: 8 },
             splitLine: { lineStyle: { color: gridColor } },
           },
           yAxis: {
@@ -291,12 +298,12 @@ export function SlimChart({
 
   return (
     <div
-      className={`flex shrink-0 flex-col border-t border-[var(--divider)] bg-[var(--bg-panel)] px-3 pt-2 ${bottomInset ? "h-[288px] pb-16" : "h-[240px] pb-2"}`}
+      className={`flex shrink-0 flex-col border-t border-[var(--divider)] bg-[var(--bg-panel)] px-3 pt-2 ${bottomInset ? "h-[296px] pb-16" : "h-[248px] pb-2"}`}
       data-slim-chart="true"
     >
       <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px]">
         <span className="font-semibold text-[var(--text-secondary)]">
-          {isSampleMode ? "按样品统计图（均值 ± 标准差 · 单颗 · ★代表）" : "单颗对比横条图"}
+          {isSampleMode ? ct.sampleTitle : ct.cellTitle}
         </span>
         {testFilter === "cycling" && (
           <div className="inline-flex items-center gap-1">
@@ -304,7 +311,7 @@ export function SlimChart({
               <button
                 key={opt.key}
                 type="button"
-                className="hub-chip h-[20px] px-2 text-[10.5px]"
+                className="hub-chip h-[22px] px-2 text-[11px]"
                 aria-pressed={metric === opt.key}
                 onClick={() => onMetricChange(opt.key)}
               >
@@ -314,20 +321,20 @@ export function SlimChart({
           </div>
         )}
         {hasSelection && (
-          <span className="hub-inline-chip hub-inline-chip-accent">只看已选 {selectedIds.size} 份</span>
+          <span className="hub-inline-chip hub-inline-chip-accent">{ct.onlySelected(selectedIds.size)}</span>
         )}
         {cutoffCycle != null && testFilter === "cycling" && (
-          <span className="hub-inline-chip">统一第 {cutoffCycle} 圈</span>
+          <span className="hub-inline-chip">{ct.unifiedCycle(cutoffCycle)}</span>
         )}
       </div>
 
       {showRetentionUnaligned && !hasData ? (
         <div className="hub-muted flex flex-1 items-center justify-center text-[12px]">
-          各样品终点圈数或起始圈不一致，请在「保持率」列头指定「统一看第几圈」后再比较。
+          {ct.retentionUnaligned}
         </div>
       ) : !hasData ? (
         <div className="hub-muted flex flex-1 items-center justify-center text-[12px]">
-          当前筛选下暂无可对比的数值。
+          {ct.noData}
         </div>
       ) : (
         <div ref={elRef} className="min-h-0 flex-1 w-full" />

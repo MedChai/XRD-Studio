@@ -219,6 +219,9 @@ export interface OverviewStoreState {
   chartYMetric: string | null;
   replicateMeta: ReplicateMetaPayload;
   replicateLoading: boolean;
+  replicateMetaStatus: "idle" | "loading" | "ready" | "error";
+  replicateMetaRootId: number | null;
+  replicateMetaError: string | null;
   hubContext: HubLoadPayload;
   hubLoading: boolean;
   unlinkedCount: HubUnlinkedCountPayload;
@@ -720,6 +723,9 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
     showUnlinkedInReplicate: false,
     replicateMeta: initialReplicateMeta(),
     replicateLoading: false,
+    replicateMetaStatus: "idle",
+    replicateMetaRootId: null,
+    replicateMetaError: null,
     hubContext: initialHubContext(),
     hubLoading: false,
     unlinkedCount: initialUnlinkedCount(),
@@ -863,24 +869,37 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
       return { focusedBucketId, expandedBucketIds: next };
     }),
     loadReplicateMeta: async (explicitTarget) => {
-      if (typeof ecReplicateMetaLoad !== "function") return;
+      if (typeof ecReplicateMetaLoad !== "function") {
+        const fallbackRoot = (explicitTarget ?? get().target)?.rootId ?? null;
+        set({ replicateLoading: false, replicateMetaStatus: "error", replicateMetaRootId: fallbackRoot, replicateMetaError: "核对接口不可用" });
+        return;
+      }
       const reqId = ++replicateMetaReqId;
       const t = explicitTarget ?? get().target;
+      const targetRootId = t?.rootId ?? null;
       const scopeReq = resolveTargetRequestScope(t);
-      set({ replicateLoading: true });
+      set({ replicateLoading: true, replicateMetaStatus: "loading", replicateMetaRootId: targetRootId, replicateMetaError: null });
       try {
         const res = await ecReplicateMetaLoad({
-          rootId: t?.rootId ?? null,
+          rootId: targetRootId,
           scopeKey: scopeReq.scopeKey,
           ...(scopeReq.scopeKeys ? { scopeKeys: scopeReq.scopeKeys } : {}),
           ...(scopeReq.directKeys ? { directKeys: scopeReq.directKeys } : {}),
         });
         if (reqId !== replicateMetaReqId) return;
         if (res.ok) {
-          set({ replicateMeta: res.data });
+          set({ replicateMeta: res.data, replicateMetaStatus: "ready", replicateMetaRootId: targetRootId, replicateMetaError: null });
+        } else {
+          set({ replicateMetaStatus: "error", replicateMetaRootId: targetRootId, replicateMetaError: res.error || "核对失败" });
         }
-      } catch {
-        /* 保持当前标注不因单次拉取失败而清空 */
+      } catch (err) {
+        if (reqId === replicateMetaReqId) {
+          set({
+            replicateMetaStatus: "error",
+            replicateMetaRootId: targetRootId,
+            replicateMetaError: err instanceof Error ? err.message : "核对失败",
+          });
+        }
       } finally {
         if (reqId === replicateMetaReqId) {
           set({ replicateLoading: false });
@@ -950,14 +969,24 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
         if (afterTarget && afterTarget.rootId === rootId) {
           void get().loadUnlinkedCount(afterTarget);
         }
-        // 性能总览与总样品库共享同一份生效文件夹范围：按当前共享范围同步刷新顶栏徽标与收件箱
-        void import("../../hub/store").then(({ useHubStore }) => {
+        const updates = items.flatMap((it) => typeof it.excluded === "boolean"
+          ? [{ digest: it.digest, excluded: it.excluded }]
+          : []);
+        // 性能总览与总样品库共享同一份生效文件夹范围：先就地更新 Hub 关联剔除态（含撤销），
+        // 再按 Hub 已加载状态静默重拉全根 excluded，避免左侧「新/更」徽标滞后到整页刷新。
+        await import("../../hub/store").then(({ useHubStore }) => {
           const hs = useHubStore.getState();
+          hs.patchEcLinksExcluded?.(updates);
           const hubMulti = { scopeKeys: hs.inboxScopeKeys, directKeys: hs.inboxDirectKeys };
+          const reloadInbox = hs.viewTab === "inbox" || hs.inbox != null;
+          if (hs.loaded && typeof hs.loadHub === "function") {
+            void hs.loadHub(hs.rootId, { skipUnlinkedCount: reloadInbox, silent: true });
+          }
           void hs.refreshUnreadSummary?.();
-          void hs.refreshUnlinkedCount(hs.rootId, hs.inboxScopeKey, hubMulti);
-          if (hs.viewTab === "inbox" || hs.inbox != null) {
-            void hs.loadInbox(hs.rootId, hs.inboxScopeKey, hubMulti);
+          if (reloadInbox) {
+            void hs.loadInbox(hs.rootId, hs.inboxScopeKey, hubMulti, { silent: true });
+          } else if (!hs.loaded) {
+            void hs.refreshUnlinkedCount(hs.rootId, hs.inboxScopeKey, hubMulti);
           }
         }).catch(() => { /* ignore optional hub refresh failure in isolated tests */ });
       }

@@ -1,5 +1,5 @@
 import * as Popover from "@radix-ui/react-popover";
-import { ChevronDown, ListChecks, RefreshCw, Search, X } from "lucide-react";
+import { ChevronDown, ListChecks, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import { useMemo, useRef, type ReactNode } from "react";
 import { CapsuleButton, CapsuleDivider, CapsuleIsland, CapsuleSegment } from "../../../components/CapsuleIsland";
 import { FloatingCapsuleDock } from "../../../components/FloatingCapsuleDock";
@@ -28,6 +28,8 @@ interface Props extends OverviewProps {
   navigation: ReactNode;
   query: string;
   changeQuery: (value: string) => void;
+  newCount?: number;
+  onlyNew?: boolean;
 }
 export function InboxToolbar({ navigation, query, changeQuery, ...overview }: Props) {
   const pool = useHubStore(s => s.inboxPool);
@@ -38,11 +40,12 @@ export function InboxToolbar({ navigation, query, changeQuery, ...overview }: Pr
   const rootVersion = useHubStore(s => s.inbox?.rootVersion ?? 1);
   const rootPath = useHubStore(s => s.inbox?.rootPath ?? "");
   const loading = useHubStore(s => s.inboxLoading || s.loading);
+  const inboxOnlyNew = useHubStore(s => s.inboxOnlyNew);
   const inboxScopeKey = useHubStore(s => s.inboxScopeKey);
   const inboxScopeKeys = useHubStore(s => s.inboxScopeKeys);
   const inboxDirectKeys = useHubStore(s => s.inboxDirectKeys);
   const watchRoot = useEcFolderWatchStore(s => s.root);
-  const { setInboxViewMode, setInboxPool, setInboxState, selectAllVisible, invertVisibleSelection, clearSelection, applyScope, clearInboxScope, loadInbox } = useHubStore.getState();
+  const { setInboxViewMode, setInboxPool, setInboxState, setInboxOnlyNew, selectAllVisible, invertVisibleSelection, clearSelection, applyScope, clearInboxScope, loadInbox } = useHubStore.getState();
   const ec = pool === "ec";
   const effectiveRootId = rootId ?? watchRoot?.id ?? null;
   const effectiveRootName = (watchRoot?.path || rootPath).split(/[\\/]/).filter(Boolean).pop() || "整个总文件夹";
@@ -77,17 +80,33 @@ export function InboxToolbar({ navigation, query, changeQuery, ...overview }: Pr
           ignored: `${t.ignored} ${(ec ? counts?.ecIgnored : counts?.xrdIgnored) ?? 0}`,
           linked: `${HUB_COPY.inbox.states.linked} ${(ec ? counts?.ecLinked : counts?.xrdLinked) ?? 0}`,
         }} change={setInboxState}/>
+        {ec && currentScopeTarget && (
+          <>
+            <CapsuleDivider/>
+            <ScopePickerPopover
+              variant="capsule"
+              target={currentScopeTarget}
+              rootName={effectiveRootName}
+              tooltipPrefix="当前共享文件夹范围"
+              onApply={(next) => applyScope(next, { persist: true, reloadInbox: true })}
+              onClear={hasScopedFilter ? clearInboxScope : undefined}
+            />
+          </>
+        )}
       </CapsuleIsland>
-      {ec && currentScopeTarget && (
-        <CapsuleIsland size="sm" className="hub-pill p-0.5">
-          <ScopePickerPopover
-            variant="capsule"
-            target={currentScopeTarget}
-            rootName={effectiveRootName}
-            tooltipPrefix="当前共享文件夹范围"
-            onApply={(next) => applyScope(next, { persist: true, reloadInbox: true })}
-            onClear={hasScopedFilter ? clearInboxScope : undefined}
-          />
+      {ec && state === "pending" && (
+        <CapsuleIsland size="sm" className={`hub-pill hub-new-pill${(overview.newCount ?? 0) > 0 && !overview.onlyNew ? " is-pop" : ""}`}>
+          <CapsuleButton
+            active={overview.onlyNew}
+            accent={!overview.onlyNew && (overview.newCount ?? 0) > 0}
+            data-inbox-only-new="true"
+            title="只看刚扫进来、还没归类的新文件"
+            disabled={(overview.newCount ?? 0) === 0 && !inboxOnlyNew}
+            onClick={() => setInboxOnlyNew(!inboxOnlyNew)}
+          >
+            <Sparkles size={12} />
+            <span className="tabular-nums">{HUB_COPY.inbox.onlyNew(overview.newCount ?? 0)}</span>
+          </CapsuleButton>
         </CapsuleIsland>
       )}
     </div>

@@ -1,6 +1,6 @@
 [project]
 name = "xrd-engine"
-version = "0.7.5"
+version = "0.7.6"
 description = "XRD Studio 分析引擎"
 requires-python = ">=3.11"
 

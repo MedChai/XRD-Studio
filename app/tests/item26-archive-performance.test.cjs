@@ -321,9 +321,9 @@ test('buildSamplePerformance: rate normalization, voltage window isolation, revi
   assert.match(noMassLines.join(' '), /缺少质量/);
 });
 
-test('buildSamplePerformance: partitions strictly once (excluded -> offline -> outside -> normal)', () => {
+test('buildSamplePerformance: partitions strictly once (excluded -> offline -> normal), archive never hides files outside folder scope', () => {
   const { perf } = loadPerfModule();
-  const excludedLink = makeLink(1, { online: false, lastRelPath: '范围外/a.cex' }); // excluded beats offline & outside
+  const excludedLink = makeLink(1, { online: false, lastRelPath: '范围外/a.cex' }); // excluded beats offline
   const offlineLink = makeLink(2, { online: false, lastRelPath: '循环/b.cex' });
   const outsideLink = makeLink(3, { currentRelPath: '阻抗/c.cex', lastRelPath: '阻抗/c.cex' });
   const normalLink = makeLink(4, { currentRelPath: '循环/d.cex', lastRelPath: '循环/d.cex' });
@@ -338,12 +338,12 @@ test('buildSamplePerformance: partitions strictly once (excluded -> offline -> o
   );
   assert.equal(parts.excluded.length, 1);
   assert.equal(parts.offline.length, 1);
-  assert.equal(parts.outside.length, 1);
-  assert.equal(parts.normal.length, 1);
+  assert.equal(parts.normal.length, 2);
+  assert.equal('outside' in parts, false);
   assert.equal(parts.excluded[0].digest, 'd-1');
   assert.equal(parts.offline[0].digest, 'd-2');
-  assert.equal(parts.outside[0].digest, 'd-3');
-  assert.equal(parts.normal[0].digest, 'd-4');
+  assert.ok(parts.normal.some((l) => l.digest === 'd-3'));
+  assert.ok(parts.normal.some((l) => l.digest === 'd-4'));
 });
 
 test('buildSamplePerformance: CV, EIS, GITT, activation, mismatch and overwrite progress summaries stay truthful', () => {
@@ -391,7 +391,7 @@ test('buildSamplePerformance: CV, EIS, GITT, activation, mismatch and overwrite 
     scope: { scopeKey: '' },
     hub: makeHubContext([updatedLink, mismatchLink]),
   });
-  assert.ok(res.inline.get(13).includes('有更新'));
+  assert.ok(res.inline.get(13).includes('已更新'));
   assert.ok(res.inline.get(13).includes('10 → 100 圈'));
   assert.equal(res.cards.find((c) => c.role === 'cycling').updated, true);
   assert.ok(res.mismatchByFileId.has(14));

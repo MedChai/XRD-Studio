@@ -72,6 +72,7 @@ interface MockEcCatalogItem {
   clusterKey: string;
   clusterSubtitle: string;
   conflictHint?: string;
+  changeKind?: "new" | "updated" | "seen";
 }
 
 const XRD_CATALOG: MockXrdCatalogItem[] = [
@@ -87,6 +88,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 101,
     digest: "hub-demo-am10-05c-1",
+    changeKind: "updated",
     kind: "cex",
     relativePath: "AlMg-10/AM10-10_0.5C_006_1.cex",
     folderPath: "AlMg-10",
@@ -124,6 +126,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 102,
     digest: "hub-demo-am10-gitt-1",
+    changeKind: "new",
     kind: "cex",
     relativePath: "AlMg-10/AM10-10_GITT_004_2.cex",
     folderPath: "AlMg-10",
@@ -158,6 +161,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 103,
     digest: "hub-demo-nb1-cyc-1",
+    changeKind: "seen",
     kind: "cex",
     relativePath: "Nb-1.20Li/Nb-1-250-770_1C_006_3.cex",
     folderPath: "Nb-1.20Li",
@@ -195,6 +199,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 104,
     digest: "hub-demo-nb1-snap-old",
+    changeKind: "seen",
     kind: "cex",
     relativePath: "Nb-1.20Li/垃圾性能_Nb-1-250-770_1C_006_3.cex.cex",
     folderPath: "Nb-1.20Li",
@@ -231,6 +236,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 105,
     digest: "hub-demo-nb1-rate-1",
+    changeKind: "updated",
     kind: "cex",
     relativePath: "Nb-1.20Li/Nb-1-250-770_倍率_008_1.cex",
     folderPath: "Nb-1.20Li",
@@ -266,6 +272,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 106,
     digest: "hub-demo-conflict-110",
+    changeKind: "new",
     kind: "cex",
     relativePath: "Nb-1.20Li/Nb-1.10Li循环0.5C_033_2.cex",
     folderPath: "Nb-1.20Li",
@@ -304,6 +311,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 107,
     digest: "hub-demo-nodischarge",
+    changeKind: "new",
     kind: "cex",
     relativePath: "Nb-1.20Li/过冲_Nb-1.20Li_033_5.cex",
     folderPath: "Nb-1.20Li",
@@ -340,6 +348,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 108,
     digest: "hub-demo-deadcell",
+    changeKind: "seen",
     kind: "cex",
     relativePath: "Nb-1.20Li/没容量_Nb-1-250-770_033_6.cex",
     folderPath: "Nb-1.20Li",
@@ -377,6 +386,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 109,
     digest: "hub-demo-activation",
+    changeKind: "new",
     kind: "cex",
     relativePath: "AlMg-10/AM10-10_纯活化_002_1.cex",
     folderPath: "AlMg-10",
@@ -412,6 +422,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 110,
     digest: "hub-demo-cv-1",
+    changeKind: "new",
     kind: "CV",
     relativePath: "伏安/CV_Nb1_0.1mVs.txt",
     folderPath: "伏安",
@@ -438,6 +449,7 @@ const EC_CATALOG: MockEcCatalogItem[] = [
   {
     fileId: 111,
     digest: "hub-demo-eis-1",
+    changeKind: "seen",
     kind: "EIS",
     relativePath: "阻抗/EIS_AM10_循环前.txt",
     folderPath: "阻抗",
@@ -492,6 +504,7 @@ interface StoredHubState {
     lastFileName: string;
     lastSize: number | null;
     lastMtimeNs: number | null;
+    seenDigest?: string | null;
     summary: HubEcSummarySnapshot;
     summaryUpdatedAt: string | null;
     addedAt: string;
@@ -542,6 +555,7 @@ function createSeedState(): StoredHubState {
         lastFileName: "AM10-10_0.5C_006_1.cex",
         lastSize: 421000,
         lastMtimeNs: NS_BASE - 86400e9 * 3,
+        seenDigest: "updated",
         summary: EC_CATALOG[0].summary,
         summaryUpdatedAt: ts,
         addedAt: ts,
@@ -560,6 +574,7 @@ function createSeedState(): StoredHubState {
         lastFileName: "AM10-10_rate_old.cex",
         lastSize: 312000,
         lastMtimeNs: NS_BASE - 86400e9 * 30,
+        seenDigest: "seen",
         summary: {
           v: 1,
           programType: "rate_test",
@@ -643,9 +658,41 @@ function hydrateXrdLink(raw: StoredHubState["xrdLinks"][number]): HubXrdLink {
   };
 }
 
-function hydrateEcLink(raw: StoredHubState["ecLinks"][number]): HubEcLink {
+/** 读取 mockEcFolder 的已读状态（active.seen 存的是相对路径 key），与「标为已读」保持一致。 */
+function readMockSeenKeys(): Set<string> {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem("xrd-mock-ec-watch") : null;
+    if (!raw) return new Set();
+    const roots = JSON.parse(raw) as { seen?: string[] }[];
+    const activeRoot = Array.isArray(roots) && roots.length ? roots[roots.length - 1] : null;
+    return new Set((activeRoot?.seen ?? []).map((k) => String(k).replace(/\\/g, "/").toLowerCase()));
+  } catch {
+    return new Set();
+  }
+}
+
+function catChangeKind(
+  cat: Pick<MockEcCatalogItem, "relativePath" | "changeKind"> | undefined,
+  seenKeys: ReadonlySet<string>,
+): "new" | "updated" | "seen" {
+  if (!cat) return "seen";
+  if (seenKeys.has(cat.relativePath.replace(/\\/g, "/").toLowerCase())) return "seen";
+  return cat.changeKind ?? "seen";
+}
+
+function hydrateEcLink(raw: StoredHubState["ecLinks"][number], seenKeys: ReadonlySet<string> = readMockSeenKeys()): HubEcLink {
   const cat = catalog.find((x) => x.digest === raw.digest);
   const online = Boolean(cat);
+  const excludedDigests = readMockExcludedDigests();
+  const isSeen = Boolean(cat && seenKeys.has(cat.relativePath.replace(/\\/g, "/").toLowerCase()));
+  const seenDigest = raw.seenDigest === undefined ? (cat?.changeKind ?? "seen") : raw.seenDigest;
+  const changeKind: "new" | "updated" | "seen" = !online || !cat || isSeen
+    ? "seen"
+    : !seenDigest || seenDigest === "new"
+      ? "new"
+      : seenDigest === "updated"
+        ? "updated"
+        : "seen";
   return {
     ...raw,
     matchSource: online ? "digest" : "offline",
@@ -654,6 +701,8 @@ function hydrateEcLink(raw: StoredHubState["ecLinks"][number]): HubEcLink {
     currentPath: cat ? `D:\\DemoData\\${cat.relativePath.replace(/\//g, "\\")}` : null,
     currentRelPath: cat?.relativePath ?? null,
     online,
+    changeKind,
+    excluded: excludedDigests.has(raw.digest.toLowerCase()) || Boolean(cat && excludedDigests.has(cat.digest.toLowerCase())),
   };
 }
 
@@ -736,6 +785,8 @@ function buildLoadPayload(state: StoredHubState, rootId: number | null): HubLoad
   const ignoreMap = new Map(state.ignores.map((i) => [i.itemKey, i]));
   const linkByDigest = new Map(state.ecLinks.map((l) => [l.digest, l]));
   const sampleNameById = new Map(state.samples.map((s) => [s.id, s.name]));
+  const seenKeys = readMockSeenKeys();
+  const excludedDigests = readMockExcludedDigests();
   const resolvedEcByFileId: HubLoadPayload["resolvedEcByFileId"] = {};
   for (const cat of catalog) {
     const link = linkByDigest.get(cat.digest);
@@ -752,6 +803,8 @@ function buildLoadPayload(state: StoredHubState, rootId: number | null): HubLoad
       linkId: link?.digest ?? null,
       ignored: Boolean(ign),
       ...(ign ? { ignoreReasonCode: ign.reasonCode } : {}),
+      changeKind: link ? hydrateEcLink(link, seenKeys).changeKind : catChangeKind(cat, seenKeys),
+      excluded: excludedDigests.has(cat.digest.toLowerCase()),
     };
   }
   return {
@@ -761,7 +814,7 @@ function buildLoadPayload(state: StoredHubState, rootId: number | null): HubLoad
     samples: [...state.samples].sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id),
     refs: [...state.refs],
     xrdLinks: state.xrdLinks.map(hydrateXrdLink),
-    ecLinks: state.ecLinks.map(hydrateEcLink),
+    ecLinks: state.ecLinks.map((link) => hydrateEcLink(link, seenKeys)),
     ignores: [...state.ignores],
     xrdTagsByDatasetId: buildXrdTags(state),
     resolvedEcByFileId,
@@ -790,6 +843,21 @@ function readMockExcludedDigests(): Set<string> {
   }
 }
 
+function folderConflictHint(folderPath: string, fileNames: string[]): boolean {
+  const parts = (text: string) => {
+    const normal = text.normalize("NFKC");
+    const li = normal.match(/(\d+(?:\.\d+)?)\s*li(?![a-z])/i);
+    const bi = normal.match(/(\d+(?:\.\d+)?)\s*bi\s*(\d+(?:\.\d+)?)/i);
+    return [li && `${Number(li[1]).toFixed(2)}Li`, bi && `${Number(bi[1])}bi${Number(bi[2])}`];
+  };
+  const fp = parts(folderPath);
+  for (const name of fileNames) {
+    const f = parts(name);
+    if (fp.some((v, n) => v && f[n] && v !== f[n])) return true;
+  }
+  return false;
+}
+
 function buildInboxPayload(
   state: StoredHubState,
   rootId: number | null,
@@ -798,6 +866,13 @@ function buildInboxPayload(
   const linkByDigest = new Map(state.ecLinks.map((l) => [l.digest, l]));
   const ignoreMap = new Map(state.ignores.map((i) => [i.itemKey, i]));
   const excludedDigests = readMockExcludedDigests();
+  // 先解析一次目录，让补充的监控文件（如 A01 新加入）也按已读状态给出 changeKind
+  const seenKeys = readMockSeenKeys();
+  const linkChange = new Map<string, "new" | "updated" | "seen">();
+  for (const link of state.ecLinks) {
+    const kind = hydrateEcLink(link, seenKeys).changeKind;
+    if (kind) linkChange.set(link.digest, kind);
+  }
   const hasMulti = Boolean((scope?.scopeKeys?.length ?? 0) > 0 || (scope?.directKeys?.length ?? 0) > 0);
   const normMulti = hasMulti ? normalizeMultiScope(scope?.scopeKeys, scope?.directKeys) : undefined;
   const scopeFilter = {
@@ -829,31 +904,40 @@ function buildInboxPayload(
       mtimeNs: cat.mtimeNs,
       dupFileCount: cat.dupFileCount,
       dupPaths: [...cat.dupPaths],
-      state: link ? "linked" : ign ? "ignored" : "pending",
+      state: link ? "linked" : ign ? "ignored" : excludedDigests.has(cat.digest) ? "excluded" : "pending",
       linkedSampleId: link?.sampleId ?? null,
       ignoreInfo: ign,
+      changeKind: link ? (linkChange.get(cat.digest) ?? "seen") : catChangeKind(cat, seenKeys),
       cacheReady: cat.cacheReady,
       summary: { ...cat.summary },
       snapshotGroupKey: null,
       snapshotRole: null,
       snapshotKeeperDigest: null,
       snapshotReasons: [],
-      clusterKey: cat.clusterKey,
+      clusterKey: "",
     };
   });
 
   computeSnapshots(ecItems, new Set(linkByDigest.keys()));
 
-  const clusterMap = new Map<string, { meta: MockEcCatalogItem; items: HubInboxEcItem[] }>();
+  // 与后端 build_ec_clusters 一致：严格按 (state, 直接父文件夹) 打包，不同状态互不混包。
+  const clusterMap = new Map<string, { title: string; subtitle: string; items: HubInboxEcItem[] }>();
   for (const item of ecItems) {
-    const meta = byDigest.get(item.digest)!;
-    const existing = clusterMap.get(item.clusterKey);
+    if (item.state === "excluded") continue;
+    const folderNorm = item.folderPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+    const clusterKey = `${item.state}::${folderNorm || "__root__"}`;
+    item.clusterKey = clusterKey;
+    const folderPath = item.folderPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const title = folderPath ? folderPath.slice(folderPath.lastIndexOf("/") + 1) : "根目录直属文件";
+    const subtitle = folderPath || "根目录";
+    const existing = clusterMap.get(clusterKey);
     if (existing) existing.items.push(item);
-    else clusterMap.set(item.clusterKey, { meta, items: [item] });
+    else clusterMap.set(clusterKey, { title, subtitle, items: [item] });
   }
 
   const ecClusters: HubInboxCluster[] = [];
-  for (const [clusterKey, entry] of clusterMap.entries()) {
+  for (const [clusterKey, entry] of [...clusterMap.entries()].sort((a, b) =>
+    a[1].subtitle.localeCompare(b[1].subtitle, "zh") || a[1].title.localeCompare(b[1].title, "zh"))) {
     const programCounts: Record<string, number> = {};
     const rates = new Set<string>();
     let validCount = 0;
@@ -868,13 +952,16 @@ function buildInboxPayload(
       if (hf === "no_discharge" || hf === "dead") deadOrEmptyCount += 1;
       else if (item.snapshotRole !== "duplicate") validCount += 1;
       if (item.snapshotRole === "duplicate") snapshotDupCount += 1;
+      // 与后端一致：错放提示只在本包成员之间比对，不把别包/别状态的提示带过来
       const meta = byDigest.get(item.digest);
-      if (meta?.conflictHint) conflictHint = meta.conflictHint;
+      if (meta?.conflictHint && folderConflictHint(entry.subtitle, entry.items.map((i) => i.fileName))) {
+        conflictHint = meta.conflictHint;
+      }
     }
     ecClusters.push({
       clusterKey,
-      title: entry.meta.clusterTitle,
-      subtitle: entry.meta.clusterSubtitle,
+      title: entry.title,
+      subtitle: entry.subtitle,
       itemKeys: entry.items.map((i) => i.itemKey),
       hasConflictHint: Boolean(conflictHint),
       conflictHint,
@@ -907,9 +994,8 @@ function buildInboxPayload(
   });
 
   // 未归类但已手动剔除的电池不再在顶部「待归类」里催归类，恢复后自动回到待归类
-  const rawPendingEc = ecItems.filter((i) => i.state === "pending");
-  const excludedUnlinkedEcCount = rawPendingEc.filter((i) => excludedDigests.has(i.digest)).length;
-  const pendingEc = rawPendingEc.filter((i) => !excludedDigests.has(i.digest));
+  const excludedUnlinkedEcCount = ecItems.filter((i) => i.state === "excluded").length;
+  const pendingEc = ecItems.filter((i) => i.state === "pending");
   const ecPhysicalPending = pendingEc.reduce((sum, i) => sum + Math.max(1, i.dupFileCount), 0);
   const ecShaDupSkipped = ecPhysicalPending - pendingEc.length;
   const noDischargeKeys = pendingEc.filter((i) => i.summary?.healthFlag === "no_discharge").map((i) => i.itemKey);
@@ -969,8 +1055,9 @@ function resolveCatalog(rootId: number | null): MockEcCatalogItem[] {
   return [...EC_CATALOG, ...rows.map((row) => {
     const dupPaths = rows.filter((r) => r.digest === row.digest).map((r) => r.path);
     return { ...row, summary: { ...row.summary, v: 1 }, cacheReady: !!row.summary,
-      dupPaths, dupFileCount: dupPaths.length, clusterKey: "overview:" + row.folderPath,
-      clusterTitle: row.folderPath, clusterSubtitle: row.folderPath };
+      dupPaths, dupFileCount: dupPaths.length, clusterKey: "",
+      clusterTitle: row.folderPath, clusterSubtitle: row.folderPath,
+      changeKind: (row.changeKind ?? "seen") as "new" | "updated" | "seen" };
   })];
 }
 
@@ -1454,6 +1541,7 @@ function dispatch(state: StoredHubState, cmd: string, payload: Record<string, un
           lastFileName: item.fileName ?? cat?.fileName ?? digest,
           lastSize: item.size ?? cat?.size ?? null,
           lastMtimeNs: item.mtimeNs ?? cat?.mtimeNs ?? null,
+          seenDigest: cat?.changeKind === "new" ? "" : (cat?.changeKind ?? "seen"),
           summary: item.summary ?? cat?.summary ?? prev?.summary ?? { v: 1 },
           summaryUpdatedAt: ts,
           addedAt: prev?.addedAt ?? ts,

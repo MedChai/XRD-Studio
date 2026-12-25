@@ -18,6 +18,9 @@ function loadTs(relative, imports = {}, globals = {}) {
   run(
     (name) => {
       if (Object.prototype.hasOwnProperty.call(imports, name)) return imports[name];
+      if (name === "./optimistic") {
+        return loadTs("features/hub/optimistic.ts", {}, globals);
+      }
       if (name === "./scopeTree" || name === "../echem/overview/scopeTree") {
         return loadTs("features/echem/overview/scopeTree.ts");
       }
@@ -652,8 +655,8 @@ test("Item 20 B3/S1: TopBar routes pending badge through jumpToHubInbox; InboxWo
   assert.deepEqual(jumped, ["ec"]);
 
   const inboxSrc = readFileSync(path.join(__dirname, "../src/features/hub/inbox/InboxWorkspace.tsx"), "utf8");
-  assert.match(inboxSrc, /const inboxActive = activeWorkspace === "hub" && s\.viewTab === "inbox"/);
-  assert.match(inboxSrc, /if \(!inboxActive\) \{\s*exitMagnet\(\);\s*setDrawerClusterKey\(null\);/);
+  assert.match(inboxSrc, /const inboxActive = activeWorkspace === "hub" && viewTab === "inbox"/);
+  assert.match(inboxSrc, /if \(!inboxActive\) \{[\s\S]*exitMagnet\(\);[\s\S]*setDrawerClusterKey\(null\);/);
   assert.match(inboxSrc, /active=\{inboxActive\}/);
 });
 
@@ -661,13 +664,16 @@ test("Item 20 liquid glass detail drawer and Polish #1 track contrast", () => {
   const css = readFileSync(path.join(__dirname, "../src/features/hub/inbox/hub.css"), "utf8");
   // No grid squeeze
   assert.doesNotMatch(css, /\.hub-stage\[data-drawer=true\]\s*\{\s*margin-inline-end/);
-  // Floating glass geometry & double theme
+  // Floating glass geometry & double theme (tokenized in globals.css per Item 29 P0-4/P1-2)
   assert.match(css, /top:\s*56px/);
   assert.match(css, /right:\s*14px/);
   assert.match(css, /bottom:\s*max\(76px,\s*var\(--hub-dock-safe-bottom,\s*76px\)\)/);
-  assert.match(css, /border-radius:\s*20px/);
-  assert.match(css, /backdrop-filter:\s*blur\(26px\) saturate\(185%\)/);
-  assert.match(css, /\[data-theme="dark"\]\s*\.hub-drawer/);
+  assert.match(css, /border-radius:\s*var\(--radius-dialog\)/);
+  assert.match(css, /backdrop-filter:\s*var\(--glass-sheet-blur\)/);
+  assert.match(css, /background:\s*var\(--glass-sheet-bg\)/);
+  const globalsCss = readFileSync(path.join(__dirname, "../src/styles/globals.css"), "utf8");
+  assert.match(globalsCss, /--glass-sheet-blur:\s*blur\(22px\) saturate\(180%\)/);
+  assert.match(globalsCss, /\[data-theme="dark"\][\s\S]*--glass-sheet-bg:/);
   assert.match(css, /@supports not \(\(backdrop-filter: blur\(1px\)\)/);
   assert.match(css, /@media \(prefers-contrast: more\)/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.hub-drawer\s*\{\s*animation:\s*none/);

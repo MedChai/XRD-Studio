@@ -15,6 +15,12 @@ export interface WatchUnreadSummaryResponse extends UnreadCounts {
   version: number;
   seenRevision: number;
   activeCount: number;
+  /** 未归类的新加入文件数（只含真正待归类的 pending，去收件箱处理） */
+  pendingNewCount: number;
+  /** 已归档文件里的新加入数（不含已剔除） */
+  linkedNewCount: number;
+  /** 已归档文件里的已更新数（不含已剔除） */
+  linkedUpdatedCount: number;
 }
 export type WatchSeenItem = { fileId: number; digest?: string };
 export function ecWatchUnreadSummary(params: {
@@ -344,6 +350,18 @@ export const useEcFolderWatchStore = create<WatchStoreState>((set, get) => {
       try {
         const state = await ecCommand<FolderWatchState>("watch_seen", { ...scope });
         if (selectionGen === generation) set((prev) => ({ root: newestSnapshot(prev.root, state.root) }));
+        const nextRoot = state.root;
+        if (nextRoot && selectionGen === generation) {
+          void import("../hub/store").then(({ useHubStore }) => {
+            const hub = useHubStore.getState();
+            void hub.refreshUnreadSummary();
+            if (hub.loaded) void hub.loadHub();
+            if (hub.inbox) void hub.loadInbox();
+          });
+          void import("./overview/store").then(({ useOverviewStore }) => {
+            void useOverviewStore.getState().refreshSeenRows(nextRoot.id, nextRoot.version, nextRoot.seenRevision);
+          });
+        }
       } catch (error) {
         if (selectionGen === generation) reportError(error);
       }

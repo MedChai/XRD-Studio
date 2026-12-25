@@ -402,7 +402,7 @@ export function ScopePickerPopover({
           sideOffset={6}
           collisionPadding={10}
           data-overview-scope-popover="true"
-          className="z-50 flex w-[410px] max-w-[calc(100vw-20px)] flex-col overflow-hidden rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] text-[12px] text-[var(--text-primary)] shadow-[var(--shadow-dialog)] backdrop-blur-2xl"
+          className="capsule-popover z-50 flex w-[410px] max-w-[calc(100vw-20px)] flex-col overflow-hidden text-[12px] text-[var(--text-primary)]"
           style={{ maxHeight: "min(540px, 75vh)" }}
         >
           {/* 搜索栏 */}

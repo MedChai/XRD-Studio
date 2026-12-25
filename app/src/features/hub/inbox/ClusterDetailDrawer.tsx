@@ -36,12 +36,18 @@ function EcDetails({ item }: { item: HubInboxEcItem }) {
       <span>{t.lastDis}<br/>{capacity(s?.endSqDischarge)}</span>
       <span>{t.cycles}<br/>{s?.totalCycles ?? "—"}</span>
     </div>}
-    <div className="hub-warn break-all">
-      {s?.healthFlag && s.healthFlag !== "ok" && HUB_COPY.ec.health[s.healthFlag]} {s?.healthReasons?.join(" · ")}
-      {item.snapshotRole === "keeper" && !item.snapshotReasons.length && HUB_COPY.ec.snapshotKeeper}
-      {item.snapshotRole === "duplicate" && <p>{HUB_COPY.ec.snapshotDup} {keeper && `${t.keeper} · ${keeper.fileName}`}</p>}
-      {item.snapshotReasons.join(" · ")}
-    </div>
+    {item.snapshotRole === "keeper" && (
+      <div className="hub-positive">
+        {item.snapshotReasons.length ? item.snapshotReasons.join(" · ") : HUB_COPY.ec.snapshotKeeper}
+      </div>
+    )}
+    {(Boolean(s?.healthFlag && s.healthFlag !== "ok") || Boolean(s?.healthReasons?.length) || item.snapshotRole === "duplicate" || (item.snapshotRole !== "keeper" && item.snapshotReasons.length > 0)) && (
+      <div className="hub-warn break-all">
+        {s?.healthFlag && s.healthFlag !== "ok" && HUB_COPY.ec.health[s.healthFlag]} {s?.healthReasons?.join(" · ")}
+        {item.snapshotRole === "duplicate" && <p>{HUB_COPY.ec.snapshotDup} {keeper && `${t.keeper} · ${keeper.fileName}`}</p>}
+        {item.snapshotRole !== "keeper" && item.snapshotReasons.join(" · ")}
+      </div>
+    )}
     {item.dupFileCount > 1 && <span title={item.dupPaths.join("\n")}>{HUB_COPY.ec.dupCopies(item.dupFileCount)}</span>}
     {item.state === "linked" && link && <div className="hub-line">
       {HUB_COPY.inbox.cluster.linkedTo(samples.find(x => x.id === link.sampleId)?.name ?? `#${link.sampleId}`)}
@@ -54,7 +60,8 @@ export function ClusterDetailDrawer({ pack, selected, close }: { pack: Pack; sel
   const toggle = useHubStore(s => s.toggleSelectItemKeys);
   const ignore = useHubStore(s => s.ignoreExplicitItemKeys);
   const restore = useHubStore(s => s.restoreByKeys);
-  const busy = useHubStore(s => s.submitting || s.inboxLoading);
+  const pendingKeys = useHubStore(s => s.pendingKeys);
+  const busy = useHubStore(s => s.inboxLoading && !s.inbox);
   const remaining = pack.items.filter(i => bucket(i) === "valid" && !selected.has(i.itemKey)).map(i => i.itemKey);
   return <aside className="hub-drawer" data-drawer-glass="true" aria-label={pack.title}>
     <div className="hub-drawer-header">
@@ -70,19 +77,27 @@ export function ClusterDetailDrawer({ pack, selected, close }: { pack: Pack; sel
       </div>
     </div>
     <div className="hub-drawer-body">
-      {pack.items.map(i => <section key={i.itemKey} className="hub-drawer-item">
+      {pack.items.map(i => {
+        const itemBusy = busy || pendingKeys.includes(i.itemKey);
+        return <section key={i.itemKey} className="hub-drawer-item">
         <div className="hub-line">
           <label className="hub-line flex-1" title={fullPath(i)}>
-            <input type="checkbox" checked={selected.has(i.itemKey)} onChange={() => toggle([i.itemKey])} />
+            <input className="hub-checkbox" type="checkbox" checked={selected.has(i.itemKey)} onChange={() => toggle([i.itemKey])} />
             <span dir="rtl" className="truncate font-medium"><bdi>{"fileName" in i ? i.fileName : i.originalFilename}</bdi></span>
+            {!("datasetId" in i) && i.state === "pending" && i.changeKind === "new" && (
+              <span className="hub-inline-chip hub-inline-chip-new shrink-0" data-drawer-new-chip="true">
+                {HUB_COPY.inbox.newlyAdded}
+              </span>
+            )}
           </label>
           <CopyPath path={fullPath(i)} />
-          {i.state === "pending" && <button className="hub-action" disabled={busy} onClick={() => void ignore([i.itemKey])}>{HUB_COPY.inbox.cluster.ignore}</button>}
-          {i.state === "ignored" && <button className="hub-action" disabled={busy} onClick={() => void restore([i.itemKey])}>{HUB_COPY.inbox.cluster.restore}</button>}
+          {i.state === "pending" && <button className="hub-action" disabled={itemBusy} onClick={() => void ignore([i.itemKey])}>{HUB_COPY.inbox.cluster.ignore}</button>}
+          {i.state === "ignored" && <button className="hub-action" disabled={itemBusy} onClick={() => void restore([i.itemKey])}>{HUB_COPY.inbox.cluster.restore}</button>}
         </div>
         {i.ignoreInfo && <span>{i.ignoreInfo.reason || HUB_COPY.inbox.cluster.ignoreReasons[i.ignoreInfo.reasonCode]}</span>}
         {"datasetId" in i ? <XrdInboxList item={i}/> : <EcDetails item={i}/>}
-      </section>)}
+      </section>;
+      })}
     </div>
   </aside>;
 }

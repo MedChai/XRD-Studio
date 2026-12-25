@@ -37,6 +37,8 @@ function mapRoleOrProgramToTest(opts: HubOverviewJumpOptions): SlimTestFilter | 
 export function openHubOverview(opts: HubOverviewJumpOptions = {}) {
   const hub = useHubStore.getState();
   const sel = useSelectionStore.getState();
+  // 每次正常进入总览都退出「仅看新加入」，避免旧筛选残留；「去收件箱归类」按钮在 openInbox 之后单独开启。
+  if (hub.inboxOnlyNew) hub.setInboxOnlyNew(false);
   const prevTab = opts.returnTab ?? (hub.viewTab === "overview" ? "overview" : hub.viewTab);
 
   if (opts.scopeTarget) {

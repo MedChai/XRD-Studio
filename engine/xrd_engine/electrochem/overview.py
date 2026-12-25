@@ -1438,7 +1438,7 @@ class ElectrochemOverview:
             raise FolderWatchError("跟踪文件夹不存在")
         return root
 
-    def _unread_counts(self, root, scopes, directs, key) -> dict:
+    def _unread_counts(self, root, scopes, directs, key, *, split: bool = False) -> dict:
         # Reuse only the SQLite resolvers, never hub.load (migration) or inbox (summaries).
         from .hub_store import HubStore
 
@@ -1451,25 +1451,48 @@ class ElectrochemOverview:
             rid, rk, files, key, scope_keys=scopes, direct_keys=directs,
         )
         new = updated = inactive = 0
+        pending_new = linked_new = linked_updated = 0
         for row in files:
             seen = row["seen_digest"]
             if seen and seen == row["digest"]:
                 continue
-            if seen:
+            is_updated = bool(seen)
+            if is_updated:
                 updated += 1
             else:
                 new += 1
             binding = bindings.get(str(row["id"]), {})
-            if row["id"] in excluded or (binding.get("ignored") and binding.get("sampleId") is None):
+            is_ignored_unlinked = bool(binding.get("ignored")) and binding.get("sampleId") is None
+            is_excluded = row["id"] in excluded
+            if is_excluded or is_ignored_unlinked:
                 inactive += 1
-        return {"total": new + updated, "newCount": new, "updatedCount": updated,
-                "excludedOrIgnoredCount": inactive}
+            is_linked = binding.get("sampleId") is not None
+            # 已剔除（剔除站废电池）不计入「已归档变化」；已忽略/已剔除的未链接项也不计入「未归类新数据」，
+            # 与 hub.inbox_load 的 pending 集合严格一致（待归类集合只剩真正的 pending）。
+            if is_excluded:
+                continue
+            if is_updated:
+                if is_linked:
+                    linked_updated += 1
+            elif is_linked:
+                linked_new += 1
+            elif not is_ignored_unlinked:
+                pending_new += 1
+        counts = {"total": new + updated, "newCount": new, "updatedCount": updated,
+                  "excludedOrIgnoredCount": inactive}
+        if split:
+            counts.update({
+                "pendingNewCount": pending_new,
+                "linkedNewCount": linked_new,
+                "linkedUpdatedCount": linked_updated,
+            })
+        return counts
 
     def unread_summary(self, p: dict) -> dict:
         scopes, directs, key = parse_scope_params(p, fallback_field="scopeKey", alt_fallback_field="key")
         with _read_snapshot(self.db):
             root = self._watch_root(p)
-            counts = self._unread_counts(root, scopes, directs, key)
+            counts = self._unread_counts(root, scopes, directs, key, split=True)
         return {"rootId": root["id"], "version": root["version"], "seenRevision": root["seen_revision"],
                 **counts, "activeCount": counts["total"] - counts["excludedOrIgnoredCount"]}
 
@@ -1714,9 +1737,15 @@ class ElectrochemOverview:
                         batch.contents.append((digest, "cex", schema_version("cex"), data))
                         if display:
                             batch.displays[digest] = display
+                summaries = self._summaries_for_contents(batch.contents)
                 with self._prewarm_lock:
                     if not cancel.is_set():
-                        self.disk_cache.put_batch(batch.indices, batch.contents, displays=batch.displays)
+                        self.disk_cache.put_batch(
+                            batch.indices,
+                            batch.contents,
+                            displays=batch.displays,
+                            summaries=summaries,
+                        )
         except Exception:
             _LOG.warning("CEX prewarm stopped", exc_info=True)
         finally:
@@ -1773,6 +1802,22 @@ class ElectrochemOverview:
         for path, candidate in batch.candidates.items():
             if candidate.digest in errors:
                 batch.errors[path] = errors[candidate.digest]
+
+    @staticmethod
+    def _summaries_for_contents(contents: list[tuple]) -> list[tuple[str, str, dict]]:
+        if not contents:
+            return []
+        from .hub_store import tier1_to_hub_summary
+
+        out: list[tuple[str, str, dict]] = []
+        for sha, kind, _ver, data in contents:
+            try:
+                summary = tier1_to_hub_summary(kind, data)
+            except Exception:
+                continue
+            if summary is not None:
+                out.append((sha, kind, summary))
+        return out
 
     def batch_summaries(self, p: dict) -> dict:
         with self.pool.foreground():
@@ -1843,7 +1888,17 @@ class ElectrochemOverview:
             if row and row["kind"] == "cex" and row["seen_digest"] and row["seen_digest"] != row["digest"]:
                 count, last = self._previous_cex(row["seen_digest"])
                 item.update(prevCycleCount=count, prevLastDischargeSpecific=last)
-        self.disk_cache.put_batch(batch.indices, batch.contents, v50_updates=batch.v50_updates, displays=batch.displays)
+        summaries = self._summaries_for_contents(batch.contents)
+        self.disk_cache.put_batch(
+            batch.indices,
+            batch.contents,
+            v50_updates=batch.v50_updates,
+            displays=batch.displays,
+            summaries=summaries,
+        )
+        for sha, kind, summary in summaries:
+            if hasattr(self.cex, "put_summary"):
+                self.cex.put_summary(sha, summary, kind)
         self.disk_cache.touch_hits(batch.paths, batch.hits, time.time())
         return {
             "rootId": root_id,

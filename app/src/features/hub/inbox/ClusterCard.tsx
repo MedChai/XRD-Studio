@@ -1,18 +1,29 @@
-import { useRef, type DragEvent } from "react";
+import { memo, useRef, type DragEvent } from "react";
+import { Folder } from "lucide-react";
 import { HUB_COPY, hubText as t } from "../copy";
-import { HUB_DRAG_MIME, serializeHubDrag } from "../store";
+import { HUB_DRAG_MIME, serializeHubDrag, useHubStore } from "../store";
 import { dragKeys, fullPath, type Pack } from "./model";
 
 export interface CardProps {
   pack: Pack;
-  selected: Set<string>;
+  selected?: Set<string>;
+  selectedCount?: number;
+  isPending?: boolean;
   index: number;
   onToggle: (p: Pack, shift: boolean) => void;
   onDetails: (p: Pack) => void;
 }
 
-export function ClusterCard({ pack: p, selected, index, onToggle, onDetails }: CardProps) {
-  const n = p.keys.filter(k => selected.has(k)).length;
+export const ClusterCard = memo(function ClusterCard({
+  pack: p,
+  selected,
+  selectedCount,
+  isPending = false,
+  index,
+  onToggle,
+  onDetails,
+}: CardProps) {
+  const n = selectedCount ?? (selected ? p.keys.filter(k => selected.has(k)).length : 0);
   const mixed = n > 0 && n < p.keys.length;
   const xrd = "datasetId" in p.items[0];
   const pending = p.items[0].state === "pending";
@@ -25,7 +36,8 @@ export function ClusterCard({ pack: p, selected, index, onToggle, onDetails }: C
   const warnings = [p.conflict && t.conflict, issues && `${t.issue} ${issues}`, p.counts.old && `${t.old} ${p.counts.old}`].filter(Boolean);
 
   function drag(e: DragEvent) {
-    const itemKeys = dragKeys(p, [...selected]);
+    const selectedList = selected ? [...selected] : useHubStore.getState().selectedItemKeys;
+    const itemKeys = dragKeys(p, selectedList);
     e.dataTransfer.setData(HUB_DRAG_MIME, serializeHubDrag({ pool: xrd ? "xrd" : "ec", itemKeys }));
     e.dataTransfer.effectAllowed = "linkMove";
     const ghost = document.createElement("div");
@@ -36,14 +48,20 @@ export function ClusterCard({ pack: p, selected, index, onToggle, onDetails }: C
     requestAnimationFrame(() => ghost.remove());
   }
 
-  return <div className="hub-card" ref={control} data-card={index} role="checkbox" tabIndex={0}
-    title={title} aria-label={p.label} aria-description={paths} aria-checked={mixed ? "mixed" : n > 0} draggable={pending} onDragStart={drag}
+  return <div className="hub-card" ref={control} data-card={index} data-pending={isPending || undefined} role="checkbox" tabIndex={0}
+    title={title} aria-label={p.label} aria-description={paths} aria-checked={mixed ? "mixed" : n > 0} aria-busy={isPending || undefined} draggable={pending && !isPending} onDragStart={drag}
     onClick={e => { control.current?.focus(); onToggle(p, e.shiftKey); }}>
     <div className="hub-line">
-      <input type="checkbox" aria-hidden tabIndex={-1} readOnly checked={n > 0 && !mixed} ref={el => { if (el) el.indeterminate = mixed; }} />
+      <input className="hub-checkbox" type="checkbox" aria-hidden tabIndex={-1} readOnly checked={n > 0 && !mixed} ref={el => { if (el) el.indeterminate = mixed; }} />
+      {!xrd && <Folder size={12} className="shrink-0 text-[var(--text-tertiary)]" aria-hidden />}
       <strong className="flex min-w-0 flex-1 text-[13px]"><span className="truncate">{label.join("")}</span>
         {suffix && <span className="shrink-0">{suffix}</span>}
       </strong>
+      {!xrd && p.newCount > 0 && (
+        <span className="hub-card-new-badge shrink-0" data-pack-new-badge="true" title={`本包有 ${p.newCount} 份新加入的文件`}>
+          {HUB_COPY.inbox.newBadge(p.newCount)}
+        </span>
+      )}
       <span className="hub-card-tip" aria-hidden>{title}</span>
       <span className="hub-muted tabular shrink-0">{mixed ? t.selected(n, p.keys.length) : t.count(p.keys.length)}</span>
     </div>
@@ -57,4 +75,4 @@ export function ClusterCard({ pack: p, selected, index, onToggle, onDetails }: C
       <button className="hub-action ml-auto" onClick={e => { e.stopPropagation(); control.current?.focus(); onDetails(p); }}>{t.details}</button>
     </div>
   </div>;
-}
+});

@@ -139,8 +139,9 @@ export function hubEcLink(params: {
   sampleId: number;
   rootId?: number | null;
   items: HubEcLinkInput[];
-}): Promise<EngineResponse<{ links: HubEcLink[]; evictedFromSamples: number[]; undoOps: HubUndoOp[] }>> {
-  return engineCommand<{ links: HubEcLink[]; evictedFromSamples: number[]; undoOps: HubUndoOp[] }>("hub.ec_link", params);
+  hydrate?: boolean;
+}): Promise<EngineResponse<{ links?: HubEcLink[]; evictedFromSamples: number[]; undoOps: HubUndoOp[] }>> {
+  return engineCommand<{ links?: HubEcLink[]; evictedFromSamples: number[]; undoOps: HubUndoOp[] }>("hub.ec_link", params);
 }
 
 export function hubEcUpdate(params: {

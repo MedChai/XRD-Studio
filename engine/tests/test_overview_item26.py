@@ -228,6 +228,7 @@ def test_unread_summary_multiscope_and_zero_disk_io(tmp_path: Path) -> None:
     d_upd_ex = _d("upd_ex")
     d_old_ex = _d("old_ex")
     d_new_ign = _d("new_ign")
+    d_new_ex = _d("new_ex")
     d_upd_linked_ign = _d("upd_li")
     d_old_li = _d("old_li")
     d_new_empty_seen = _d("new_emp")
@@ -244,6 +245,7 @@ def test_unread_summary_multiscope_and_zero_disk_io(tmp_path: Path) -> None:
             ("A/cell1.cex", "cex", d_new_a, None, 0, 2),
             ("A/sub/cv1.csv", "CV", d_new_cv, None, 0, 2),
             ("A/excl.cex", "cex", d_upd_ex, d_old_ex, 1, 2),
+            ("A/exnew.cex", "cex", d_new_ex, None, 0, 2),
             ("B/ign.txt", "EIS", d_new_ign, None, 0, 2),
             ("B/linked_ign.cex", "cex", d_upd_linked_ign, d_old_li, 1, 2),
             ("B/empty_seen.cex", "cex", d_new_empty_seen, "", 0, 2),
@@ -262,6 +264,7 @@ def test_unread_summary_multiscope_and_zero_disk_io(tmp_path: Path) -> None:
             (fids["A/excl.cex"], root_id, path_key("A/excl.cex"), d_old_ex),
         )
     _seed_annotation(engine, d_old_ex, excluded=1, reason="bad", root_key=r_key, rel_path="A/excl.cex")
+    _seed_annotation(engine, d_new_ex, excluded=1, reason="bad", root_key=r_key, rel_path="A/exnew.cex")
     _seed_ignore(engine, d_new_ign, root_key=r_key, rel_path="B/ign.txt")
     _seed_ec_link(engine, sample_id, d_upd_linked_ign, root_key=r_key, rel_path="B/linked_ign.cex")
     _seed_ignore(engine, d_upd_linked_ign, root_key=r_key, rel_path="B/linked_ign.cex")
@@ -288,11 +291,16 @@ def test_unread_summary_multiscope_and_zero_disk_io(tmp_path: Path) -> None:
         "rootId": root_id,
         "version": 2,
         "seenRevision": 7,
-        "total": 6,  # A/cell1, A/sub/cv1, A/excl, B/ign, B/linked_ign, B/empty_seen
-        "newCount": 4,  # A/cell1, A/sub/cv1, B/ign, B/empty_seen
+        "total": 7,  # A/cell1, A/sub/cv1, A/excl, A/exnew, B/ign, B/linked_ign, B/empty_seen
+        "newCount": 5,  # A/cell1, A/sub/cv1, A/exnew, B/ign, B/empty_seen
         "updatedCount": 2,  # A/excl, B/linked_ign
-        "excludedOrIgnoredCount": 2,  # A/excl (excluded via history), B/ign (ignored & unlinked)
+        "excludedOrIgnoredCount": 3,  # A/excl & A/exnew (excluded), B/ign (ignored & unlinked)
         "activeCount": 4,  # linked_ign is linked so NOT counted as ignored
+        # 待归类新数据只含真正 pending 的新文件：A/cell1, A/sub/cv1, B/empty_seen
+        # （B/ign.txt 已忽略且未链接，不计入；已剔除项不计入已归档变化）
+        "pendingNewCount": 3,
+        "linkedNewCount": 0,  # no linked new files in this fixture
+        "linkedUpdatedCount": 1,  # B/linked_ign is archived and updated
     }
 
     # Explicit empty selection returns zeros without error.

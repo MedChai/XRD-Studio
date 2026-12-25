@@ -6,6 +6,8 @@ import type { HubSample, HubScheme } from "../../types/hub";
 import { t as i18n } from "../../i18n";
 import { HUB_COLOR_PALETTE, HUB_COPY, hubText as t } from "./copy";
 import { openHubOverview } from "./performance/openHubOverview";
+import { computeSchemeChangeCounts } from "./performance/buildSamplePerformance";
+import { useOverviewStore } from "../echem/overview/store";
 import { RefPickerDialog } from "./RefPickerDialog";
 import { useHubStore } from "./store";
 import { useArchiveUndo } from "./inbox/archiveUndo";
@@ -64,9 +66,12 @@ export function SchemeSidebar() {
   const xrd = useHubStore(s => s.xrdLinks);
   const ec = useHubStore(s => s.ecLinks);
   const selected = useHubStore(s => s.selectedSampleId);
+  const hubRootId = useHubStore(s => s.rootId);
+  const replicateMeta = useOverviewStore(s => s.replicateMeta);
   const { moveSample, selectSample, selectScheme, deleteScheme } = useHubStore.getState();
   const { removeRef } = useArchiveUndo();
   const [query, setQuery] = useState("");
+  const [changeOnly, setChangeOnly] = useState<"all" | "updated" | "new">("all");
   const [collapsed, setCollapsed] = useState<number[]>([]);
   const [schemeEditor, setSchemeEditor] = useState<HubScheme | null>();
   const [editor, setEditor] = useState<{ schemeId: number; sample: HubSample | null }>();
@@ -80,25 +85,67 @@ export function SchemeSidebar() {
     for (const l of ec) if (map.has(l.sampleId)) map.get(l.sampleId)![1]++;
     return map;
   }, [samples, xrd, ec]);
+  // 归档标注后 replicateMeta 会立即重载；仅在根匹配时作为 ecLinks.excluded 的兜底，避免跨 root 污染。
+  const metaForChanges = useMemo(
+    () => (hubRootId != null && replicateMeta.rootId === hubRootId ? replicateMeta : null),
+    [hubRootId, replicateMeta],
+  );
+  const changeCounts = useMemo(() => computeSchemeChangeCounts(ec, metaForChanges), [ec, metaForChanges]);
+  const updatedSampleCount = useMemo(() => samples.filter(x => (changeCounts.get(x.id)?.updatedCount ?? 0) > 0).length, [samples, changeCounts]);
+  const newSampleCount = useMemo(() => samples.filter(x => (changeCounts.get(x.id)?.newCount ?? 0) > 0).length, [samples, changeCounts]);
+  const changeMatches = (x: HubSample) => {
+    if (changeOnly === "all") return true;
+    const c = changeCounts.get(x.id);
+    return changeOnly === "updated" ? (c?.updatedCount ?? 0) > 0 : (c?.newCount ?? 0) > 0;
+  };
   const q = query.trim().toLowerCase();
-  return <aside className="flex w-[282px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)] p-2">
+  return <aside className="flex w-[282px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)] px-2 pb-2 pt-14">
     <div className="hub-line mb-2 justify-between px-1">
       <b className="hub-muted">{HUB_COPY.scheme.section}</b>
       <button className="hub-action" onClick={() => setSchemeEditor(null)}><Plus size={13}/>{HUB_COPY.scheme.new}</button>
     </div>
     <input className="hub-input mb-2" type="search" value={query} placeholder={HUB_COPY.scheme.searchPlaceholder} onChange={e => setQuery(e.target.value)}/>
+    <div className="hub-line mb-2 flex-wrap gap-1 px-0.5" data-sidebar-change-filter="true">
+      <button
+        type="button"
+        className="hub-chip h-[22px] text-[11px]"
+        aria-pressed={changeOnly === "all"}
+        data-sidebar-filter="all"
+        onClick={() => setChangeOnly("all")}
+      >
+        {i18n.archivePerformance.filterAll}
+      </button>
+      <button
+        type="button"
+        className="hub-chip h-[22px] text-[11px]"
+        aria-pressed={changeOnly === "updated"}
+        data-sidebar-filter="updated"
+        onClick={() => setChangeOnly("updated")}
+      >
+        {i18n.archivePerformance.hasUpdated(updatedSampleCount)}
+      </button>
+      <button
+        type="button"
+        className="hub-chip h-[22px] text-[11px]"
+        aria-pressed={changeOnly === "new"}
+        data-sidebar-filter="new"
+        onClick={() => setChangeOnly("new")}
+      >
+        {i18n.archivePerformance.hasNew(newSampleCount)}
+      </button>
+    </div>
     <div className="min-h-0 flex-1 overflow-y-auto">
       {!samples.length && <FirstSampleActions/>}
       {schemes.map(sc => {
         const own = samples.filter(x => x.schemeId === sc.id);
-        const matches = (x: HubSample) => `${sc.name} ${x.name} ${x.formula}`.toLowerCase().includes(q);
+        const matches = (x: HubSample) => `${sc.name} ${x.name} ${x.formula}`.toLowerCase().includes(q) && changeMatches(x);
         const shown = own.filter(matches);
         const references = refs.filter(r => r.schemeId === sc.id).flatMap(ref => {
           const x = samples.find(x => x.id === ref.sampleId);
           return x && matches(x) ? [{ ref, sample: x }] : [];
         });
-        if (q && !shown.length && !references.length && !sc.name.toLowerCase().includes(q)) return null;
-        const folded = !q && collapsed.includes(sc.id);
+        if ((q || changeOnly !== "all") && !shown.length && !references.length && !(sc.name.toLowerCase().includes(q) && changeOnly === "all")) return null;
+        const folded = !q && changeOnly === "all" && collapsed.includes(sc.id);
         return <section key={sc.id} className={`mb-2 rounded-lg p-1 ${dragOver === sc.id ? "bg-[var(--selected)]" : ""}`}
           onDragOver={e => { if (e.dataTransfer.types.includes(mime)) { e.preventDefault(); setDragOver(sc.id); } }}
           onDragLeave={() => setDragOver(undefined)} onDrop={e => {
@@ -117,7 +164,7 @@ export function SchemeSidebar() {
             </button>
             <button
               type="button"
-              className="hub-action hidden px-1.5 text-[10.5px] text-[var(--accent)] group-hover/scheme:inline-flex group-focus-within/scheme:inline-flex"
+              className="hub-action hidden px-1.5 text-[11px] text-[var(--accent)] group-hover/scheme:inline-flex group-focus-within/scheme:inline-flex"
               title={`${i18n.archivePerformance.same}「${sc.name}」`}
               onClick={() => openHubOverview({ schemeId: sc.id, schemeName: sc.name })}
             >
@@ -138,16 +185,36 @@ export function SchemeSidebar() {
             </Popover.Root>
           </div>
           {!folded && <div className="ml-2">
-            {shown.map(x => <div key={x.id} className={`hub-line rounded-md px-1 py-0.5 ${selected === x.id ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}`}
+            {shown.map(x => {
+              const change = changeCounts.get(x.id);
+              return <div key={x.id} className={`hub-line rounded-md px-1 py-0.5 ${selected === x.id ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}`}
               draggable onDragStart={e => { e.dataTransfer.setData(mime, String(x.id)); e.dataTransfer.effectAllowed = "move"; }}
               onContextMenu={e => { e.preventDefault(); setMenu(x.id); }}>
               <button className="hub-line flex-1 text-left" title={x.name} onClick={() => selectSample(x.id)}>
                 <i className="size-2 shrink-0 rounded-full" style={{background: x.color || sc.color || "var(--accent)"}}/>
                 <span className="flex-1 truncate">{x.name}</span>
+                {!!change?.newCount && (
+                  <span
+                    className="hub-change-badge hub-change-badge-new shrink-0"
+                    data-sample-new-badge={x.id}
+                    title={`有 ${change.newCount} 份新加入的文件`}
+                  >
+                    {i18n.archivePerformance.badgeNew(change.newCount)}
+                  </span>
+                )}
+                {!!change?.updatedCount && (
+                  <span
+                    className="hub-change-badge hub-change-badge-updated shrink-0"
+                    data-sample-updated-badge={x.id}
+                    title={`有 ${change.updatedCount} 份已更新的文件`}
+                  >
+                    {i18n.archivePerformance.badgeUpdated(change.updatedCount)}
+                  </span>
+                )}
                 <small className="hub-muted tabular" title={`${HUB_COPY.xrd.section} / ${HUB_COPY.ec.section}`}>{counts.get(x.id)?.join("/")}</small>
               </button>
               <SampleOptions sample={x} edit={() => setEditor({ schemeId: sc.id, sample: x })} open={menu === x.id} change={v => setMenu(v ? x.id : undefined)}/>
-            </div>)}
+            </div>;})}
             {!own.length && !references.length && <p className="hub-muted p-1 text-[11px]">{copy.emptyInScheme}</p>}
             {references.map(({ sample, ref }) => <div key={sample.id} className="hub-line hub-muted">
               <button className="hub-line flex-1" onClick={() => selectSample(sample.id)}>

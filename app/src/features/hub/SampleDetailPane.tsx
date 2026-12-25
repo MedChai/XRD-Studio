@@ -21,11 +21,9 @@ import { useEcFolderWatchStore } from "../echem/folderWatch";
 import { jumpToEcFile, jumpToXrdDataset } from "../echem/open";
 import { ExclusionBinDialog } from "../echem/overview/ExclusionBinDialog";
 import type { OverviewRow } from "../echem/overview/model";
-import { ScopePickerPopover } from "../echem/overview/ScopePickerPopover";
 import {
   buildCustomOverviewTarget,
   encodeScopeKey,
-  hasExplicitMultiScope,
   resolveTargetRequestScope,
 } from "../echem/overview/scopeTree";
 import { useOverviewStore } from "../echem/overview/store";
@@ -33,7 +31,7 @@ import { effectiveEcRole, HUB_COPY, hubText as t } from "./copy";
 import { CopyPath } from "./inbox/ClusterDetailDrawer";
 import { useArchiveUndo } from "./inbox/archiveUndo";
 import { ArchivePerformanceStrip } from "./performance/ArchivePerformanceStrip";
-import { buildSamplePerformance, type PerformanceCard } from "./performance/buildSamplePerformance";
+import { buildSamplePerformance, linkChangeKind, type LinkChangeKind, type PerformanceCard } from "./performance/buildSamplePerformance";
 import { openHubOverview } from "./performance/openHubOverview";
 import { FirstSampleActions, SampleEditorDialog } from "./SchemeSidebar";
 import { useHubStore } from "./store";
@@ -56,7 +54,8 @@ function buildCompactSnapshot(link: HubEcLink): string {
 function RecordRow({
   link,
   sample,
-  outOfScope = false,
+  changeKind,
+  progress = "",
   inlineMetrics,
   isOffline = false,
   isExcluded = false,
@@ -71,7 +70,8 @@ function RecordRow({
 }: {
   link: Link;
   sample: HubSample;
-  outOfScope?: boolean;
+  changeKind?: LinkChangeKind;
+  progress?: string;
   inlineMetrics?: string[];
   isOffline?: boolean;
   isExcluded?: boolean;
@@ -113,10 +113,20 @@ function RecordRow({
       });
     }
   };
-  const showArchivedTag = !xrd && (isOffline || outOfScope || (!hasLiveMetrics && !metricsLoading && Boolean(ecSnapshot)));
+  const showArchivedTag = !xrd && (isOffline || (!hasLiveMetrics && !metricsLoading && Boolean(ecSnapshot)));
+  const rowChangeKind: LinkChangeKind | undefined = xrd
+    ? undefined
+    : changeKind ?? linkChangeKind(link);
+  const metricSegments = (inlineMetrics ?? []).filter(
+    (seg) => seg !== p.newlyAdded && seg !== p.updated && seg !== progress,
+  );
 
   return (
-    <div className="hub-line hub-archive-row" data-archive-record-row={!xrd ? (link.currentFileId ?? link.digest) : `xrd:${link.id}`}>
+    <div
+      className="hub-line hub-archive-row"
+      data-archive-record-row={!xrd ? (link.currentFileId ?? link.digest) : `xrd:${link.id}`}
+      data-archive-change-kind={rowChangeKind && rowChangeKind !== "seen" ? rowChangeKind : undefined}
+    >
       <button
         type="button"
         className="hub-action"
@@ -145,12 +155,14 @@ function RecordRow({
             {p.representative}
           </span>
         )}
-        {outOfScope && (
-          <span
-            className="hub-inline-chip shrink-0"
-            title="该文件不在当前筛选的文件夹范围内（已归档记录仍完整保留）"
-          >
-            {p.outside}
+        {!xrd && rowChangeKind === "new" && (
+          <span className="hub-inline-chip hub-inline-chip-new shrink-0" data-archive-new-chip="true">
+            {p.newlyAdded}
+          </span>
+        )}
+        {!xrd && rowChangeKind === "updated" && (
+          <span className="hub-inline-chip hub-inline-chip-updated shrink-0" data-archive-updated-chip="true">
+            {p.updated}{progress ? ` · ${progress}` : ""}
           </span>
         )}
         {!xrd && !link.online && (
@@ -164,20 +176,18 @@ function RecordRow({
         {xrd && xrdDetails && (
           <span className="hub-muted max-w-[44%] truncate text-[11px]">{xrdDetails}</span>
         )}
-        {!xrd && hasLiveMetrics && (
+        {!xrd && metricSegments.length > 0 && (
           <span className="hub-inline-metrics" data-archive-inline-metrics="true">
-            {inlineMetrics!.map((seg, idx) => (
+            {metricSegments.map((seg, idx) => (
               <span
                 key={`${seg}-${idx}`}
                 className={
-                  seg === p.updated
-                    ? "hub-inline-chip hub-inline-chip-accent"
-                    : seg === p.verify || seg === p.missing || seg === p.noDischarge
-                      ? "hub-inline-chip hub-inline-chip-warn"
-                      : "hub-inline-metric"
+                  seg === p.verify || seg === p.missing || seg === p.noDischarge
+                    ? "hub-inline-chip hub-inline-chip-warn"
+                    : "hub-inline-metric"
                 }
               >
-                {idx > 0 && seg !== p.updated && inlineMetrics![idx - 1] !== p.updated && "· "}
+                {idx > 0 && "· "}
                 {seg}
               </span>
             ))}
@@ -210,7 +220,7 @@ function RecordRow({
       <CopyPath path={path} />
 
       <select
-        className="hub-input"
+        className="hub-select"
         aria-label={title}
         value={link.role}
         onChange={(e) =>
@@ -318,16 +328,14 @@ function Archive({ sample }: { sample: HubSample }) {
   const resolvedEcByFileId = useHubStore((s) => s.resolvedEcByFileId);
   const unreadSummary = useHubStore((s) => s.unreadSummary);
   const rootId = useHubStore((s) => s.rootId);
-  const inboxScopeKey = useHubStore((s) => s.inboxScopeKey);
-  const inboxScopeKeys = useHubStore((s) => s.inboxScopeKeys);
-  const inboxDirectKeys = useHubStore((s) => s.inboxDirectKeys);
   const openInbox = useHubStore((s) => s.openInbox);
-  const applyScope = useHubStore((s) => s.applyScope);
-  const clearInboxScope = useHubStore((s) => s.clearInboxScope);
   const refreshUnreadSummary = useHubStore((s) => s.refreshUnreadSummary);
+  const markFilesSeen = useHubStore((s) => s.markFilesSeen);
   const watchRoot = useEcFolderWatchStore((s) => s.root);
 
   const replicateMeta = useOverviewStore((s) => s.replicateMeta);
+  const replicateMetaStatus = useOverviewStore((s) => s.replicateMetaStatus);
+  const replicateMetaRootId = useOverviewStore((s) => s.replicateMetaRootId);
   const overviewOptions = useOverviewStore((s) => s.options);
   const overviewRows = useOverviewStore((s) => s.rows);
   const overviewTarget = useOverviewStore((s) => s.target);
@@ -345,49 +353,46 @@ function Archive({ sample }: { sample: HubSample }) {
   const effectiveSeenRevision = watchRoot && watchRoot.id === effectiveRootId
     ? Math.max(watchRoot.seenRevision, unreadSummary?.seenRevision ?? 0)
     : (unreadSummary?.seenRevision ?? 0);
-  const hasScopedFilter = Boolean(inboxScopeKey) || hasExplicitMultiScope({ scopeKeys: inboxScopeKeys, directKeys: inboxDirectKeys });
-  const scopeFilter = useMemo(
-    () => ({
-      scopeKey: inboxScopeKey,
-      scopeKeys: inboxScopeKeys,
-      directKeys: inboxDirectKeys,
-    }),
-    [inboxScopeKey, inboxScopeKeys, inboxDirectKeys],
-  );
-  const currentScopeTarget = useMemo(() => {
+  // 档案页始终展示全部文件，不受共享文件夹范围影响；replicateMeta 按全根加载，
+  // 这样范围外文件的历史 digest 链也能正确识别剔除/代表状态（与性能总览的范围互不干扰）。
+  const fullRootTarget = useMemo(() => {
     if (effectiveRootId == null) return null;
-    const sel =
-      (inboxScopeKeys?.length ?? 0) > 0 || (inboxDirectKeys?.length ?? 0) > 0
-        ? { scopeKeys: inboxScopeKeys ?? [], directKeys: inboxDirectKeys ?? [] }
-        : inboxScopeKey
-          ? { scopeKeys: [inboxScopeKey], directKeys: [] }
-          : { scopeKeys: [""], directKeys: [] };
-    return buildCustomOverviewTarget({ rootId: effectiveRootId, version: effectiveVersion }, sel, effectiveRootName);
-  }, [effectiveRootId, effectiveVersion, effectiveRootName, inboxScopeKey, inboxScopeKeys, inboxDirectKeys]);
+    return buildCustomOverviewTarget(
+      { rootId: effectiveRootId, version: effectiveVersion },
+      { scopeKeys: [""], directKeys: [] },
+      effectiveRootName,
+    );
+  }, [effectiveRootId, effectiveVersion, effectiveRootName]);
 
   const sampleEcLinks = useMemo(() => ec.filter((l) => l.sampleId === sample.id), [ec, sample.id]);
   const sampleXrdLinks = useMemo(() => xrd.filter((l) => l.sampleId === sample.id), [xrd, sample.id]);
 
-  // 确保 replicateMeta 对当前 rootId 与共享范围就绪（不覆盖 overviewStore.target，也不触碰勾选）
+  // 确保 replicateMeta 对当前 rootId 全根就绪（不覆盖 overviewStore.target，也不触碰勾选）
   const scopeReqSignature = useMemo(() => {
-    if (!currentScopeTarget) return "";
+    if (!fullRootTarget) return "";
     return JSON.stringify([
-      currentScopeTarget.rootId,
-      currentScopeTarget.scopeKey,
-      currentScopeTarget.scopeKeys ?? [],
-      currentScopeTarget.directKeys ?? [],
+      fullRootTarget.rootId,
+      fullRootTarget.scopeKey,
+      fullRootTarget.scopeKeys ?? [],
+      fullRootTarget.directKeys ?? [],
     ]);
-  }, [currentScopeTarget]);
+  }, [fullRootTarget]);
 
   const loadedMetaSigRef = useRef("");
   useEffect(() => {
-    if (!currentScopeTarget) return;
-    if (loadedMetaSigRef.current === scopeReqSignature && replicateMeta.rootId === currentScopeTarget.rootId) return;
+    if (!fullRootTarget) return;
+    if (loadedMetaSigRef.current === scopeReqSignature && replicateMeta.rootId === fullRootTarget.rootId) return;
     loadedMetaSigRef.current = scopeReqSignature;
-    void loadReplicateMeta(currentScopeTarget);
-  }, [currentScopeTarget, scopeReqSignature, replicateMeta.rootId, loadReplicateMeta]);
+    void loadReplicateMeta(fullRootTarget);
+  }, [fullRootTarget, scopeReqSignature, replicateMeta.rootId, loadReplicateMeta]);
 
   const metaReady = effectiveRootId == null || replicateMeta.rootId === effectiveRootId;
+  const metaFailed =
+    effectiveRootId != null
+    && !metaReady
+    && replicateMetaRootId === effectiveRootId
+    && replicateMetaStatus === "error";
+  const metaLoading = effectiveRootId != null && !metaReady && !metaFailed;
   const effectiveMeta = metaReady ? replicateMeta : null;
 
   // 只为当前选中样品的在线范围内电化学文件按需补读最新摘要（绝不触发全目录 loadTarget）
@@ -406,12 +411,10 @@ function Archive({ sample }: { sample: HubSample }) {
       links: sampleEcLinks,
       rows: [],
       meta: effectiveMeta,
-      scope: scopeFilter,
       hub: hubContext,
-      resolvedEcByFileId,
       options: overviewOptions,
     }),
-    [sampleEcLinks, effectiveMeta, scopeFilter, hubContext, resolvedEcByFileId, overviewOptions],
+    [sampleEcLinks, effectiveMeta, hubContext, overviewOptions],
   );
 
   const targetFileIds = useMemo(
@@ -476,13 +479,11 @@ function Archive({ sample }: { sample: HubSample }) {
       links: sampleEcLinks,
       rows: combinedRows,
       meta: effectiveMeta,
-      scope: scopeFilter,
       hub: hubContext,
-      resolvedEcByFileId,
       options: overviewOptions,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sampleEcLinks, combinedRows, effectiveMeta, scopeFilter, hubContext, resolvedEcByFileId, overviewOptions, annotationRevision],
+    [sampleEcLinks, combinedRows, effectiveMeta, hubContext, overviewOptions, annotationRevision],
   );
 
   // 代表电池信息映射
@@ -555,29 +556,29 @@ function Archive({ sample }: { sample: HubSample }) {
 
   const openExcludedBin = useCallback(async () => {
     setBinOpen(true);
-    if (!currentScopeTarget) return;
+    if (!fullRootTarget) return;
     setBinLoading(true);
     try {
-      await loadReplicateMeta(currentScopeTarget);
+      await loadReplicateMeta(fullRootTarget);
       if (
         overviewTarget
-        && overviewTarget.rootId === currentScopeTarget.rootId
-        && encodeScopeKey(overviewTarget) === encodeScopeKey(currentScopeTarget)
+        && overviewTarget.rootId === fullRootTarget.rootId
+        && encodeScopeKey(overviewTarget) === encodeScopeKey(fullRootTarget)
         && overviewRows.length > 0
       ) {
         setBinRows(overviewRows);
         return;
       }
-      const scopeReq = resolveTargetRequestScope(currentScopeTarget);
+      const scopeReq = resolveTargetRequestScope(fullRootTarget);
       const collected: OverviewRow[] = [];
       let cursor: number | null = 0;
       while (cursor != null) {
         const res = await ecOverviewList({
-          rootId: currentScopeTarget.rootId,
+          rootId: fullRootTarget.rootId,
           key: scopeReq.scopeKey,
           scopeKeys: scopeReq.scopeKeys,
           directKeys: scopeReq.directKeys,
-          version: currentScopeTarget.version,
+          version: fullRootTarget.version,
           cursor,
           limit: 200,
         });
@@ -607,7 +608,7 @@ function Archive({ sample }: { sample: HubSample }) {
     } finally {
       setBinLoading(false);
     }
-  }, [currentScopeTarget, loadReplicateMeta, overviewTarget, overviewRows, combinedRows]);
+  }, [fullRootTarget, loadReplicateMeta, overviewTarget, overviewRows, combinedRows]);
 
   // 撤销剔除条
   const [excludeUndo, setExcludeUndo] = useState<{ digest: string; fileName: string; relativePath: string } | null>(null);
@@ -635,9 +636,9 @@ function Archive({ sample }: { sample: HubSample }) {
     }
     setExcludeUndo({ digest, fileName: link.lastFileName, relativePath });
     showToast("success", p.excludedToast(link.lastFileName));
-    if (currentScopeTarget) void loadReplicateMeta(currentScopeTarget);
+    if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
     void refreshUnreadSummary();
-  }, [effectiveRootId, annotateCells, showToast, currentScopeTarget, loadReplicateMeta, refreshUnreadSummary]);
+  }, [effectiveRootId, annotateCells, showToast, fullRootTarget, loadReplicateMeta, refreshUnreadSummary]);
 
   const handleUndoExclude = useCallback(async () => {
     if (!excludeUndo || effectiveRootId == null) return;
@@ -657,9 +658,9 @@ function Archive({ sample }: { sample: HubSample }) {
       return;
     }
     showToast("success", p.restoredToast(target.fileName));
-    if (currentScopeTarget) void loadReplicateMeta(currentScopeTarget);
+    if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
     void refreshUnreadSummary();
-  }, [excludeUndo, effectiveRootId, annotateCells, showToast, currentScopeTarget, loadReplicateMeta, refreshUnreadSummary]);
+  }, [excludeUndo, effectiveRootId, annotateCells, showToast, fullRootTarget, loadReplicateMeta, refreshUnreadSummary]);
 
   const handleSetRep = useCallback(async (link: HubEcLink) => {
     const digest = link.currentDigest || link.digest;
@@ -669,8 +670,8 @@ function Archive({ sample }: { sample: HubSample }) {
       return;
     }
     showToast("success", p.repSet(link.lastFileName));
-    if (currentScopeTarget) void loadReplicateMeta(currentScopeTarget);
-  }, [setGroupRep, repInfo.groupKey, showToast, currentScopeTarget, loadReplicateMeta]);
+    if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
+  }, [setGroupRep, repInfo.groupKey, showToast, fullRootTarget, loadReplicateMeta]);
 
   const handleClearRep = useCallback(async () => {
     const res = await setGroupRep({ groupKey: repInfo.groupKey, repDigest: null });
@@ -679,25 +680,32 @@ function Archive({ sample }: { sample: HubSample }) {
       return;
     }
     showToast("success", p.repCleared);
-    if (currentScopeTarget) void loadReplicateMeta(currentScopeTarget);
-  }, [setGroupRep, repInfo.groupKey, showToast, currentScopeTarget, loadReplicateMeta]);
+    if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
+  }, [setGroupRep, repInfo.groupKey, showToast, fullRootTarget, loadReplicateMeta]);
 
   const scheme = schemes.find((sc) => sc.id === sample.schemeId);
   const [edit, setEdit] = useState(false);
   const [long, setLong] = useState(false);
   const [collapsed, setCollapsed] = useState<Partial<Record<GroupKey, boolean>>>({});
   const [showAll, setShowAll] = useState<Partial<Record<GroupKey, boolean>>>({});
-  const [outsideOpen, setOutsideOpen] = useState(false);
   const [offlineOpen, setOfflineOpen] = useState(false);
+  const [changeFilter, setChangeFilter] = useState<"all" | "updated" | "new">("all");
+  const [markingSeen, setMarkingSeen] = useState(false);
   const sectionsRef = useRef(new Map<string, HTMLElement>());
 
   // 正常范围内记录 + XRD 分段（例外记录单独折叠，绝不挤占正常记录前 4 行）
   const normalSet = useMemo(() => new Set(perf.normal), [perf.normal]);
+  const linkChange = useCallback((link: HubEcLink): LinkChangeKind => {
+    const fid = link.currentFileId;
+    const mapped = fid != null ? perf.changeKindByFileId.get(fid) : undefined;
+    return mapped ?? perf.linkChangeKinds.get(link.digest) ?? linkChangeKind(link);
+  }, [perf.changeKindByFileId, perf.linkChangeKinds]);
   const list = useMemo(() => {
     const map = new Map<GroupKey, Link[]>(groups.map((k) => [k, []]));
     for (const l of sampleXrdLinks) map.get("xrd")!.push(l);
     for (const l of sampleEcLinks) {
       if (!normalSet.has(l)) continue;
+      if (changeFilter !== "all" && linkChange(l) !== changeFilter) continue;
       map.get(effectiveEcRole(l.role, l.summary?.programType, l.kind))!.push(l);
     }
     return groups.flatMap((key) => {
@@ -706,7 +714,37 @@ function Archive({ sample }: { sample: HubSample }) {
       items.sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || b.addedAt.localeCompare(a.addedAt));
       return [{ key, items, label: key === "xrd" ? "XRD" : HUB_COPY.ec.groups[key] }];
     });
-  }, [sampleXrdLinks, sampleEcLinks, normalSet]);
+  }, [sampleXrdLinks, sampleEcLinks, normalSet, changeFilter, linkChange]);
+
+  const unreadFileItems = useMemo(() => {
+    const items: { fileId: number; digest: string }[] = [];
+    const seen = new Set<string>();
+    for (const entry of [...perf.newFileItems, ...perf.updatedFileItems]) {
+      const fileId = entry.link.currentFileId;
+      const digest = entry.link.currentDigest || entry.link.digest;
+      const key = `${fileId}:${digest}`;
+      if (fileId == null || seen.has(key)) continue;
+      seen.add(key);
+      items.push({ fileId, digest });
+    }
+    return items;
+  }, [perf.newFileItems, perf.updatedFileItems]);
+
+  const handleMarkSampleSeen = useCallback(async () => {
+    if (markingSeen) return;
+    if (unreadFileItems.length === 0) {
+      showToast("success", p.markSeenNone);
+      return;
+    }
+    setMarkingSeen(true);
+    try {
+      const updated = await markFilesSeen(unreadFileItems, effectiveVersion);
+      showToast("success", updated > 0 ? p.markedSeen(updated) : p.markSeenNone);
+      setChangeFilter("all");
+    } finally {
+      setMarkingSeen(false);
+    }
+  }, [markingSeen, unreadFileItems, markFilesSeen, effectiveVersion, showToast]);
 
   const references = refs
     .filter((r) => r.sampleId === sample.id)
@@ -763,48 +801,79 @@ function Archive({ sample }: { sample: HubSample }) {
       {showPerfStrip && (
         <ArchivePerformanceStrip
           cards={perf.cards}
-          loading={loadingRows || !metaReady}
-          failed={rowsFailed}
-          onRetry={() => setRetryTick((n) => n + 1)}
-          scopeTarget={currentScopeTarget}
-          rootName={effectiveRootName}
-          hasScopedFilter={hasScopedFilter}
-          onApplyScope={(next) => applyScope(next, { persist: true })}
-          onClearScope={clearInboxScope}
-          unreadSummary={unreadSummary}
+          loading={loadingRows || metaLoading}
+          failed={rowsFailed || metaFailed}
+          onRetry={() => {
+            loadedMetaSigRef.current = "";
+            if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
+            setRetryTick((n) => n + 1);
+          }}
+          sampleNewCount={perf.newCount}
+          sampleUpdatedCount={perf.updatedCount}
           onOpenNewData={() => openHubOverview({ newDataPreview: true, returnTab: "archive" })}
           onSelectCard={handleSelectCard}
         />
       )}
 
-      <nav className="hub-line sticky top-0 z-10 overflow-x-auto bg-[var(--bg-app)] py-2">
-        {list.map(({ key, label, items }) => (
-          <button
-            type="button"
-            className="hub-chip"
-            key={key}
-            onClick={() => {
-              setCollapsed((prev) => ({ ...prev, [key]: false }));
-              requestAnimationFrame(() => sectionsRef.current.get(key)?.scrollIntoView({ block: "start" }));
-            }}
-          >
-            {label} {items.length}
-          </button>
-        ))}
-        {!showPerfStrip && currentScopeTarget && (
-          <div className="ml-auto flex shrink-0 items-center gap-1.5" data-hub-archive-scope="true">
-            <span className="hidden text-[11px] text-[var(--text-tertiary)] sm:inline" title={p.scope}>
-              文件夹范围
-            </span>
-            <ScopePickerPopover
-              compact
-              align="end"
-              target={currentScopeTarget}
-              rootName={effectiveRootName}
-              tooltipPrefix={`当前共享文件夹范围（${p.scope}）`}
-              onApply={(next) => applyScope(next, { persist: true })}
-              onClear={hasScopedFilter ? clearInboxScope : undefined}
-            />
+      {/* 合并锚点导航与变化筛选为单排，避免头部药丸多层堆积 (P1-4) */}
+      <nav className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-app)] py-2">
+        <div className="hub-line overflow-x-auto">
+          {list.map(({ key, label, items }) => (
+            <button
+              type="button"
+              className="hub-chip h-[24px] text-[11px]"
+              key={key}
+              onClick={() => {
+                setCollapsed((prev) => ({ ...prev, [key]: false }));
+                requestAnimationFrame(() => sectionsRef.current.get(key)?.scrollIntoView({ block: "start" }));
+              }}
+            >
+              {label} {items.length}
+            </button>
+          ))}
+        </div>
+
+        {sampleEcLinks.length > 0 && (
+          <div className="hub-line flex-wrap gap-1.5" data-archive-change-filter="true">
+            <span className="hub-muted text-[11px]">变化</span>
+            <button
+              type="button"
+              className="hub-chip h-[22px] text-[11px]"
+              aria-pressed={changeFilter === "all"}
+              data-archive-filter="all"
+              onClick={() => setChangeFilter("all")}
+            >
+              {p.filterAll}
+            </button>
+            <button
+              type="button"
+              className="hub-chip h-[22px] text-[11px]"
+              aria-pressed={changeFilter === "updated"}
+              data-archive-filter="updated"
+              onClick={() => setChangeFilter("updated")}
+            >
+              {p.onlyUpdated(perf.updatedCount)}
+            </button>
+            <button
+              type="button"
+              className="hub-chip h-[22px] text-[11px]"
+              aria-pressed={changeFilter === "new"}
+              data-archive-filter="new"
+              onClick={() => setChangeFilter("new")}
+            >
+              {p.onlyNew(perf.newCount)}
+            </button>
+            {perf.newCount + perf.updatedCount > 0 && (
+              <button
+                type="button"
+                className="hub-action h-[22px] px-1.5 text-[11px] text-[var(--accent)]"
+                data-archive-mark-seen="true"
+                disabled={markingSeen}
+                onClick={() => void handleMarkSampleSeen()}
+              >
+                {p.markSampleSeen}
+              </button>
+            )}
           </div>
         )}
       </nav>
@@ -820,26 +889,6 @@ function Archive({ sample }: { sample: HubSample }) {
               onClick={() => void openExcludedBin()}
             >
               {p.excluded} {perf.counts.excluded} 份
-            </button>
-          )}
-          {perf.counts.outside > 0 && (
-            <button
-              type="button"
-              className="hub-chip h-[22px] text-[11px]"
-              aria-expanded={outsideOpen}
-              onClick={() => setOutsideOpen((v) => !v)}
-            >
-              {p.outside} {perf.counts.outside} 份
-            </button>
-          )}
-          {perf.counts.offline > 0 && (
-            <button
-              type="button"
-              className="hub-chip h-[22px] text-[11px]"
-              aria-expanded={offlineOpen}
-              onClick={() => setOfflineOpen((v) => !v)}
-            >
-              {p.offline} {perf.counts.offline} 份
             </button>
           )}
         </div>
@@ -883,35 +932,43 @@ function Archive({ sample }: { sample: HubSample }) {
           </div>
           {!collapsed[key] && (
             <>
-              {!items.length && <p className="hub-muted p-2">{HUB_COPY.xrd.empty}</p>}
-              {(showAll[key] ? items : items.slice(0, 4)).map((link) => {
-                if ("datasetId" in link) {
-                  return <RecordRow key={link.id} link={link} sample={sample} />;
-                }
-                const fid = link.currentFileId ?? -1;
-                const digest = link.currentDigest || link.digest;
-                const isManualRep =
-                  repInfo.currentManualDigest != null
-                  && (digest === repInfo.currentManualDigest
-                    || link.digest === repInfo.currentManualDigest
-                    || Boolean(effectiveMeta?.resolvedByFileId?.[fid]?.historyDigests?.includes(repInfo.currentManualDigest)));
-                return (
-                  <RecordRow
-                    key={link.digest}
-                    link={link}
-                    sample={sample}
-                    inlineMetrics={perf.inline.get(fid)}
-                    metricsLoading={loadingRows && fid >= 0 && !perf.inline.has(fid)}
-                    isRep={repInfo.repFileIds.has(fid)}
-                    isManualRep={isManualRep}
-                    currentManualRepName={repInfo.currentManualName}
-                    canSetRep={key === "cycling" && repInfo.validCyclingFileIds.has(fid)}
-                    onSetRep={(l) => void handleSetRep(l)}
-                    onClearRep={() => void handleClearRep()}
-                    onExclude={(l) => void handleExclude(l)}
-                  />
-                );
-              })}
+              {!items.length ? (
+                <p className="hub-muted p-2">{key === "xrd" ? HUB_COPY.xrd.empty : p.noResult}</p>
+              ) : (
+                <div className="hub-archive-group-card">
+                  {(showAll[key] ? items : items.slice(0, 4)).map((link) => {
+                    if ("datasetId" in link) {
+                      return <RecordRow key={link.id} link={link} sample={sample} />;
+                    }
+                    const fid = link.currentFileId ?? -1;
+                    const digest = link.currentDigest || link.digest;
+                    const isManualRep =
+                      repInfo.currentManualDigest != null
+                      && (digest === repInfo.currentManualDigest
+                        || link.digest === repInfo.currentManualDigest
+                        || Boolean(effectiveMeta?.resolvedByFileId?.[fid]?.historyDigests?.includes(repInfo.currentManualDigest)));
+                    const changeKind = linkChange(link);
+                    return (
+                      <RecordRow
+                        key={link.digest}
+                        link={link}
+                        sample={sample}
+                        changeKind={changeKind}
+                        progress={perf.progressByFileId.get(fid) ?? ""}
+                        inlineMetrics={perf.inline.get(fid)}
+                        metricsLoading={loadingRows && fid >= 0 && !perf.inline.has(fid)}
+                        isRep={repInfo.repFileIds.has(fid)}
+                        isManualRep={isManualRep}
+                        currentManualRepName={repInfo.currentManualName}
+                        canSetRep={key === "cycling" && repInfo.validCyclingFileIds.has(fid)}
+                        onSetRep={(l) => void handleSetRep(l)}
+                        onClearRep={() => void handleClearRep()}
+                        onExclude={(l) => void handleExclude(l)}
+                      />
+                    );
+                  })}
+                </div>
+              )}
               {items.length > 4 && (
                 <button type="button" className="hub-action hub-muted mt-1" onClick={() => setShowAll({ ...showAll, [key]: !showAll[key] })}>
                   {showAll[key] ? t.less : t.all(items.length)}
@@ -921,31 +978,6 @@ function Archive({ sample }: { sample: HubSample }) {
           )}
         </section>
       ))}
-
-      {perf.counts.outside > 0 && (
-        <section className="mb-3" data-archive-outside-section="true">
-          <div className="hub-line mb-1">
-            <button
-              type="button"
-              className="hub-action hub-muted font-medium"
-              aria-expanded={outsideOpen}
-              onClick={() => setOutsideOpen((v) => !v)}
-            >
-              {outsideOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              {p.outside} {perf.counts.outside} 份
-            </button>
-          </div>
-          {outsideOpen && perf.outside.map((link) => (
-            <RecordRow
-              key={link.digest}
-              link={link}
-              sample={sample}
-              outOfScope
-              onExclude={(l) => void handleExclude(l)}
-            />
-          ))}
-        </section>
-      )}
 
       {perf.counts.offline > 0 && (
         <section className="mb-3" data-archive-offline-section="true">
@@ -960,15 +992,19 @@ function Archive({ sample }: { sample: HubSample }) {
               {p.offline} {perf.counts.offline} 份
             </button>
           </div>
-          {offlineOpen && perf.offline.map((link) => (
-            <RecordRow
-              key={link.digest}
-              link={link}
-              sample={sample}
-              isOffline
-              onExclude={(l) => void handleExclude(l)}
-            />
-          ))}
+          {offlineOpen && (
+            <div className="hub-archive-group-card">
+              {perf.offline.map((link) => (
+                <RecordRow
+                  key={link.digest}
+                  link={link}
+                  sample={sample}
+                  isOffline
+                  onExclude={(l) => void handleExclude(l)}
+                />
+              ))}
+            </div>
+          )}
         </section>
       )}
 

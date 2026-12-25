@@ -54,6 +54,19 @@ CREATE TABLE IF NOT EXISTS ec_cex_display (
 CREATE TRIGGER IF NOT EXISTS ec_display_cleanup AFTER DELETE ON ec_tier1_cache WHEN OLD.kind='cex'
 BEGIN DELETE FROM ec_cex_display WHERE digest=OLD.content_sha256; END;
 """
+# Lightweight inbox/ledger summary cached alongside Tier 1 without bumping CEX_TIER1_SCHEMA_VER.
+_SUMMARY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ec_tier1_summary (
+    content_sha256 TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    schema_ver INTEGER NOT NULL,
+    summary_json TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (content_sha256, kind)
+);
+CREATE TRIGGER IF NOT EXISTS ec_summary_cleanup AFTER DELETE ON ec_tier1_cache
+BEGIN DELETE FROM ec_tier1_summary WHERE content_sha256=OLD.content_sha256 AND kind=OLD.kind; END;
+"""
 _KEY = "content_sha256=? AND kind=? AND schema_ver=?"
 _LOG = logging.getLogger(__name__)
 
@@ -116,9 +129,10 @@ class EcDiskCache:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if version == 0 and not tables:
             conn.executescript(f"BEGIN IMMEDIATE;{_SCHEMA}PRAGMA user_version={CACHE_DB_VERSION};COMMIT;")
-        elif version != CACHE_DB_VERSION or tables - {"ec_cex_display"} != {"ec_file_index", "ec_tier1_cache"}:
+        elif version != CACHE_DB_VERSION or tables - {"ec_cex_display", "ec_tier1_summary"} != {"ec_file_index", "ec_tier1_cache"}:
             raise sqlite3.DatabaseError("incompatible cache schema")
         conn.executescript(_DISPLAY_SCHEMA)
+        conn.executescript(_SUMMARY_SCHEMA)
 
     def has_tier1(self, digest: str, kind: str) -> bool:
         return self._connection().execute(
@@ -166,6 +180,31 @@ class EcDiskCache:
         ).fetchone()
         return dict(row) if row else None
 
+    def existing_tier1_keys(self, keys: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        """Batch-check which (content_sha256, kind) pairs currently exist in ec_tier1_cache."""
+        if not keys:
+            return set()
+        wanted = {(sha, kind) for sha, kind in keys if sha and kind}
+        if not wanted:
+            return set()
+        unique_shas = list({sha for sha, _ in wanted})
+        conn = self._connection()
+        found: set[tuple[str, str]] = set()
+        chunk_size = 400
+        for i in range(0, len(unique_shas), chunk_size):
+            chunk = unique_shas[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT content_sha256, kind, schema_ver FROM ec_tier1_cache "
+                f"WHERE content_sha256 IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                pair = (row["content_sha256"], row["kind"])
+                if pair in wanted and int(row["schema_ver"]) == schema_version(row["kind"]):
+                    found.add(pair)
+        return found
+
     def get_tier1(self, content_sha256: str, kind: str, schema_ver: int | None = None,
                   *, read_only: bool = False) -> dict | None:
         key = (content_sha256, kind, schema_version(kind) if schema_ver is None else schema_ver)
@@ -199,18 +238,103 @@ class EcDiskCache:
                 conn.execute(f"DELETE FROM ec_tier1_cache WHERE {_KEY} AND payload=?", (*key, row["payload"]))
             return None
 
+    def get_summary(self, content_sha256: str, kind: str) -> dict | None:
+        return self.get_summary_batch([(content_sha256, kind)]).get((content_sha256, kind))
+
+    def get_summary_batch(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
+        if not keys:
+            return {}
+        wanted = {(sha, kind) for sha, kind in keys if sha and kind}
+        if not wanted:
+            return {}
+        unique_shas = list({sha for sha, _ in wanted})
+        conn = self._connection()
+        result: dict[tuple[str, str], dict] = {}
+        chunk_size = 400
+        for i in range(0, len(unique_shas), chunk_size):
+            chunk = unique_shas[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT content_sha256, kind, schema_ver, summary_json FROM ec_tier1_summary "
+                f"WHERE content_sha256 IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                pair = (row["content_sha256"], row["kind"])
+                if pair not in wanted or int(row["schema_ver"]) != schema_version(row["kind"]):
+                    continue
+                try:
+                    data = json.loads(row["summary_json"])
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(data, dict):
+                    result[pair] = data
+        return result
+
+    def put_summary(self, content_sha256: str, kind: str, summary: dict) -> None:
+        if not content_sha256 or not kind or not isinstance(summary, dict):
+            return
+        self.put_summary_batch([(content_sha256, kind, summary)])
+
+    def put_summary_batch(self, rows: list[tuple[str, str, dict]]) -> None:
+        if not rows:
+            return
+        now = time.time()
+        packed = []
+        for sha, kind, summary in rows:
+            if not sha or not kind or not isinstance(summary, dict):
+                continue
+            packed.append((
+                sha,
+                kind,
+                schema_version(kind),
+                json.dumps(summary, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
+                now,
+            ))
+        if not packed:
+            return
+        with self._write() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO ec_tier1_summary(content_sha256, kind, schema_ver, summary_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                packed,
+            )
+
     def put_batch(self, index_rows: list[tuple], tier1_rows: list[tuple], *,
                   v50_updates: dict[str, list[tuple]] | None = None,
-                  displays: dict[str, bytes] | None = None) -> None:
+                  displays: dict[str, bytes] | None = None,
+                  summaries: list[tuple[str, str, dict]] | None = None) -> None:
         """Index rows omit last_hit_at. Content rows are (digest, kind, schema, data)."""
-        if not index_rows and not tier1_rows and not v50_updates:
+        if not index_rows and not tier1_rows and not v50_updates and not summaries:
             return
         now = time.time()
         packed = [(sha, kind, ver, *_encode(data), now, now) for sha, kind, ver, data in tier1_rows]
         with self._write() as conn:
             conn.executemany("INSERT OR REPLACE INTO ec_file_index VALUES(?,?,?,?,?,?,?)",
                              ((*row, now) for row in index_rows))
+            if tier1_rows:
+                # INSERT OR REPLACE does not fire AFTER DELETE triggers without recursive_triggers.
+                conn.executemany(
+                    "DELETE FROM ec_tier1_summary WHERE content_sha256=? AND kind=?",
+                    ((sha, kind) for sha, kind, _, _ in tier1_rows),
+                )
             conn.executemany("INSERT OR REPLACE INTO ec_tier1_cache VALUES(?,?,?,?,?,?,?,?,?)", packed)
+            if summaries:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO ec_tier1_summary(content_sha256, kind, schema_ver, summary_json, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        (
+                            sha,
+                            kind,
+                            schema_version(kind),
+                            json.dumps(summary, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
+                            now,
+                        )
+                        for sha, kind, summary in summaries
+                        if sha and kind and isinstance(summary, dict)
+                    ),
+                )
             if displays:
                 conn.executemany("INSERT OR REPLACE INTO ec_cex_display VALUES(?, ?)", displays.items())
             for digest, updates in (v50_updates or {}).items():
@@ -287,6 +411,8 @@ class EcDiskCache:
         )""", (MAX_CACHE_ENTRIES, MAX_CACHE_BYTES))
         conn.execute("""DELETE FROM ec_file_index AS i WHERE NOT EXISTS
             (SELECT 1 FROM ec_tier1_cache t WHERE i.content_sha256=t.content_sha256 AND i.kind=t.kind)""")
+        conn.execute("""DELETE FROM ec_tier1_summary AS s WHERE NOT EXISTS
+            (SELECT 1 FROM ec_tier1_cache t WHERE t.content_sha256=s.content_sha256 AND t.kind=s.kind AND t.schema_ver=s.schema_ver)""")
         return conn.total_changes - start
 
 

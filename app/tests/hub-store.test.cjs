@@ -631,7 +631,8 @@ test("Item 19 isolates filters, intersects selection, and commits only explicit 
   const original = hubApiMod.hubEcLink;
   hubApiMod.hubEcLink = (p) => { submitted = p.items.map((item) => "ec:" + item.digest); return original(p); };
   const committing = get().assignFocusedToSlot(0);
-  assert.equal(await get().assignItemKeysToSample(keys, 1), false);
+  // Item 29: per-key pendingKeys blocks duplicate submission of in-flight pair without locking other cards.
+  assert.equal(await get().assignItemKeysToSample(pair, 1), false);
   assert.equal(await committing, true);
   assert.deepEqual(submitted, pair);
   assert.equal(get().selectedItemKeys.length, 0);
@@ -873,4 +874,87 @@ test("Item 20: dockFeedback lifecycle, stale-timer protection, partial failures,
   // 5. dismissDockFeedback clears cleanly
   get().dismissDockFeedback();
   assert.equal(get().dockFeedback, null);
+});
+
+test("Item 28 B4/M8: inboxOnlyNew is session-only, guards visible keys/submissions, and resets on every exit", async () => {
+  const { hubStoreMod } = setupHubEnv();
+  const hub = hubStoreMod.useHubStore;
+  const get = hub.getState;
+  await get().loadHub(1);
+  await get().loadInbox(1);
+
+  // Opening the inbox normally must never remember onlyNew.
+  get().openInbox("ec", "pending");
+  assert.equal(get().inboxOnlyNew, false);
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(get().inboxOnlyNew, false);
+  assert.equal(Boolean(get().inboxFilterByView["ec:pending"]?.onlyNew), false);
+
+  // Only the explicit "去收件箱归类" entry enables it.
+  get().openInbox("ec", "pending", { onlyNew: true });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(get().inboxOnlyNew, true);
+  assert.equal(get().viewTab, "inbox");
+  assert.equal(Boolean(get().inboxFilterByView["ec:pending"]?.onlyNew), false);
+
+  const pending = get().inbox.ecItems.filter((i) => i.state === "pending");
+  const newPending = pending.filter((i) => i.changeKind === "new");
+  const oldPending = pending.filter((i) => i.changeKind !== "new");
+  assert.ok(newPending.length > 0);
+  assert.ok(oldPending.length > 0);
+
+  // visibleInboxItemKeys strictly narrows to pending new files.
+  const newKeys = newPending.map((i) => i.itemKey);
+  const oldKey = oldPending[0].itemKey;
+  assert.deepEqual(new Set(hubStoreMod.visibleInboxItemKeys(get())), new Set(newKeys));
+  assert.equal(hubStoreMod.visibleInboxItemKeys(get()).includes(oldKey), false);
+
+  // Changing search/health filters inside the same view keeps onlyNew active.
+  get().setInboxSearch("");
+  get().setInboxOnlyValid(true);
+  get().setInboxOnlyValid(false);
+  assert.equal(get().inboxOnlyNew, true);
+
+  // Enabling onlyNew reconciles a selection holding hidden old files.
+  get().setInboxOnlyNew(false);
+  get().setSelectedItemKeys([newKeys[0], oldKey]);
+  const removed = get().setInboxOnlyNew(true);
+  assert.equal(removed, 1);
+  assert.deepEqual(get().selectedItemKeys, [newKeys[0]]);
+
+  // Submission/ignore guards accept only visible new files.
+  const ignoredCount = await get().ignoreExplicitItemKeys([newKeys[0], oldKey]);
+  assert.equal(ignoredCount, 1);
+  assert.deepEqual(get().ignores.map((i) => i.itemKey), [newKeys[0]]);
+
+  // Leaving the inbox via any tab/overview/sample/reopen path resets onlyNew.
+  get().openInbox("ec", "pending", { onlyNew: true });
+  get().setViewTab("overview");
+  assert.equal(get().inboxOnlyNew, false);
+
+  get().openInbox("ec", "pending", { onlyNew: true });
+  get().openOverview({ entry: "hub" });
+  assert.equal(get().inboxOnlyNew, false);
+  assert.equal(get().viewTab, "overview");
+
+  get().openInbox("ec", "pending", { onlyNew: true });
+  get().openSample(1);
+  assert.equal(get().inboxOnlyNew, false);
+  assert.equal(get().viewTab, "archive");
+
+  get().openInbox("ec", "pending", { onlyNew: true });
+  get().setViewTab("inbox");
+  assert.equal(get().inboxOnlyNew, false);
+
+  get().openInbox("ec", "pending", { onlyNew: true });
+  get().openInbox("ec", "pending");
+  assert.equal(get().inboxOnlyNew, false);
+
+  // Leaving ec:pending inside the inbox also drops the one-shot intent.
+  get().openInbox("ec", "pending", { onlyNew: true });
+  get().setInboxState("ignored");
+  assert.equal(get().inboxOnlyNew, false);
+  get().setInboxState("pending");
+  assert.equal(get().inboxOnlyNew, false);
+  assert.equal(Boolean(get().inboxFilterByView["ec:pending"]?.onlyNew), false);
 });

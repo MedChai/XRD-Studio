@@ -18,6 +18,9 @@ function loadTs(relative, imports = {}, globals = {}) {
   run(
     (name) => {
       if (Object.prototype.hasOwnProperty.call(imports, name)) return imports[name];
+      if (name === "./optimistic") {
+        return loadTs("features/hub/optimistic.ts", {}, globals);
+      }
       if (name === "./scopeTree" || name === "../echem/overview/scopeTree") {
         return loadTs("features/echem/overview/scopeTree.ts");
       }

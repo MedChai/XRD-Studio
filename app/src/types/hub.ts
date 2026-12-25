@@ -120,6 +120,10 @@ export interface HubEcLink {
   currentPath: string | null;
   currentRelPath: string | null;
   online: boolean;
+  /** 相对上次已读的变化：new=新加入 / updated=已更新 / seen=已看过 */
+  changeKind?: "new" | "updated" | "seen";
+  /** 已移入剔除站（按全根标注 + 历史链解析，不受共享文件夹范围限制） */
+  excluded?: boolean;
   addedAt: string;
   updatedAt: string;
 }
@@ -171,6 +175,8 @@ export interface HubLoadPayload {
       linkId?: string | null;
       ignored: boolean;
       ignoreReasonCode?: HubIgnoreReasonCode;
+      changeKind?: "new" | "updated" | "seen";
+      excluded?: boolean;
     }
   >;
   migratedLegacyGroupCount: number;
@@ -213,6 +219,8 @@ export interface HubInboxEcItem {
   state: HubInboxState;
   linkedSampleId: number | null;
   ignoreInfo: HubInboxIgnore | null;
+  /** 相对上次已读的变化：new=新加入 / updated=已更新 / seen=已看过 */
+  changeKind?: "new" | "updated" | "seen";
   cacheReady: boolean;
   summary: HubEcSummarySnapshot | null;
   // 同 (channel, startTime) 非 SHA-256 重复快照检测结果
@@ -428,6 +436,7 @@ export interface HubInboxFilter {
   search: string;
   onlyValid: boolean;
   onlyConflict: boolean;
+  onlyNew?: boolean;
 }
 export type HubInboxFilterByView = Partial<Record<`${HubInboxPool}:${HubInboxState}`, HubInboxFilter>>;
 

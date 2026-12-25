@@ -14,7 +14,7 @@
 
   --text-primary: #1d1d1f;
   --text-secondary: #6e6e73;
-  --text-tertiary: #9a9aa0;
+  --text-tertiary: #6b6b72;
 
   --divider: rgba(0, 0, 0, 0.08);
   --hover: rgba(0, 0, 0, 0.045);
@@ -23,7 +23,9 @@
   --accent: #007aff;
   --danger: #ff3b30;
   --success: #34c759;
+  --success-text: #157330;
   --warning: #ff9f0a;
+  --warning-text: #9a5400;
 
   /* ---- 形状与阴影(§6.4)---- */
   --radius-control: 6px;
@@ -41,9 +43,38 @@
   --t-med: 180ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
 
-  /* ---- 浮空胶囊语义 Token(Item 20) ---- */
+  /* ---- 浮空胶囊与 3 档液态玻璃材质 Token(Item 20 / Item 29) ---- */
+  --glass-bar-blur: blur(18px) saturate(165%);
+  --glass-capsule-blur: blur(16px) saturate(165%);
+  --glass-sheet-blur: blur(22px) saturate(180%);
+
+  --glass-sheet-bg: rgba(255, 255, 255, 0.72);
+  --glass-sheet-bg-fallback: rgba(255, 255, 255, 0.96);
+  --glass-sheet-border: rgba(255, 255, 255, 0.72);
+  --glass-sheet-ring: rgba(15, 23, 42, 0.08);
+  --glass-sheet-shadow: 0 18px 46px rgba(15, 23, 42, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.82),
+    0 0 0 1px var(--glass-sheet-ring);
+  --glass-item-bg: rgba(255, 255, 255, 0.66);
+  --glass-item-border: rgba(15, 23, 42, 0.07);
+  --glass-item-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --glass-subtle-bg: rgba(15, 23, 42, 0.045);
+  --glass-subtle-hover: rgba(15, 23, 42, 0.1);
+  --glass-card-bg: rgba(255, 255, 255, 0.78);
+  --glass-card-border: rgba(255, 255, 255, 0.76);
+  --glass-card-shadow: 0 4px 16px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 0 0 1px rgba(15, 23, 42, 0.07);
+  --glass-card-hover-shadow: 0 8px 22px rgba(15, 23, 42, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
+  --glass-dark-chip-bg: rgba(255, 255, 255, 0.14);
+  --glass-dark-chip-hover: rgba(255, 255, 255, 0.2);
+  --overlay-scrim: rgba(0, 0, 0, 0.25);
+
   --capsule-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --capsule-bg: rgba(255, 255, 255, 0.82);
+  --capsule-bg: rgba(255, 255, 255, 0.84);
+  --capsule-popover-bg: rgba(255, 255, 255, 0.94);
   --capsule-bg-fallback: rgba(255, 255, 255, 0.96);
   --capsule-border: rgba(0, 0, 0, 0.08);
   --capsule-inner-edge: rgba(255, 255, 255, 0.72);
@@ -86,7 +117,7 @@
 
   --text-primary: #f5f5f7;
   --text-secondary: #a1a1a6;
-  --text-tertiary: #737378;
+  --text-tertiary: #94949c;
 
   --divider: rgba(255, 255, 255, 0.09);
   --hover: rgba(255, 255, 255, 0.055);
@@ -95,12 +126,36 @@
   --accent: #0a84ff;
   --danger: #ff453a;
   --success: #30d158;
+  --success-text: #30d158;
   --warning: #ff9f0a;
+  --warning-text: #ffb340;
 
   --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 18px rgba(0, 0, 0, 0.25);
   --shadow-dialog: 0 20px 60px rgba(0, 0, 0, 0.5);
 
-  --capsule-bg: rgba(38, 38, 43, 0.82);
+  --glass-sheet-bg: rgba(24, 27, 34, 0.74);
+  --glass-sheet-bg-fallback: rgba(24, 27, 34, 0.96);
+  --glass-sheet-border: rgba(255, 255, 255, 0.16);
+  --glass-sheet-ring: rgba(255, 255, 255, 0.06);
+  --glass-sheet-shadow: 0 22px 54px rgba(0, 0, 0, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 0 0 1px var(--glass-sheet-ring);
+  --glass-item-bg: rgba(255, 255, 255, 0.06);
+  --glass-item-border: rgba(255, 255, 255, 0.09);
+  --glass-item-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  --glass-subtle-bg: rgba(255, 255, 255, 0.06);
+  --glass-subtle-hover: rgba(255, 255, 255, 0.14);
+  --glass-card-bg: rgba(28, 32, 42, 0.74);
+  --glass-card-border: rgba(255, 255, 255, 0.12);
+  --glass-card-shadow: 0 6px 20px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 0 0 1px rgba(255, 255, 255, 0.06);
+  --glass-card-hover-shadow: 0 10px 26px rgba(0, 0, 0, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+
+  --capsule-bg: rgba(38, 38, 43, 0.84);
+  --capsule-popover-bg: rgba(34, 35, 40, 0.95);
   --capsule-bg-fallback: rgba(38, 38, 43, 0.96);
   --capsule-border: rgba(255, 255, 255, 0.12);
   --capsule-inner-edge: rgba(255, 255, 255, 0.08);
@@ -191,8 +246,8 @@ body {
 
 /* 毛玻璃层(§8 Sidebar/Elevated) */
 .blur-surface {
-  backdrop-filter: blur(20px) saturate(1.6);
-  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  backdrop-filter: var(--glass-bar-blur);
+  -webkit-backdrop-filter: var(--glass-bar-blur);
 }
 
 /* Radix slider 基础样式走 token */
@@ -290,8 +345,8 @@ body {
   background: var(--capsule-bg);
   border: 1px solid var(--capsule-border);
   box-shadow: var(--capsule-shadow);
-  backdrop-filter: blur(18px) saturate(165%);
-  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  backdrop-filter: var(--glass-capsule-blur);
+  -webkit-backdrop-filter: var(--glass-capsule-blur);
 }
 
 .capsule-glass-dark {
@@ -299,8 +354,8 @@ body {
   border: 1px solid var(--capsule-dark-border);
   color: var(--capsule-dark-text);
   box-shadow: var(--capsule-dark-shadow);
-  backdrop-filter: blur(18px) saturate(165%);
-  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  backdrop-filter: var(--glass-capsule-blur);
+  -webkit-backdrop-filter: var(--glass-capsule-blur);
 }
 
 .capsule-glass-success {
@@ -308,17 +363,17 @@ body {
   border: 1px solid var(--capsule-success-border);
   color: var(--capsule-success-text);
   box-shadow: var(--capsule-success-shadow);
-  backdrop-filter: blur(18px) saturate(165%);
-  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  backdrop-filter: var(--glass-capsule-blur);
+  -webkit-backdrop-filter: var(--glass-capsule-blur);
 }
 
 .capsule-popover {
-  background: var(--capsule-bg);
+  background: var(--capsule-popover-bg);
   border: 1px solid var(--capsule-border);
   border-radius: var(--radius-dialog);
   box-shadow: var(--capsule-popover-shadow);
-  backdrop-filter: blur(20px) saturate(170%);
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  backdrop-filter: var(--glass-sheet-blur);
+  -webkit-backdrop-filter: var(--glass-sheet-blur);
 }
 
 .capsule-fade-top {
@@ -347,8 +402,7 @@ body {
     border-color var(--t-med) var(--capsule-ease),
     box-shadow var(--t-med) var(--capsule-ease),
     opacity var(--t-fast) var(--capsule-ease),
-    transform var(--t-med) var(--capsule-ease),
-    filter var(--t-fast) var(--capsule-ease);
+    transform var(--t-med) var(--capsule-ease);
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {

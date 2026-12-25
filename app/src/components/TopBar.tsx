@@ -20,8 +20,12 @@ export function TopBar() {
   const dirtyCount = useSyncStore((s) => s.syncState?.dirtyCount ?? 0);
   const openConflicts = useSyncStore((s) => s.syncState?.openConflicts ?? 0);
   const pendingEc = useHubStore((s) => s.unlinkedCount.validPendingEcCount ?? 0);
+  const totalPendingEc = useHubStore((s) => s.unlinkedCount.totalPendingEcCount ?? pendingEc);
   const pendingXrd = useHubStore((s) => s.unlinkedCount.pendingXrdCount ?? 0);
   const totalPending = pendingEc + pendingXrd;
+  const pendingTitle = totalPendingEc > pendingEc
+    ? `待归类有效主版 ${pendingEc} 份 · XRD ${pendingXrd} 条（收件箱含异常/旧版共 ${totalPendingEc} 份电化学文件）`
+    : `总样品库待归类：电化学有效 ${pendingEc} 份，XRD ${pendingXrd} 条`;
 
   const hubActive = activeWorkspace === "hub";
   const ecActive = activeWorkspace === "ec";
@@ -54,7 +58,7 @@ export function TopBar() {
           <button
             type="button"
             onClick={() => jumpToHubInbox(pendingEc > 0 ? "ec" : "xrd")}
-            title={`总样品库待归类：电化学有效 ${pendingEc} 份，XRD ${pendingXrd} 条`}
+            title={pendingTitle}
             aria-label={`待归类 ${totalPending}`}
             className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] px-2 text-[11px] font-medium tabular-nums text-[var(--accent)] hover:bg-[color-mix(in_srgb,var(--accent)_22%,transparent)]"
           >

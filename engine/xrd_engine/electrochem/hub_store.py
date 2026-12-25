@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import re
 import sqlite3
 import unicodedata
-from collections import Counter
+from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ LEGACY_SCHEME_NAME = "已迁移配方组"
 MAX_NAME_LEN = 80
 MAX_TEXT_LEN = 1000
 MAX_BATCH = 500
+SUMMARY_MEM_CACHE_LIMIT = 5000
 _SUPPORTED_KINDS = ("cex", "CV", "EIS")
 
 # ---------- Stem cleaning & conflict hint heuristics (inbox suggestion only) ----------
@@ -214,6 +216,17 @@ def _ignore_dict(row) -> dict:
     }
 
 
+def _change_kind_for(seen_digest: str | None, digest: str | None) -> str:
+    """Classify a watched file as new / updated / seen relative to its last seen digest."""
+    d = (digest or "").strip().lower()
+    s = (seen_digest or "").strip().lower()
+    if not s:
+        return "new"
+    if s == d:
+        return "seen"
+    return "updated"
+
+
 def clean_stem_for_cluster(file_name: str) -> str:
     """Strip double extensions, channel suffixes, full-width chars, emotion prefixes, and test tails."""
     s = unicodedata.normalize("NFKC", file_name or "").strip()
@@ -381,83 +394,36 @@ def detect_snapshot_duplicates(ec_items: list[dict]) -> list[str]:
 
 
 def build_ec_clusters(ec_items: list[dict]) -> list[dict]:
-    """Group ec_items into suggestion cluster cards and assign item['clusterKey']."""
+    """Group ec_items into suggestion cluster cards by (state, direct folder).
+
+    Pending, linked and ignored items of the same folder never share a pack:
+    pending packs only contain pending files, so archived files cannot inflate
+    their counts or hints. Within one folder all pending files stay together
+    regardless of filename prefix. Snapshot duplicate tags are kept only as
+    hints (snapshotRole), never used to merge folders.
+    """
     if not ec_items:
         return []
 
-    n = len(ec_items)
-    parent = list(range(n))
-
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def _union(a: int, b: int) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            parent[rb] = ra
-
-    # 1. Union by (folder_norm, stem_norm)
-    by_folder_stem: dict[tuple[str, str], int] = {}
-    # 2. Union by snapshotGroupKey (merges cross-folder snapshots into one card!)
-    by_snap: dict[str, int] = {}
-
-    stems: list[str] = []
-    for i, item in enumerate(ec_items):
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for item in ec_items:
+        state = str(item.get("state") or "pending")
         folder_norm = path_key(item.get("folderPath") or "")
-        stem = clean_stem_for_cluster(item.get("fileName") or "")
-        stems.append(stem)
-        stem_norm = path_key(stem) if stem else path_key(item.get("fileName") or "")
-        key = (folder_norm, stem_norm)
-        if key in by_folder_stem:
-            _union(i, by_folder_stem[key])
-        else:
-            by_folder_stem[key] = i
-
-        snap_key = item.get("snapshotGroupKey")
-        if snap_key:
-            if snap_key in by_snap:
-                _union(i, by_snap[snap_key])
-            else:
-                by_snap[snap_key] = i
-
-    groups: dict[int, list[int]] = {}
-    for i in range(n):
-        groups.setdefault(_find(i), []).append(i)
+        groups.setdefault((state, folder_norm), []).append(item)
 
     clusters: list[dict] = []
-    for indices in groups.values():
-        members = [ec_items[i] for i in indices]
-        folder_paths = sorted({m.get("folderPath") or "" for m in members})
-        stem_counts = Counter(stems[i] for i in indices if stems[i])
-        title = (
-            stem_counts.most_common(1)[0][0]
-            if stem_counts
-            else (members[0].get("folderPath") or members[0].get("fileName") or "未命名")
-        )
-        primary_folder = folder_paths[0] if folder_paths else ""
-        if len(folder_paths) > 1:
-            subtitle = f"跨 {len(folder_paths)} 个目录（同通道快照合并）"
-        else:
-            subtitle = primary_folder or "根目录"
-
-        cluster_key = f"{path_key(primary_folder)}::{path_key(title)}"
-        # Ensure clusterKey uniqueness even if two unrelated groups share a title.
-        existing_keys = {c["clusterKey"] for c in clusters}
-        if cluster_key in existing_keys:
-            cluster_key = f"{cluster_key}#{len(clusters) + 1}"
+    for (state, folder_norm), members in groups.items():
+        folder_path = members[0].get("folderPath") or ""
+        title = folder_path.rpartition("/")[2] if folder_path else "根目录直属文件"
+        subtitle = folder_path or "根目录"
+        cluster_key = f"{state}::{folder_norm or '__root__'}"
 
         for m in members:
             m["clusterKey"] = cluster_key
 
-        conflict_hint = ""
-        for fp in folder_paths:
-            hint = _detect_conflict_hint(fp, [m.get("fileName") or "" for m in members])
-            if hint:
-                conflict_hint = hint
-                break
+        conflict_hint = _detect_conflict_hint(
+            folder_path, [m.get("fileName") or "" for m in members]
+        ) if folder_path else ""
 
         program_counts: dict[str, int] = {}
         rate_set: set[str] = set()
@@ -563,12 +529,170 @@ def _batch(values: object) -> list:
     return values
 
 
+def cex_tier1_to_hub_summary(data: dict) -> dict:
+    """Compute lightweight hub/inbox summary dict directly from a CEX Tier-1 payload."""
+    safe_tier1 = {
+        **data,
+        "plannedProcedures": data.get("plannedProcedures") or [],
+        "testEvents": data.get("testEvents") or [],
+        "lightSteps": data.get("lightSteps") or [],
+    }
+    info = data.get("sessionInfo") or {}
+    cycles = data.get("cycles") or {}
+    total = int(cycles.get("count") or len(cycles.get("qDischarge") or []))
+    mass_mg = _finite_float(data.get("massMg"))
+    has_mass = mass_mg is not None and mass_mg > 0
+    start_time = str(info.get("startTime") or "")
+    channel = str(info.get("channel") or "")
+    terminal = _terminal(safe_tier1)
+
+    if total <= 0:
+        return {
+            "v": 1,
+            "programType": "unknown",
+            "programTypeLabel": "待核/未分类",
+            "plannedSummary": "",
+            "plannedRateC": None,
+            "plannedRateLabel": "",
+            "voltageWindow": "",
+            "measuredVoltageWindow": "",
+            "channel": channel,
+            "startTime": start_time,
+            "clockSuspicious": is_clock_suspicious(start_time),
+            "massMg": mass_mg if has_mass else None,
+            "totalCycles": 0,
+            "firstSqDischarge": None,
+            "endSqDischarge": None,
+            "ice": None,
+            "retention": None,
+            "terminalStatus": "no_discharge",
+            "healthFlag": "no_discharge",
+            "healthReasons": ["没有循环数据"],
+            "pointCount": None,
+            "scanRateVs": None,
+            "freqRangeHz": None,
+        }
+
+    adapter = Tier1CexAdapter(safe_tier1)
+    l_cycles = light_cycles_from_tier1(safe_tier1)
+    rate_rows = rate_rows_from_tier1(safe_tier1)
+    proto = analyze_protocol_from_data(
+        light_cycles=l_cycles,
+        light_steps=safe_tier1["lightSteps"],
+        procedures=safe_tier1["plannedProcedures"],
+        events=safe_tier1["testEvents"],
+        rate_rows=rate_rows,
+        mass_mg=mass_mg if has_mass else None,
+    )
+    measured_win = compute_measured_voltage_window(adapter, total)
+
+    q_dis_list = [_finite_float(v) for v in (cycles.get("qDischarge") or [])]
+    sq_dis_list = [_finite_float(v) for v in (cycles.get("sqDischarge") or [])] if has_mass else []
+    eff_list = [_finite_float(v) for v in (cycles.get("efficiency") or [])]
+
+    first_q_dis = q_dis_list[0] if q_dis_list else None
+    first_sq_dis = sq_dis_list[0] if sq_dis_list else None
+    ice = eff_list[0] if eff_list else None
+
+    pos_q = [v for v in q_dis_list if v is not None and v > 0]
+    max_q_dis = max(pos_q) if pos_q else 0.0
+    pos_sq = [v for v in sq_dis_list if v is not None and v > 0]
+    max_sq_dis = max(pos_sq) if pos_sq else (0.0 if has_mass else None)
+
+    end_idx = None
+    for i in range(total - 1, -1, -1):
+        qd = q_dis_list[i] if i < len(q_dis_list) else None
+        if qd is not None and qd > 0:
+            end_idx = i
+            break
+    end_sq_dis = (sq_dis_list[end_idx] if (has_mass and end_idx is not None and end_idx < len(sq_dis_list)) else None)
+
+    base_cycle = proto.get("baseCycle")
+    retention = None
+    if has_mass and base_cycle is not None and end_idx is not None and 1 <= base_cycle <= len(sq_dis_list):
+        b_sq = sq_dis_list[base_cycle - 1]
+        if b_sq is not None and b_sq > 0 and end_sq_dis is not None and (end_idx + 1) >= base_cycle:
+            retention = float(end_sq_dis / b_sq * 100.0)
+
+    probe = {
+        "totalCycles": total,
+        "programType": proto.get("programType", "unknown"),
+        "massMg": mass_mg if has_mass else None,
+        "firstSqDischarge": first_sq_dis,
+        "endSqDischarge": end_sq_dis,
+        "firstQDischarge": first_q_dis,
+        "ice": ice,
+        "gittQuality": proto.get("gittQuality"),
+        "leadingAnomalyCycles": proto.get("leadingAnomalyCycles") or [],
+    }
+    health_flag, health_reasons = compute_cell_health(
+        probe,
+        terminal,
+        max_sq_discharge=max_sq_dis,
+        max_q_discharge=max_q_dis,
+    )
+
+    return {
+        "v": 1,
+        "programType": proto.get("programType", "unknown"),
+        "programTypeLabel": proto.get("programTypeLabel", "待核/未分类"),
+        "plannedSummary": proto.get("plannedSummary", ""),
+        "plannedRateC": proto.get("plannedRateC"),
+        "plannedRateLabel": proto.get("plannedRateLabel", ""),
+        "voltageWindow": proto.get("voltageWindow", ""),
+        "measuredVoltageWindow": measured_win,
+        "channel": channel,
+        "startTime": start_time,
+        "clockSuspicious": is_clock_suspicious(start_time),
+        "massMg": mass_mg if has_mass else None,
+        "totalCycles": total,
+        "firstSqDischarge": first_sq_dis,
+        "endSqDischarge": end_sq_dis,
+        "ice": ice,
+        "retention": retention,
+        "terminalStatus": terminal,
+        "healthFlag": health_flag,
+        "healthReasons": health_reasons,
+        "pointCount": None,
+        "scanRateVs": None,
+        "freqRangeHz": None,
+    }
+
+
+def tier1_to_hub_summary(kind: str, data: dict) -> dict | None:
+    """Shared pure helper: convert any Tier-1 payload (cex/CV/EIS) into lightweight ec_tier1_summary JSON."""
+    if not isinstance(data, dict):
+        return None
+    if kind == "cex":
+        return cex_tier1_to_hub_summary(data)
+    if kind == "CV":
+        return {
+            "v": 1,
+            "pointCount": data.get("pointCount"),
+            "scanRateVs": _finite_float(data.get("scanRateVs")),
+            "freqRangeHz": None,
+        }
+    if kind == "EIS":
+        fmin = _finite_float(data.get("freqMinHz"))
+        fmax = _finite_float(data.get("freqMaxHz"))
+        freq_range = f"{fmin:g}–{fmax:g} Hz" if (fmin is not None and fmax is not None) else None
+        return {
+            "v": 1,
+            "pointCount": data.get("pointCount"),
+            "scanRateVs": None,
+            "freqRangeHz": freq_range,
+        }
+    return None
+
+
 class HubStore:
     """Backend service for Item 17 Sample Hub (schemes, samples, refs, links, inbox)."""
 
     def __init__(self, db: Database, cex=None):
         self.db = db
         self.cex = cex
+        self._summary_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
+        self._migrated_checked: bool = False
 
     def _resolve_root(self, root_id: object) -> tuple[int | None, str, str]:
         if root_id is None:
@@ -585,184 +709,128 @@ class HubStore:
             raise FolderWatchError("跟踪文件夹不存在")
         return int(row["id"]), str(row["path_key"]), str(row["path"])
 
+    def _get_mem_summary(self, digest: str, kind: str) -> dict | None:
+        if self.cex is not None and hasattr(self.cex, "get_summary"):
+            return self.cex.get_summary(digest, kind)
+        key = (digest, kind)
+        val = self._summary_cache.get(key)
+        if val is not None:
+            self._summary_cache.move_to_end(key)
+        return val
+
+    def _put_mem_summary(self, digest: str, kind: str, summary: dict) -> None:
+        if self.cex is not None and hasattr(self.cex, "put_summary"):
+            self.cex.put_summary(digest, summary, kind)
+            return
+        key = (digest, kind)
+        self._summary_cache[key] = summary
+        self._summary_cache.move_to_end(key)
+        if len(self._summary_cache) > SUMMARY_MEM_CACHE_LIMIT:
+            self._summary_cache.popitem(last=False)
+
+    def _summary_from_tier1(self, kind: str, data: dict) -> dict | None:
+        return tier1_to_hub_summary(kind, data)
+
+    def _prefetch_summaries(
+        self,
+        pairs: list[tuple[str, str]],
+        *,
+        allow_disk_tier1: bool = True,
+    ) -> dict[tuple[str, str], dict]:
+        """Resolve lightweight summaries from mem LRU -> ec_tier1_summary -> gap-only Tier 1 backfill."""
+        if self.cex is None or not pairs:
+            return {}
+        unique_pairs = list(dict.fromkeys((d, k) for d, k in pairs if d and k))
+        if not unique_pairs:
+            return {}
+
+        resolved: dict[tuple[str, str], dict] = {}
+        missing: list[tuple[str, str]] = []
+        for digest, kind in unique_pairs:
+            mem = self._get_mem_summary(digest, kind)
+            if mem is not None:
+                resolved[(digest, kind)] = mem
+            else:
+                missing.append((digest, kind))
+
+        disk_cache = getattr(self.cex, "disk_cache", None)
+        if missing and disk_cache is not None and hasattr(disk_cache, "get_summary_batch"):
+            try:
+                disk_hits = disk_cache.get_summary_batch(missing)
+            except Exception:
+                disk_hits = {}
+            still_missing: list[tuple[str, str]] = []
+            for pair in missing:
+                summary = disk_hits.get(pair)
+                if summary is not None:
+                    self._put_mem_summary(pair[0], pair[1], summary)
+                    resolved[pair] = summary
+                else:
+                    still_missing.append(pair)
+            missing = still_missing
+
+        disk_tier1_available: set[tuple[str, str]] | None = None
+        if missing and allow_disk_tier1 and disk_cache is not None and hasattr(disk_cache, "existing_tier1_keys"):
+            with contextlib.suppress(Exception):
+                disk_tier1_available = disk_cache.existing_tier1_keys(missing)
+
+        to_persist: list[tuple[str, str, dict]] = []
+        for digest, kind in missing:
+            try:
+                data = self.cex.get_tier1(digest, kind)
+                if data is None and allow_disk_tier1 and disk_cache is not None:
+                    if disk_tier1_available is not None and (digest, kind) not in disk_tier1_available:
+                        continue
+                    ver = schema_version(kind)
+                    data = disk_cache.get_tier1(digest, kind, ver)
+                if data is None or not isinstance(data, dict):
+                    continue
+                summary = tier1_to_hub_summary(kind, data)
+                if summary is not None:
+                    self._put_mem_summary(digest, kind, summary)
+                    resolved[(digest, kind)] = summary
+                    to_persist.append((digest, kind, summary))
+            except Exception:
+                continue
+
+        if to_persist and disk_cache is not None and hasattr(disk_cache, "put_summary_batch"):
+            with contextlib.suppress(Exception):
+                disk_cache.put_summary_batch(to_persist)
+
+        return resolved
+
     def _read_cached_summary(self, digest: str, kind: str) -> tuple[bool, dict | None]:
-        """Read lightweight summary from existing Tier 1 cache without ever invoking LAND DLL."""
+        """Read lightweight summary from existing Tier 1 / summary cache without ever invoking LAND DLL."""
         if self.cex is None or not digest:
             return False, None
-        try:
-            ver = schema_version(kind)
-            data = self.cex.get_tier1(digest, kind)
-            if data is None and getattr(self.cex, "disk_cache", None) is not None:
-                data = self.cex.disk_cache.get_tier1(digest, kind, ver)
-            if data is None or not isinstance(data, dict):
-                return False, None
-            if kind == "cex":
-                return True, self._summary_from_cex_tier1(data)
-            if kind == "CV":
-                return True, {
-                    "v": 1,
-                    "pointCount": data.get("pointCount"),
-                    "scanRateVs": _finite_float(data.get("scanRateVs")),
-                    "freqRangeHz": None,
-                }
-            if kind == "EIS":
-                fmin = _finite_float(data.get("freqMinHz"))
-                fmax = _finite_float(data.get("freqMaxHz"))
-                freq_range = f"{fmin:g}–{fmax:g} Hz" if (fmin is not None and fmax is not None) else None
-                return True, {
-                    "v": 1,
-                    "pointCount": data.get("pointCount"),
-                    "scanRateVs": None,
-                    "freqRangeHz": freq_range,
-                }
+        hit = self._prefetch_summaries([(digest, kind)], allow_disk_tier1=True).get((digest, kind))
+        if hit is None:
             return False, None
-        except Exception:
-            return False, None
+        return True, hit
 
     @staticmethod
     def _summary_from_cex_tier1(data: dict) -> dict:
-        safe_tier1 = {
-            **data,
-            "plannedProcedures": data.get("plannedProcedures") or [],
-            "testEvents": data.get("testEvents") or [],
-            "lightSteps": data.get("lightSteps") or [],
-        }
-        info = data.get("sessionInfo") or {}
-        cycles = data.get("cycles") or {}
-        total = int(cycles.get("count") or len(cycles.get("qDischarge") or []))
-        mass_mg = _finite_float(data.get("massMg"))
-        has_mass = mass_mg is not None and mass_mg > 0
-        start_time = str(info.get("startTime") or "")
-        channel = str(info.get("channel") or "")
-        terminal = _terminal(safe_tier1)
-
-        if total <= 0:
-            return {
-                "v": 1,
-                "programType": "unknown",
-                "programTypeLabel": "待核/未分类",
-                "plannedSummary": "",
-                "plannedRateC": None,
-                "plannedRateLabel": "",
-                "voltageWindow": "",
-                "measuredVoltageWindow": "",
-                "channel": channel,
-                "startTime": start_time,
-                "clockSuspicious": is_clock_suspicious(start_time),
-                "massMg": mass_mg if has_mass else None,
-                "totalCycles": 0,
-                "firstSqDischarge": None,
-                "endSqDischarge": None,
-                "ice": None,
-                "retention": None,
-                "terminalStatus": "no_discharge",
-                "healthFlag": "no_discharge",
-                "healthReasons": ["没有循环数据"],
-                "pointCount": None,
-                "scanRateVs": None,
-                "freqRangeHz": None,
-            }
-
-        adapter = Tier1CexAdapter(safe_tier1)
-        l_cycles = light_cycles_from_tier1(safe_tier1)
-        rate_rows = rate_rows_from_tier1(safe_tier1)
-        proto = analyze_protocol_from_data(
-            light_cycles=l_cycles,
-            light_steps=safe_tier1["lightSteps"],
-            procedures=safe_tier1["plannedProcedures"],
-            events=safe_tier1["testEvents"],
-            rate_rows=rate_rows,
-            mass_mg=mass_mg if has_mass else None,
-        )
-        measured_win = compute_measured_voltage_window(adapter, total)
-
-        q_dis_list = [_finite_float(v) for v in (cycles.get("qDischarge") or [])]
-        sq_dis_list = [_finite_float(v) for v in (cycles.get("sqDischarge") or [])] if has_mass else []
-        eff_list = [_finite_float(v) for v in (cycles.get("efficiency") or [])]
-
-        first_q_dis = q_dis_list[0] if q_dis_list else None
-        first_sq_dis = sq_dis_list[0] if sq_dis_list else None
-        ice = eff_list[0] if eff_list else None
-
-        pos_q = [v for v in q_dis_list if v is not None and v > 0]
-        max_q_dis = max(pos_q) if pos_q else 0.0
-        pos_sq = [v for v in sq_dis_list if v is not None and v > 0]
-        max_sq_dis = max(pos_sq) if pos_sq else (0.0 if has_mass else None)
-
-        end_idx = None
-        for i in range(total - 1, -1, -1):
-            qd = q_dis_list[i] if i < len(q_dis_list) else None
-            if qd is not None and qd > 0:
-                end_idx = i
-                break
-        end_sq_dis = (sq_dis_list[end_idx] if (has_mass and end_idx is not None and end_idx < len(sq_dis_list)) else None)
-
-        base_cycle = proto.get("baseCycle")
-        retention = None
-        if has_mass and base_cycle is not None and end_idx is not None and 1 <= base_cycle <= len(sq_dis_list):
-            b_sq = sq_dis_list[base_cycle - 1]
-            if b_sq is not None and b_sq > 0 and end_sq_dis is not None and (end_idx + 1) >= base_cycle:
-                retention = float(end_sq_dis / b_sq * 100.0)
-
-        probe = {
-            "totalCycles": total,
-            "programType": proto.get("programType", "unknown"),
-            "massMg": mass_mg if has_mass else None,
-            "firstSqDischarge": first_sq_dis,
-            "endSqDischarge": end_sq_dis,
-            "firstQDischarge": first_q_dis,
-            "ice": ice,
-            "gittQuality": proto.get("gittQuality"),
-            "leadingAnomalyCycles": proto.get("leadingAnomalyCycles") or [],
-        }
-        health_flag, health_reasons = compute_cell_health(
-            probe,
-            terminal,
-            max_sq_discharge=max_sq_dis,
-            max_q_discharge=max_q_dis,
-        )
-
-        return {
-            "v": 1,
-            "programType": proto.get("programType", "unknown"),
-            "programTypeLabel": proto.get("programTypeLabel", "待核/未分类"),
-            "plannedSummary": proto.get("plannedSummary", ""),
-            "plannedRateC": proto.get("plannedRateC"),
-            "plannedRateLabel": proto.get("plannedRateLabel", ""),
-            "voltageWindow": proto.get("voltageWindow", ""),
-            "measuredVoltageWindow": measured_win,
-            "channel": channel,
-            "startTime": start_time,
-            "clockSuspicious": is_clock_suspicious(start_time),
-            "massMg": mass_mg if has_mass else None,
-            "totalCycles": total,
-            "firstSqDischarge": first_sq_dis,
-            "endSqDischarge": end_sq_dis,
-            "ice": ice,
-            "retention": retention,
-            "terminalStatus": terminal,
-            "healthFlag": health_flag,
-            "healthReasons": health_reasons,
-            "pointCount": None,
-            "scanRateVs": None,
-            "freqRangeHz": None,
-        }
+        return cex_tier1_to_hub_summary(data)
 
     # ---------- One-shot idempotent migration from Item 15 ec_custom_groups ----------
 
     def ensure_migrated_from_legacy_groups(self) -> int:
+        if self._migrated_checked:
+            return 0
         with self.db.transaction() as conn:
             done = conn.execute(
                 "SELECT value FROM sync_meta WHERE key = ?",
                 (LEGACY_MIGRATION_KEY,),
             ).fetchone()
             if done is not None:
+                self._migrated_checked = True
                 return 0
             if not _table_exists(conn, "ec_custom_groups"):
                 conn.execute(
                     "INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, '0')",
                     (LEGACY_MIGRATION_KEY,),
                 )
+                self._migrated_checked = True
                 return 0
             groups = conn.execute(
                 "SELECT * FROM ec_custom_groups ORDER BY sort_order ASC, id ASC"
@@ -772,6 +840,7 @@ class HubStore:
                     "INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, '0')",
                     (LEGACY_MIGRATION_KEY,),
                 )
+                self._migrated_checked = True
                 return 0
 
             now = _now_iso()
@@ -863,6 +932,7 @@ class HubStore:
                 "INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)",
                 (LEGACY_MIGRATION_KEY, str(migrated)),
             )
+            self._migrated_checked = True
             return migrated
 
     # ---------- 3-tier EC binding resolution ----------
@@ -877,6 +947,7 @@ class HubStore:
         *,
         scope_keys: list[str] | None = None,
         direct_keys: list[str] | None = None,
+        out_history: dict[str, list[str]] | None = None,
     ) -> tuple[dict[str, dict], dict[str, dict], list[Any]]:
         """Resolve ec_watch_files against hub_ec_links & hub_inbox_ignores using 3-tier chain.
 
@@ -946,6 +1017,8 @@ class HubStore:
             bucket = history_by_key.setdefault(hk, [])
             if hd not in bucket:
                 bucket.append(hd)
+        if out_history is not None:
+            out_history.update(history_by_key)
 
         resolved_by_file_id: dict[str, dict] = {}
         online_by_matched_digest: dict[str, dict] = {}
@@ -970,12 +1043,14 @@ class HubStore:
                     "currentPath": full_path,
                     "currentRelPath": rel,
                     "online": True,
+                    "changeKind": _change_kind_for(frow["seen_digest"], cur_digest),
                 }
 
         for frow in file_rows:
             file_id = int(frow["id"])
             digest = (frow["digest"] or "").strip().lower()
             file_key = frow["key"] or _norm_rel_path(frow["path"])[1]
+            change_kind = _change_kind_for(frow["seen_digest"], digest)
 
             # Tier 1: exact SHA-256
             if digest in link_by_digest:
@@ -986,6 +1061,7 @@ class HubStore:
                     "matchSource": "digest",
                     "sampleId": link_by_digest[digest],
                     "ignored": False,
+                    "changeKind": change_kind,
                 }
                 _record_online(digest, "digest", frow, digest)
                 continue
@@ -998,6 +1074,7 @@ class HubStore:
                     "sampleId": None,
                     "ignored": True,
                     "ignoreReasonCode": ignore_by_digest[digest],
+                    "changeKind": change_kind,
                 }
                 continue
 
@@ -1014,6 +1091,7 @@ class HubStore:
                     "matchSource": "history",
                     "sampleId": link_by_digest[hist_link],
                     "ignored": False,
+                    "changeKind": change_kind,
                 }
                 _record_online(hist_link, "history", frow, digest)
                 continue
@@ -1031,6 +1109,7 @@ class HubStore:
                     "sampleId": None,
                     "ignored": True,
                     "ignoreReasonCode": ignore_by_digest[hist_ign],
+                    "changeKind": change_kind,
                 }
                 continue
 
@@ -1045,6 +1124,7 @@ class HubStore:
                     "matchSource": "rel_path",
                     "sampleId": sid,
                     "ignored": False,
+                    "changeKind": change_kind,
                 }
                 _record_online(matched_d, "rel_path", frow, digest)
                 continue
@@ -1058,6 +1138,7 @@ class HubStore:
                     "sampleId": None,
                     "ignored": True,
                     "ignoreReasonCode": rc,
+                    "changeKind": change_kind,
                 }
 
         # A copy with no history can share a unique binding from another path.
@@ -1069,7 +1150,11 @@ class HubStore:
             fid = str(row["id"])
             matches = evidence.get(row["digest"].lower(), {})
             if fid not in resolved_by_file_id and len(matches) == 1:
-                resolved_by_file_id[fid] = {**next(iter(matches.values())), "fileId": int(fid)}
+                resolved_by_file_id[fid] = {
+                    **next(iter(matches.values())),
+                    "fileId": int(fid),
+                    "changeKind": _change_kind_for(row["seen_digest"], row["digest"]),
+                }
         return resolved_by_file_id, online_by_matched_digest, file_rows
 
     def _query_xrd_links(self) -> list[dict]:
@@ -1146,7 +1231,15 @@ class HubStore:
                 "isPrimary": xl["isPrimary"],
             })
 
-        resolved_ec_by_fid, online_by_digest, files = self._resolve_ec_bindings(root_id, root_key, root_path)
+        history_by_key: dict[str, list[str]] = {}
+        resolved_ec_by_fid, online_by_digest, files = self._resolve_ec_bindings(
+            root_id, root_key, root_path, out_history=history_by_key,
+        )
+        # 「已剔除」按全根解析（不受当前共享文件夹范围限制），这样档案/侧栏徽标对范围外文件也能
+        # 正确识别剔除站废电池，不依赖前端 replicateMeta 的 scope。
+        excluded_full = self._resolve_excluded_by_file_id(
+            root_id, root_key, files, "", history_by_key=history_by_key,
+        )
         for row in files:
             binding = resolved_ec_by_fid.get(str(row["id"]))
             if binding:
@@ -1156,13 +1249,32 @@ class HubStore:
                     "sampleName": sample["name"] if sample else None,
                     # hub_ec_links uses the original digest as its primary key.
                     "linkId": binding["matchedDigest"] if sample else None,
+                    "excluded": int(row["id"]) in excluded_full,
                 })
 
         ec_rows = self.db.query_all("SELECT * FROM hub_ec_links ORDER BY added_at ASC, digest ASC")
+        excluded_digests = {
+            (row["digest"] or "").strip().lower() for row in files if int(row["id"]) in excluded_full
+        }
+        has_ann_table = self.db.query_one(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ec_cell_annotations'"
+        ) is not None
+        ann_excluded_by_digest: dict[str, bool] = {}
+        if has_ann_table:
+            for arow in self.db.query_all(
+                "SELECT lower(digest) AS d, excluded FROM ec_cell_annotations ORDER BY updated_at DESC, digest ASC"
+            ):
+                ad = arow["d"]
+                if ad and ad not in ann_excluded_by_digest:
+                    ann_excluded_by_digest[ad] = bool(arow["excluded"])
         ec_links: list[dict] = []
         for r in ec_rows:
             d = r["digest"].lower()
             online_info = online_by_digest.get(d)
+            if online_info is not None:
+                link_excluded = online_info["currentFileId"] in excluded_full
+            else:
+                link_excluded = d in excluded_digests or bool(ann_excluded_by_digest.get(d))
             ec_links.append({
                 "digest": d,
                 "sampleId": int(r["sample_id"]),
@@ -1184,6 +1296,8 @@ class HubStore:
                 "currentPath": online_info["currentPath"] if online_info else None,
                 "currentRelPath": online_info["currentRelPath"] if online_info else None,
                 "online": bool(online_info),
+                "changeKind": online_info["changeKind"] if online_info else "seen",
+                "excluded": bool(link_excluded),
                 "addedAt": r["added_at"] or "",
                 "updatedAt": r["updated_at"] or "",
             })
@@ -1554,6 +1668,8 @@ class HubStore:
         return {"removed": removed}
 
     def ec_link(self, p: dict, *, hydrate: bool = True) -> dict:
+        if "hydrate" in p and p["hydrate"] is not None:
+            hydrate = bool(p["hydrate"])
         sample_id = p.get("sampleId")
         root_id, root_key, root_path = self._resolve_root(p.get("rootId"))
         items = p.get("items")
@@ -1655,7 +1771,7 @@ class HubStore:
                     linked_digests.append(digest)
 
         if not hydrate:
-            return {"undoOps": undo_ops}
+            return {"evictedFromSamples": sorted(evicted_from), "undoOps": undo_ops}
         _, online_by_digest, _ = self._resolve_ec_bindings(root_id, root_key, root_path)
         placeholders = ",".join("?" for _ in linked_digests)
         rows = self.db.query_all(
@@ -1687,6 +1803,7 @@ class HubStore:
                 "currentPath": online_info["currentPath"] if online_info else None,
                 "currentRelPath": online_info["currentRelPath"] if online_info else None,
                 "online": bool(online_info),
+                "changeKind": online_info["changeKind"] if online_info else "seen",
                 "addedAt": r["added_at"] or "",
                 "updatedAt": r["updated_at"] or "",
             })
@@ -1742,6 +1859,7 @@ class HubStore:
                 "currentPath": online_info["currentPath"] if online_info else None,
                 "currentRelPath": online_info["currentRelPath"] if online_info else None,
                 "online": bool(online_info),
+                "changeKind": online_info["changeKind"] if online_info else "seen",
                 "addedAt": r["added_at"] or "",
                 "updatedAt": r["updated_at"] or "",
             }
@@ -1917,7 +2035,7 @@ class HubStore:
             return result
         # Preserve a historical digest belonging to a different physical snapshot.
         # A new exact match wins over that fallback until undone.
-        data = self.ec_link({**p, "sampleId": sid, "items": changes}, hydrate=False)
+        data = self.ec_link({**p, "sampleId": sid, "items": changes, "hydrate": False}, hydrate=False)
         result.update(linked=len(changes) - moved, reassigned=moved, undoOps=data["undoOps"])
         return result
 
@@ -2148,6 +2266,7 @@ class HubStore:
         *,
         scope_keys: list[str] | None = None,
         direct_keys: list[str] | None = None,
+        history_by_key: dict[str, list[str]] | None = None,
     ) -> set[int]:
         """Resolve file IDs marked excluded=1 in ec_cell_annotations (3-tier chain matching ec_replicates)."""
         if root_id is None or not file_rows:
@@ -2175,24 +2294,25 @@ class HubStore:
             if rk and relk and (rk, relk) not in ann_by_rel:
                 ann_by_rel[(rk, relk)] = is_ex
 
-        hist_scope_sql, hist_scope_args = multi_scope_sql(
-            scope_keys, direct_keys, fallback_key=scope_key, key_col="key", parent_col=None,
-        )
-        history_rows = self.db.query_all(
-            f"""SELECT key, digest FROM ec_watch_history
-                WHERE root_id = ? AND {hist_scope_sql}
-                ORDER BY until_version DESC, since_version DESC""",
-            (root_id, *hist_scope_args),
-        )
-        history_by_key: dict[str, list[str]] = {}
-        for h in history_rows:
-            hk = h["key"]
-            hd = (h["digest"] or "").strip().lower()
-            if not hd:
-                continue
-            bucket = history_by_key.setdefault(hk, [])
-            if hd not in bucket:
-                bucket.append(hd)
+        if history_by_key is None:
+            hist_scope_sql, hist_scope_args = multi_scope_sql(
+                scope_keys, direct_keys, fallback_key=scope_key, key_col="key", parent_col=None,
+            )
+            history_rows = self.db.query_all(
+                f"""SELECT key, digest FROM ec_watch_history
+                    WHERE root_id = ? AND {hist_scope_sql}
+                    ORDER BY until_version DESC, since_version DESC""",
+                (root_id, *hist_scope_args),
+            )
+            history_by_key = {}
+            for h in history_rows:
+                hk = h["key"]
+                hd = (h["digest"] or "").strip().lower()
+                if not hd:
+                    continue
+                bucket = history_by_key.setdefault(hk, [])
+                if hd not in bucket:
+                    bucket.append(hd)
 
         evidence: dict[str, set[bool]] = {}
         excluded_fids: set[int] = set()
@@ -2219,15 +2339,19 @@ class HubStore:
         *,
         scope_keys: list[str] | None = None,
         direct_keys: list[str] | None = None,
+        allow_disk_tier1: bool = True,
     ) -> tuple[list[dict], dict[str, list[str]], dict[str, int]]:
         """Shared EC inbox & unlinked_count ledger computation (100% single source of truth)."""
+        history_by_key: dict[str, list[str]] = {}
         resolved_ec_by_fid, _, file_rows = self._resolve_ec_bindings(
             root_id, root_key, root_path, scope_key,
             scope_keys=scope_keys, direct_keys=direct_keys,
+            out_history=history_by_key,
         )
         excluded_fids = self._resolve_excluded_by_file_id(
             root_id, root_key, file_rows, scope_key,
             scope_keys=scope_keys, direct_keys=direct_keys,
+            history_by_key=history_by_key,
         )
 
         root_p = Path(root_path) if root_path else None
@@ -2238,13 +2362,21 @@ class HubStore:
                 continue
             by_digest.setdefault(d, []).append(frow)
 
-        ec_items: list[dict] = []
-        ec_pending = ec_linked = ec_ignored = ec_excluded_unlinked = 0
-        ec_physical_pending = 0
+        sorted_groups: list[tuple[str, list[Any], Any]] = []
+        summary_pairs: list[tuple[str, str]] = []
         for digest, group in by_digest.items():
             # Pick representative row (prefer shortest path, then stable alpha order).
             group_sorted = sorted(group, key=lambda r: (len(r["path"] or ""), (r["path"] or "").lower(), int(r["id"])))
             rep = group_sorted[0]
+            sorted_groups.append((digest, group_sorted, rep))
+            summary_pairs.append((digest, rep["kind"]))
+
+        prefetched_summaries = self._prefetch_summaries(summary_pairs, allow_disk_tier1=allow_disk_tier1)
+
+        ec_items: list[dict] = []
+        ec_pending = ec_linked = ec_ignored = ec_excluded_unlinked = 0
+        ec_physical_pending = 0
+        for digest, group_sorted, rep in sorted_groups:
             fid = int(rep["id"])
             rel = rep["path"] or ""
             folder_path, _, file_name = rel.rpartition("/")
@@ -2280,7 +2412,9 @@ class HubStore:
                 ec_pending += 1
                 ec_physical_pending += len(group_sorted)
 
-            cache_ready, summary = self._read_cached_summary(digest, rep["kind"])
+            summary = prefetched_summaries.get((digest, rep["kind"]))
+            cache_ready = summary is not None
+            change_kind = _change_kind_for(rep["seen_digest"], digest)
 
             ec_items.append({
                 "itemKey": f"ec:{digest}",
@@ -2298,6 +2432,7 @@ class HubStore:
                 "state": state,
                 "linkedSampleId": linked_sample_id,
                 "ignoreInfo": ignore_info,
+                "changeKind": change_kind,
                 "cacheReady": cache_ready,
                 "summary": summary,
                 "snapshotGroupKey": None,
@@ -2456,6 +2591,7 @@ class HubStore:
         _, _, ledger = self._compute_ec_ledger(
             root_id, root_key, root_path, scope_key,
             scope_keys=scope_keys, direct_keys=direct_keys,
+            allow_disk_tier1=True,
         )
 
         pending_xrd_row = self.db.query_one(

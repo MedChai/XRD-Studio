@@ -381,7 +381,7 @@ test('Item 26 polish M1-M8: scope guard, store snapshot, chart sizing, sidebar h
 
   // M3: SampleDetailPane validates encodeScopeKey equality before reusing overviewRows
   const detailSrc = readFileSync(path.join(__dirname, '../src/features/hub/SampleDetailPane.tsx'), 'utf8');
-  assert.match(detailSrc, /encodeScopeKey\(overviewTarget\)\s*===\s*encodeScopeKey\(currentScopeTarget\)/);
+  assert.match(detailSrc, /encodeScopeKey\(overviewTarget\)\s*===\s*encodeScopeKey\(fullRootTarget\)/);
 
   // M4: newDataSnapshot lives in useHubStore and SlimOverviewPage persists/restores scrollTop
   const hubStoreSrc = readFileSync(path.join(__dirname, '../src/features/hub/store.ts'), 'utf8');
@@ -400,8 +400,11 @@ test('Item 26 polish M1-M8: scope guard, store snapshot, chart sizing, sidebar h
   const sidebarSrc = readFileSync(path.join(__dirname, '../src/features/hub/SchemeSidebar.tsx'), 'utf8');
   assert.match(sidebarSrc, /group-hover\/scheme:inline-flex/);
 
-  // M8: SlimTable never displays 生硬 '首脉冲第 ? 圈'
+  // M8: SlimTable never displays 生硬 '首脉冲第 ? 圈' (i18n consolidated into zh.ts)
   const tableSrc = readFileSync(path.join(__dirname, '../src/features/hub/performance/SlimTable.tsx'), 'utf8');
+  const zhSrc = readFileSync(path.join(__dirname, '../src/i18n/zh.ts'), 'utf8');
   assert.equal(tableSrc.includes('首脉冲第 ${sCex.gittFirstPulseCycle ?? "?"} 圈'), false);
-  assert.match(tableSrc, /gittFirstPulseCycle\s*!=\s*null\s*\?\s*`首脉冲第 \$\{sCex\.gittFirstPulseCycle\} 圈`\s*:\s*"待核对"/);
+  assert.match(tableSrc, /gittFirstPulseCycle\s*!=\s*null\s*\?\s*tt\.gittFirstPulse\(sCex\.gittFirstPulseCycle\)\s*:\s*tt\.pendingCheck/);
+  assert.match(zhSrc, /gittFirstPulse:\s*\(n:\s*number\)\s*=>\s*`首脉冲第 \$\{n\} 圈`/);
+  assert.match(zhSrc, /pendingCheck:\s*"待核对"/);
 });

@@ -98,6 +98,32 @@ const demo: DemoFile[] = [
   { id: 20, key: "循环/子批次A/A09_混合直属.cex", kind: "cex", change: "new", changeKind: "new", introduced: 1, size: 302000, mtimeNs: nsDaysAgo(1.2), firstSeenAt: isoDaysAgo(1.2), startTime: localDateTimeDaysAgo(2), digest: "demo-cex-a09-mixed", cacheHint: "disk", programType: "cycling", terminalStatus: "completed", channel: "015", plannedRateC: 0.5, plannedRateLabel: "0.5C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
   { id: 21, key: "循环/子批次A/复测/A10_三级子目录.cex", kind: "cex", change: "new", changeKind: "new", introduced: 1, size: 298000, mtimeNs: nsDaysAgo(0.8), firstSeenAt: isoDaysAgo(0.8), startTime: localDateTimeDaysAgo(1), digest: "demo-cex-a10-nested", cacheHint: "memory", programType: "cycling", terminalStatus: "completed", channel: "016", plannedRateC: 1.0, plannedRateLabel: "1C", voltageWindow: "2.7–4.3V", healthFlag: "ok", healthReasons: [] },
 ];
+// mockHub EC_CATALOG 的 Hub 演示文件镜像：只参与未读/已读对账，不改变 demo 的目录与总览列表计数。
+interface MockHubCatalogWatchFile {
+  id: number;
+  key: string;
+  digest: string;
+  kind: OverviewKind;
+  changeKind: OverviewChangeKind;
+  introduced: number;
+}
+const MOCK_HUB_CATALOG_WATCH_FILES: MockHubCatalogWatchFile[] = [
+  { id: 101, key: "AlMg-10/AM10-10_0.5C_006_1.cex", digest: "hub-demo-am10-05c-1", kind: "cex", changeKind: "updated", introduced: 1 },
+  { id: 102, key: "AlMg-10/AM10-10_GITT_004_2.cex", digest: "hub-demo-am10-gitt-1", kind: "cex", changeKind: "new", introduced: 1 },
+  { id: 103, key: "Nb-1.20Li/Nb-1-250-770_1C_006_3.cex", digest: "hub-demo-nb1-cyc-1", kind: "cex", changeKind: "seen", introduced: 1 },
+  { id: 104, key: "Nb-1.20Li/垃圾性能_Nb-1-250-770_1C_006_3.cex.cex", digest: "hub-demo-nb1-snap-old", kind: "cex", changeKind: "seen", introduced: 1 },
+  { id: 105, key: "Nb-1.20Li/Nb-1-250-770_倍率_008_1.cex", digest: "hub-demo-nb1-rate-1", kind: "cex", changeKind: "updated", introduced: 1 },
+  { id: 106, key: "Nb-1.20Li/Nb-1.10Li循环0.5C_033_2.cex", digest: "hub-demo-conflict-110", kind: "cex", changeKind: "new", introduced: 1 },
+  { id: 107, key: "Nb-1.20Li/过冲_Nb-1.20Li_033_5.cex", digest: "hub-demo-nodischarge", kind: "cex", changeKind: "new", introduced: 1 },
+  { id: 108, key: "Nb-1.20Li/没容量_Nb-1-250-770_033_6.cex", digest: "hub-demo-deadcell", kind: "cex", changeKind: "seen", introduced: 1 },
+  { id: 109, key: "AlMg-10/AM10-10_纯活化_002_1.cex", digest: "hub-demo-activation", kind: "cex", changeKind: "new", introduced: 1 },
+  { id: 110, key: "伏安/CV_Nb1_0.1mVs.txt", digest: "hub-demo-cv-1", kind: "CV", changeKind: "new", introduced: 1 },
+  { id: 111, key: "阻抗/EIS_AM10_循环前.txt", digest: "hub-demo-eis-1", kind: "EIS", changeKind: "seen", introduced: 1 },
+];
+const MOCK_DEFAULT_HUB_EC_LINKS: { digest: string }[] = [
+  { digest: "hub-demo-am10-05c-1" },
+  { digest: "hub-demo-offline-snapshot" },
+];
 const branches: string[] = ["循环", "循环/子批次A", "循环/子批次A/复测", "循环/空目录", "伏安", "阻抗"];
 
 interface MockCopyRecord {
@@ -999,9 +1025,13 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
         const seen = new Set(active.seen);
         const before = seen.size;
         for (const item of payload.items) {
-          const file = demo.find(f => f.id === item.fileId);
+          const digest = String(item.digest ?? "").toLowerCase();
+          const file = demo.find(f => f.id === item.fileId)
+            ?? MOCK_HUB_CATALOG_WATCH_FILES.find(f =>
+              (Number(item.fileId) === f.id && (!digest || digest === f.digest.toLowerCase()))
+              || (digest && digest === f.digest.toLowerCase()));
           if (file && file.introduced <= version && version <= active.root.version && file.changeKind !== "seen"
-            && (!item.digest || item.digest === file.digest)) seen.add(file.key);
+            && (!digest || digest === file.digest.toLowerCase())) seen.add(file.key);
         }
         const updated = seen.size - before;
         active.seen = [...seen];
@@ -1125,7 +1155,7 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
       const normMulti = hasMulti ? normalizeMultiScope(rawScopeKeys, rawDirectKeys) : undefined;
       const cursor = Number(payload.cursor ?? 0);
       const limit = Math.min(500, Math.max(1, Number(payload.limit ?? 200)));
-      const scoped = demo.filter((file) => {
+      const matchesScope = (file: { key: string; introduced: number }) => {
         if (file.introduced > Math.max(1, active!.root.version)) return false;
         const folderPath = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
         return matchesScopeFilter(folderPath, {
@@ -1133,28 +1163,51 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
           scopeKeys: normMulti?.scopeKeys,
           directKeys: normMulti?.directKeys,
         });
-      });
-      const unread = scoped.filter(f => f.changeKind !== "seen" && !active!.seen.includes(f.key));
+      };
+      const scoped = demo.filter(matchesScope);
+      // 与 mockHub 的 EC_CATALOG 演示文件共享同一未读宇宙，避免总览待归类数与收件箱「仅看新加入」口径分叉。
+      const unread = [...demo, ...MOCK_HUB_CATALOG_WATCH_FILES]
+        .filter(matchesScope)
+        .filter(f => f.changeKind !== "seen" && !active!.seen.includes(f.key));
       const annotations = loadMockRep().annotationsByDigest;
       const ignored = new Set<string>();
       try {
         const hub = JSON.parse(localStorage.getItem("xrd-mock-hub-v1") || "{}");
         for (const entry of hub.ignores ?? []) ignored.add(entry.itemKey);
       } catch { /* no saved inbox */ }
+      const linkedDigests = new Set<string>();
+      try {
+        const raw = localStorage.getItem("xrd-mock-hub-v1");
+        const hub = raw ? JSON.parse(raw) : null;
+        const links = Array.isArray(hub?.ecLinks) ? hub.ecLinks : MOCK_DEFAULT_HUB_EC_LINKS;
+        for (const link of links) {
+          if (link?.digest) linkedDigests.add(String(link.digest).toLowerCase());
+        }
+      } catch {
+        for (const link of MOCK_DEFAULT_HUB_EC_LINKS) linkedDigests.add(link.digest.toLowerCase());
+      }
       const unreadCounts = {
         total: unread.length,
         newCount: unread.filter(f => f.changeKind === "new").length,
         updatedCount: unread.filter(f => f.changeKind === "updated").length,
         excludedOrIgnoredCount: unread.filter(f => annotations[f.digest]?.excluded || ignored.has(`ec:${f.digest}`)).length,
       };
+      // 与引擎 overview.py `_unread_counts` 同口径：已剔除不计入已归档变化；已忽略/已剔除的未链接项不算未归类新数据。
+      const isExcluded = (f: typeof unread[number]) => Boolean(annotations[f.digest]?.excluded);
+      const isIgnoredUnlinked = (f: typeof unread[number]) => ignored.has(`ec:${f.digest}`) && !linkedDigests.has(f.digest.toLowerCase());
+      const pendingNewCount = unread.filter(f => f.changeKind === "new" && !linkedDigests.has(f.digest.toLowerCase()) && !isExcluded(f) && !isIgnoredUnlinked(f)).length;
+      const linkedNewCount = unread.filter(f => f.changeKind === "new" && linkedDigests.has(f.digest.toLowerCase()) && !isExcluded(f)).length;
+      const linkedUpdatedCount = unread.filter(f => f.changeKind === "updated" && linkedDigests.has(f.digest.toLowerCase()) && !isExcluded(f)).length;
       const seenRevision = active.root.seenRevision;
       if (cmd === "ec.watch_unread_summary") return ok({ rootId: active.root.id, version: active.root.version,
-        seenRevision, ...unreadCounts, activeCount: unread.length - unreadCounts.excludedOrIgnoredCount });
+        seenRevision, ...unreadCounts, pendingNewCount, linkedNewCount, linkedUpdatedCount,
+        activeCount: unread.length - unreadCounts.excludedOrIgnoredCount });
       const matched = !payload.changeFilter ? scoped : unread.filter(f =>
         payload.changeFilter === "new_or_updated" || payload.changeFilter === f.changeKind);
       const slice = matched.slice(cursor, cursor + limit);
       const items = slice.map((file) => {
         const folderPath = file.key.includes("/") ? file.key.slice(0, file.key.lastIndexOf("/")) : "";
+        const demoFile = "mtimeNs" in file ? (file as (typeof demo)[number]) : null;
         return {
           fileId: file.id,
           path: `${active!.root.path}\\${file.key.replace(/\//g, "\\")}`,
@@ -1163,12 +1216,12 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
           fileName: file.key.split("/").pop() ?? file.key,
           kind: file.kind,
           digest: file.digest,
-          size: file.size,
-          mtimeNs: file.mtimeNs,
+          size: demoFile ? demoFile.size : 256000,
+          mtimeNs: demoFile ? demoFile.mtimeNs : nsDaysAgo(2),
           changeKind: active?.seen.includes(file.key) ? "seen" as const : file.changeKind,
           seenRevision: active!.seen.includes(file.key) || file.changeKind === "seen" ? active!.root.seenRevision : null,
-          firstSeenAt: file.firstSeenAt,
-          cacheHint: file.cacheHint,
+          firstSeenAt: demoFile ? demoFile.firstSeenAt : isoDaysAgo(4),
+          cacheHint: demoFile ? demoFile.cacheHint : "memory",
         };
       });
       return ok({
@@ -1235,6 +1288,64 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
         }
         const found = demo.find((file) => file.id === id);
         if (!found) {
+          const catFile = MOCK_HUB_CATALOG_WATCH_FILES.find((file) => file.id === id);
+          if (catFile) {
+            const folderPath = catFile.key.includes("/") ? catFile.key.slice(0, catFile.key.lastIndexOf("/")) : "";
+            const fileName = catFile.key.split("/").pop() ?? catFile.key;
+            const isSeen = active!.seen.includes(catFile.key) || catFile.changeKind === "seen";
+            const baseItem = {
+              fileId: catFile.id,
+              path: `${active!.root.path}\\${catFile.key.replace(/\//g, "\\")}`,
+              relativePath: catFile.key,
+              folderPath,
+              fileName,
+              kind: catFile.kind,
+              digest: catFile.digest,
+              size: 256000,
+              mtimeNs: nsDaysAgo(2),
+              changeKind: isSeen ? "seen" as const : catFile.changeKind,
+              firstSeenAt: isoDaysAgo(4),
+              cacheSource: "memory" as const,
+              cached: true,
+              status: "ok" as const,
+              stale: false,
+            };
+            if (catFile.kind === "CV") {
+              return { ...baseItem, summary: { scanRateVs: 0.0001, measuredSegments: 4, potentialMinV: 2.7, potentialMaxV: 4.3, maxCurrentMa: 0.62, minCurrentMa: -0.58 } } as unknown as OverviewBatchItem;
+            }
+            if (catFile.kind === "EIS") {
+              return { ...baseItem, summary: { freqMinHz: 0.01, freqMaxHz: 100000, highFreqZRealOhm: 3.1, lowFreqZMagOhm: 92, maxNegZImagOhm: 44, fitAmbiguous: false, fitRsOhm: 3.0 } } as unknown as OverviewBatchItem;
+            }
+            return {
+              ...baseItem,
+              terminalStatus: "completed",
+              hasNoDischarge: catFile.id === 107,
+              summary: {
+                programType: catFile.id === 102 ? "gitt" : catFile.id === 105 ? "rate_test" : catFile.id === 109 ? "standalone_activation" : "cycling",
+                programTypeLabel: catFile.id === 102 ? "GITT" : catFile.id === 105 ? "倍率测试" : catFile.id === 109 ? "纯活化" : "常规循环",
+                totalCycles: catFile.id === 107 ? 1 : 45,
+                baseCycle: 4,
+                endCycle: catFile.id === 107 ? 1 : 45,
+                cutoffReached: false,
+                massMg: 1.4,
+                plannedRateC: 0.5,
+                plannedRateLabel: "0.5C",
+                voltageWindow: "2.7–4.3V",
+                measuredVoltageWindow: "2.70–4.30V",
+                firstSqDischarge: catFile.id === 107 ? 0 : 180.5,
+                baseSqDischarge: catFile.id === 107 ? 0 : 180.5,
+                endSqDischarge: catFile.id === 107 ? 0 : 168.2,
+                ice: catFile.id === 107 ? 0 : 87.4,
+                retention: catFile.id === 107 ? null : 93.2,
+                meanEfficiency: 99.5,
+                lastCycleMayBeRunning: false,
+                startTime: "2026-11-18 09:00:00",
+                channel: "004",
+                rateStages: [],
+                activationCount: catFile.id === 109 ? 3 : 0,
+              },
+            } as unknown as OverviewBatchItem;
+          }
           return { fileId: id, status: "error", stale: true, error: "文件已不在当前目录快照中，请重新扫描" } satisfies OverviewBatchItem;
         }
         return { ...buildMockOverviewItem(found, active!.root.path, opts),
