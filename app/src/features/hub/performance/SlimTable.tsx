@@ -440,7 +440,7 @@ export function SlimTable(props: SlimTableProps) {
                                 {tt.repBadge}
                               </span>
                             )}
-                            {m.status === "valid" && (
+                            {m.status === "valid" && m.healthFlag !== "dead" && (
                               <button
                                 type="button"
                                 className="hub-action h-5 px-1.5 text-[11px] text-[var(--accent)]"

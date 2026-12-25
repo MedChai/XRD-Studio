@@ -166,12 +166,13 @@ export const overviewItem17Copy = {
   layoutChartFirst: "图表优先",
 
   // Item 19：统计表语义与零分组指引
-  starPriorityTip: "标为优先候选代表（优先于自动推荐）",
+  starPriorityTip: "标为优先候选代表",
   starPriorityActiveTip: "已标为优先候选代表（点击取消）",
-  repSourceAuto: "自动",
+  repManualGroupClickTip: "手动指定代表样（点击标为优先候选）",
+  repSourceAuto: "未指定",
   repSourceManual: "指定",
   repSourcePriority: "优先候选",
-  repRestoreAuto: "恢复自动",
+  repRestoreAuto: "取消代表",
   repSet: "设代表",
   excludeStatsOnlyTip: "从统计剔除（仅不参与均值±标准差，区别于在收件箱忽略）",
   restoreStatsOnlyTip: "恢复参与本表均值±标准差统计",

@@ -107,8 +107,8 @@ function GroupActionMenu({ bucket }: { bucket: ReplicateBucket }) {
 
   async function clearRepOverride() {
     const res = await setGroupRep({ groupKey: bucket.groupKey, repDigest: null });
-    if (!res.ok) notify("error", res.error || "恢复自动失败");
-    else notify("success", "已恢复自动推荐代表电池");
+    if (!res.ok) notify("error", res.error || "取消代表失败");
+    else notify("success", "已取消代表标记");
   }
 
   async function saveGroupNote() {
@@ -532,7 +532,7 @@ export const ReplicateTable = memo(function ReplicateTable({
       repDigest: isCurrent ? null : m.digest,
     });
     if (!res.ok) notify("error", res.error || "设置代表电池失败");
-    else notify("success", isCurrent ? "已恢复自动推荐代表电池" : `已指定「${m.row.fileName}」为代表电池`);
+    else notify("success", isCurrent ? "已取消代表标记" : `已指定「${m.row.fileName}」为代表电池`);
   }
 
   async function handleIgnoreUnlinked() {
@@ -1073,11 +1073,11 @@ export const ReplicateTable = memo(function ReplicateTable({
                             <CellMetaPopover row={m.row} member={m} align="start" />
                           </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-2 pl-4 text-[10px] text-[var(--text-tertiary)]">
-                            {m.isCanonical && m.status === "valid" && !m.unreachedCutoff && (
+                            {m.isCanonical && m.status === "valid" && !m.unreachedCutoff && m.healthFlag !== "dead" && (
                               <button
                                 type="button"
                                 onClick={(e) => { e.stopPropagation(); void quickSetGroupRep(bucket, m); }}
-                                title={isManualThis ? `当前为手动指定（${bucket.repReason}），点击恢复自动推荐` : "将此电池指定为本组代表电池"}
+                                title={isManualThis ? `当前为手动指定（${bucket.repReason}），点击取消代表标记` : "将此电池指定为本组代表电池"}
                                 className="font-medium text-[var(--accent)] hover:underline"
                               >
                                 {isManualThis ? copy.repRestoreAuto : copy.repSet}

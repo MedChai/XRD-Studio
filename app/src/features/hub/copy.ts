@@ -39,7 +39,18 @@ export const HUB_COLOR_PALETTE = [
   "#a2845e",
 ] as const;
 
-export function roleFromSummary(programType?: string, kind?: string): Exclude<HubEcRole, "auto"> {
+export type HubEcGroup = Exclude<HubEcRole, "auto">;
+export const EC_GROUP_ORDER: readonly HubEcGroup[] = [
+  "cycling",
+  "rate_test",
+  "gitt",
+  "activation",
+  "cv",
+  "eis",
+  "other",
+];
+
+export function roleFromSummary(programType?: string, kind?: string): HubEcGroup {
   if (kind === "CV") return "cv";
   if (kind === "EIS") return "eis";
   if (programType === "cycling") return "cycling";
@@ -49,6 +60,6 @@ export function roleFromSummary(programType?: string, kind?: string): Exclude<Hu
   return "other";
 }
 
-export function effectiveEcRole(role: HubEcRole, programType?: string, kind?: string): Exclude<HubEcRole, "auto"> {
+export function effectiveEcRole(role: HubEcRole, programType?: string, kind?: string): HubEcGroup {
   return role === "auto" ? roleFromSummary(programType, kind) : role;
 }

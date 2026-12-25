@@ -35,8 +35,13 @@ export interface HubEcSummarySnapshot {
   clockSuspicious?: boolean;
   massMg?: number | null;
   totalCycles?: number | null;
+  firstSqCharge?: number | null;
   firstSqDischarge?: number | null;
+  baseCycle?: number | null;
+  baseSqDischarge?: number | null;
+  endCycle?: number | null;
   endSqDischarge?: number | null;
+  activationCount?: number | null;
   ice?: number | null;
   retention?: number | null;
   terminalStatus?: string;

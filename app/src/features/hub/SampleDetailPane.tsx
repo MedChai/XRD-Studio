@@ -1,309 +1,97 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
-  ChevronDown,
-  ChevronRight,
   CloudOff,
-  MoreHorizontal,
+  FolderInput,
+  Info,
   Pencil,
-  Pin,
+  Plus,
   RotateCcw,
-  Star,
   Trash2,
-  Unlink,
 } from "lucide-react";
-import { Button } from "../../components/controls";
+import { CapsuleButton, CapsuleIsland } from "../../components/CapsuleIsland";
 import { t as i18n } from "../../i18n";
 import { ecOverviewList } from "../../services/engine";
 import { useUiStore } from "../../stores";
-import type { HubEcLink, HubEcRole, HubSample, HubXrdLink, HubXrdRole } from "../../types/hub";
+import type { HubEcLink, HubEcRole, HubSample, HubXrdLink } from "../../types/hub";
 import { useEcFolderWatchStore } from "../echem/folderWatch";
 import { jumpToEcFile, jumpToXrdDataset } from "../echem/open";
 import { ExclusionBinDialog } from "../echem/overview/ExclusionBinDialog";
-import type { OverviewRow } from "../echem/overview/model";
+import { resolveCellHealth, type OverviewRow } from "../echem/overview/model";
 import {
   buildCustomOverviewTarget,
   encodeScopeKey,
   resolveTargetRequestScope,
 } from "../echem/overview/scopeTree";
 import { useOverviewStore } from "../echem/overview/store";
-import { effectiveEcRole, HUB_COPY, hubText as t } from "./copy";
-import { CopyPath } from "./inbox/ClusterDetailDrawer";
+import { ArchiveRecordCard, XrdArchiveCard } from "./ArchiveRecordCard";
+import { effectiveEcRole, HUB_COPY, type HubEcGroup } from "./copy";
 import { useArchiveUndo } from "./inbox/archiveUndo";
-import { ArchivePerformanceStrip } from "./performance/ArchivePerformanceStrip";
-import { buildSamplePerformance, linkChangeKind, type LinkChangeKind, type PerformanceCard } from "./performance/buildSamplePerformance";
+import {
+  ArchiveDualScatter,
+  buildArchiveScatterPoints,
+} from "./performance/ArchiveDualScatter";
+import {
+  buildSamplePerformance,
+  linkChangeKind,
+  type LinkChangeKind,
+} from "./performance/buildSamplePerformance";
 import { openHubOverview } from "./performance/openHubOverview";
 import { FirstSampleActions, SampleEditorDialog } from "./SchemeSidebar";
 import { useHubStore } from "./store";
 
 const p = i18n.archivePerformance;
-type Link = HubXrdLink | HubEcLink;
-type GroupKey = "xrd" | Exclude<HubEcRole, "auto">;
-const groups: GroupKey[] = ["xrd", "cycling", "rate_test", "gitt", "activation", "cv", "eis", "other"];
 
-function buildCompactSnapshot(link: HubEcLink): string {
-  return [
-    link.summary?.channel && t.channel(link.summary.channel),
-    link.summary?.plannedRateLabel,
-    link.summary?.voltageWindow,
-    link.summary?.totalCycles != null && HUB_COPY.inbox.cluster.cycles(link.summary.totalCycles),
-    link.summary?.freqRangeHz,
-  ].filter(Boolean).join(" · ");
+export type ArchiveTabKey = "cycling" | "rate_test" | "gitt" | "activation" | "cv" | "eis" | "xrd" | "other";
+
+export const ARCHIVE_CORE_TABS: readonly Exclude<ArchiveTabKey, "other">[] = [
+  "cycling",
+  "rate_test",
+  "gitt",
+  "activation",
+  "cv",
+  "eis",
+  "xrd",
+];
+
+export function resolveDefaultArchiveTab(counts: Partial<Record<ArchiveTabKey, number>>): ArchiveTabKey {
+  if ((counts.cycling ?? 0) > 0) return "cycling";
+  for (const key of ARCHIVE_CORE_TABS) {
+    if ((counts[key] ?? 0) > 0) return key;
+  }
+  if ((counts.other ?? 0) > 0) return "other";
+  return "cycling";
 }
 
-function RecordRow({
-  link,
-  sample,
-  changeKind,
-  progress = "",
-  inlineMetrics,
-  isOffline = false,
-  isExcluded = false,
-  metricsLoading = false,
-  isRep = false,
-  isManualRep = false,
-  currentManualRepName = "",
-  canSetRep = false,
-  onSetRep,
-  onClearRep,
-  onExclude,
-}: {
-  link: Link;
-  sample: HubSample;
-  changeKind?: LinkChangeKind;
-  progress?: string;
-  inlineMetrics?: string[];
-  isOffline?: boolean;
-  isExcluded?: boolean;
-  metricsLoading?: boolean;
-  isRep?: boolean;
-  isManualRep?: boolean;
-  currentManualRepName?: string;
-  canSetRep?: boolean;
-  onSetRep?: (link: HubEcLink) => void;
-  onClearRep?: (link: HubEcLink) => void;
-  onExclude?: (link: HubEcLink) => void;
-}) {
-  const { updateXrdLink, updateEcLink } = useHubStore.getState();
-  const { unlink } = useArchiveUndo();
-  const [menuOpen, setMenuOpen] = useState(false);
-  const origin = { sampleId: sample.id, sampleName: sample.name };
-  const xrd = "datasetId" in link;
-  const title = xrd ? link.datasetName : link.lastFileName;
-  const path = xrd
-    ? [link.legacyProjectName, link.legacySampleName, link.legacyBatchName, link.originalFilename].filter(Boolean).join(" / ")
-    : link.currentPath || link.currentRelPath || link.lastRelPath || link.lastFileName;
-  const xrdDetails = xrd
-    ? [link.legacyBatchName, link.pointCount && HUB_COPY.xrd.points(link.pointCount), link.importedAt?.slice(0, 10)]
-      .filter(Boolean)
-      .join(" · ")
-    : "";
-  const ecSnapshot = xrd ? "" : buildCompactSnapshot(link);
-  const kind = xrd ? HUB_COPY.xrd : HUB_COPY.ec;
-  const hasLiveMetrics = !xrd && Boolean(inlineMetrics && inlineMetrics.length > 0);
-  const openRecord = () => {
-    if (xrd) {
-      jumpToXrdDataset(link.datasetId, origin);
-    } else {
-      void jumpToEcFile({
-        ...origin,
-        path: link.currentPath,
-        kind: link.kind,
-        role: effectiveEcRole(link.role, link.summary?.programType, link.kind),
-      });
-    }
-  };
-  const showArchivedTag = !xrd && (isOffline || (!hasLiveMetrics && !metricsLoading && Boolean(ecSnapshot)));
-  const rowChangeKind: LinkChangeKind | undefined = xrd
-    ? undefined
-    : changeKind ?? linkChangeKind(link);
-  const metricSegments = (inlineMetrics ?? []).filter(
-    (seg) => seg !== p.newlyAdded && seg !== p.updated && seg !== progress,
-  );
-
+/** B2 严格代表电池守卫：仅常规循环、非死电池、meta 与行摘要已就绪且属于有效候选电池时才允许设代表。 */
+export function canMarkArchiveRepresentative(input: {
+  activeTab: ArchiveTabKey;
+  isDead: boolean;
+  fid: number | null;
+  metaReady: boolean;
+  rowsFailed: boolean;
+  validCyclingFileIds: ReadonlySet<number>;
+}): boolean {
   return (
-    <div
-      className="hub-line hub-archive-row"
-      data-archive-record-row={!xrd ? (link.currentFileId ?? link.digest) : `xrd:${link.id}`}
-      data-archive-change-kind={rowChangeKind && rowChangeKind !== "seen" ? rowChangeKind : undefined}
-    >
-      <button
-        type="button"
-        className="hub-action"
-        aria-pressed={link.isPrimary}
-        title={p.pin}
-        aria-label={p.pin}
-        onClick={() =>
-          void (xrd
-            ? updateXrdLink({ id: link.id, isPrimary: !link.isPrimary })
-            : updateEcLink({ digest: link.digest, isPrimary: !link.isPrimary }))
-        }
-      >
-        <Pin size={13} fill={link.isPrimary ? "currentColor" : "none"} className={link.isPrimary ? "text-[var(--accent)]" : undefined} />
-      </button>
-
-      <button
-        type="button"
-        className="hub-line min-w-0 flex-1 text-left hover:text-[var(--accent)]"
-        title={`${title}\n${path}\n${hasLiveMetrics ? inlineMetrics!.join(" · ") : (xrd ? xrdDetails : ecSnapshot)}`}
-        onClick={openRecord}
-      >
-        <span className="min-w-[80px] flex-1 truncate">{title}</span>
-        {!xrd && isRep && (
-          <span className="hub-inline-chip hub-inline-chip-accent shrink-0" title={isManualRep ? p.manual : p.representative}>
-            <Star size={9} className="mr-0.5" fill="currentColor" />
-            {p.representative}
-          </span>
-        )}
-        {!xrd && rowChangeKind === "new" && (
-          <span className="hub-inline-chip hub-inline-chip-new shrink-0" data-archive-new-chip="true">
-            {p.newlyAdded}
-          </span>
-        )}
-        {!xrd && rowChangeKind === "updated" && (
-          <span className="hub-inline-chip hub-inline-chip-updated shrink-0" data-archive-updated-chip="true">
-            {p.updated}{progress ? ` · ${progress}` : ""}
-          </span>
-        )}
-        {!xrd && !link.online && (
-          <span title={HUB_COPY.ec.offline} className="shrink-0">
-            <CloudOff className="hub-warn" size={14} />
-          </span>
-        )}
-        {!xrd && link.summary?.healthFlag && link.summary.healthFlag !== "ok" && (
-          <small className="hub-warn shrink-0 whitespace-nowrap">{HUB_COPY.ec.health[link.summary.healthFlag]}</small>
-        )}
-        {xrd && xrdDetails && (
-          <span className="hub-muted max-w-[44%] truncate text-[11px]">{xrdDetails}</span>
-        )}
-        {!xrd && metricSegments.length > 0 && (
-          <span className="hub-inline-metrics" data-archive-inline-metrics="true">
-            {metricSegments.map((seg, idx) => (
-              <span
-                key={`${seg}-${idx}`}
-                className={
-                  seg === p.verify || seg === p.missing || seg === p.noDischarge
-                    ? "hub-inline-chip hub-inline-chip-warn"
-                    : "hub-inline-metric"
-                }
-              >
-                {idx > 0 && "· "}
-                {seg}
-              </span>
-            ))}
-          </span>
-        )}
-        {!xrd && !hasLiveMetrics && ecSnapshot && (
-          <span className="hub-inline-metrics">
-            {showArchivedTag && (
-              <span className="hub-inline-chip" data-archive-snapshot-tag="true">{p.archived}</span>
-            )}
-            <span className="hub-inline-metric hub-muted">{ecSnapshot}</span>
-          </span>
-        )}
-        {!xrd && !hasLiveMetrics && metricsLoading && !ecSnapshot && (
-          <span className="hub-inline-chip">{p.pending}</span>
-        )}
-      </button>
-
-      {!xrd && link.online && (
-        <button
-          type="button"
-          className="hub-action text-[11px] text-[var(--accent)]"
-          title={p.curve}
-          onClick={openRecord}
-        >
-          {p.curve}
-        </button>
-      )}
-
-      <CopyPath path={path} />
-
-      <select
-        className="hub-select"
-        aria-label={title}
-        value={link.role}
-        onChange={(e) =>
-          void (xrd
-            ? updateXrdLink({ id: link.id, role: e.target.value as HubXrdRole })
-            : updateEcLink({ digest: link.digest, role: e.target.value as HubEcRole }))
-        }
-      >
-        {Object.entries(kind.roles).map(([value, label]) => (
-          <option key={value} value={value}>{label}</option>
-        ))}
-      </select>
-
-      {!xrd ? (
-        <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
-          <Popover.Trigger asChild>
-            <button type="button" className="hub-action" aria-label={p.moreActions} title={p.moreActions}>
-              <MoreHorizontal size={13} />
-            </button>
-          </Popover.Trigger>
-          <Popover.Portal>
-            <Popover.Content align="end" sideOffset={4} className="hub-popup flex min-w-[180px] flex-col items-stretch gap-0.5 p-1.5">
-              {canSetRep && !isManualRep && onSetRep && (
-                <button
-                  type="button"
-                  className="hub-action justify-start"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    if (currentManualRepName && !window.confirm(p.replace(currentManualRepName))) return;
-                    onSetRep(link);
-                  }}
-                >
-                  <Star size={12} />
-                  {p.manual}
-                </button>
-              )}
-              {isManualRep && onClearRep && (
-                <button
-                  type="button"
-                  className="hub-action justify-start"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onClearRep(link);
-                  }}
-                >
-                  <RotateCcw size={12} />
-                  {p.auto}
-                </button>
-              )}
-              {!isExcluded && onExclude && (
-                <button
-                  type="button"
-                  className="hub-action justify-start text-[var(--danger)]"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onExclude(link);
-                  }}
-                >
-                  <Trash2 size={12} />
-                  {p.exclude}
-                </button>
-              )}
-              <button
-                type="button"
-                className="hub-action justify-start"
-                onClick={() => {
-                  setMenuOpen(false);
-                  void unlink(link);
-                }}
-              >
-                <Unlink size={12} />
-                {kind.unlink}
-              </button>
-            </Popover.Content>
-          </Popover.Portal>
-        </Popover.Root>
-      ) : (
-        <button type="button" className="hub-action" title={kind.unlink} onClick={() => void unlink(link)}>
-          <Unlink size={13} />
-        </button>
-      )}
-    </div>
+    input.activeTab === "cycling"
+    && !input.isDead
+    && input.fid != null
+    && input.metaReady
+    && !input.rowsFailed
+    && input.validCyclingFileIds.has(input.fid)
   );
+}
+
+function tabLabel(key: ArchiveTabKey): string {
+  if (key === "xrd") return "XRD";
+  return HUB_COPY.ec.groups[key];
+}
+
+function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    return navigator.clipboard.writeText(text).then(() => true, () => false);
+  }
+  return Promise.resolve(false);
 }
 
 export function SampleDetailPane() {
@@ -331,6 +119,8 @@ function Archive({ sample }: { sample: HubSample }) {
   const openInbox = useHubStore((s) => s.openInbox);
   const refreshUnreadSummary = useHubStore((s) => s.refreshUnreadSummary);
   const markFilesSeen = useHubStore((s) => s.markFilesSeen);
+  const updateEcLink = useHubStore((s) => s.updateEcLink);
+  const updateXrdLink = useHubStore((s) => s.updateXrdLink);
   const watchRoot = useEcFolderWatchStore((s) => s.root);
 
   const replicateMeta = useOverviewStore((s) => s.replicateMeta);
@@ -346,15 +136,17 @@ function Archive({ sample }: { sample: HubSample }) {
   const setGroupRep = useOverviewStore((s) => s.setGroupRep);
   const annotationRevision = useOverviewStore((s) => s.annotationRevision);
   const showToast = useUiStore((s) => s.showToast);
+  const { unlink } = useArchiveUndo();
+
+  const paneRef = useRef<HTMLDivElement>(null);
 
   const effectiveRootId = rootId ?? watchRoot?.id ?? null;
-  const effectiveRootName = watchRoot?.path ? (watchRoot.path.split(/[\\/]/).pop() || watchRoot.path) : "整个总文件夹";
+  const effectiveRootName = watchRoot?.path ? (watchRoot.path.split(/[\\/]/).pop() || watchRoot.path) : p.wholeFolder;
   const effectiveVersion = watchRoot && watchRoot.id === effectiveRootId ? watchRoot.version : (unreadSummary?.version ?? 1);
   const effectiveSeenRevision = watchRoot && watchRoot.id === effectiveRootId
     ? Math.max(watchRoot.seenRevision, unreadSummary?.seenRevision ?? 0)
     : (unreadSummary?.seenRevision ?? 0);
-  // 档案页始终展示全部文件，不受共享文件夹范围影响；replicateMeta 按全根加载，
-  // 这样范围外文件的历史 digest 链也能正确识别剔除/代表状态（与性能总览的范围互不干扰）。
+
   const fullRootTarget = useMemo(() => {
     if (effectiveRootId == null) return null;
     return buildCustomOverviewTarget(
@@ -367,7 +159,6 @@ function Archive({ sample }: { sample: HubSample }) {
   const sampleEcLinks = useMemo(() => ec.filter((l) => l.sampleId === sample.id), [ec, sample.id]);
   const sampleXrdLinks = useMemo(() => xrd.filter((l) => l.sampleId === sample.id), [xrd, sample.id]);
 
-  // 确保 replicateMeta 对当前 rootId 全根就绪（不覆盖 overviewStore.target，也不触碰勾选）
   const scopeReqSignature = useMemo(() => {
     if (!fullRootTarget) return "";
     return JSON.stringify([
@@ -395,7 +186,6 @@ function Archive({ sample }: { sample: HubSample }) {
   const metaLoading = effectiveRootId != null && !metaReady && !metaFailed;
   const effectiveMeta = metaReady ? replicateMeta : null;
 
-  // 只为当前选中样品的在线范围内电化学文件按需补读最新摘要（绝不触发全目录 loadTarget）
   const [loadedRows, setLoadedRows] = useState<OverviewRow[]>([]);
   const [loadingRows, setLoadingRows] = useState(false);
   const [rowsFailed, setRowsFailed] = useState(false);
@@ -464,7 +254,6 @@ function Archive({ sample }: { sample: HubSample }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveRootId, effectiveVersion, effectiveSeenRevision, targetFileIdsKey, overviewOptions, retryTick, ensureSampleRowsLoaded]);
 
-  // 合并总览热行与按需补读结果（确保热数据即时呈现）
   const combinedRows = useMemo(() => {
     const byId = new Map<number, OverviewRow>();
     if (effectiveRootId != null && overviewTarget?.rootId === effectiveRootId && overviewSnapshotVersion === effectiveVersion) {
@@ -473,6 +262,11 @@ function Archive({ sample }: { sample: HubSample }) {
     for (const r of loadedRows) byId.set(r.fileId, r);
     return [...byId.values()];
   }, [effectiveRootId, overviewTarget?.rootId, overviewSnapshotVersion, effectiveVersion, overviewRows, loadedRows]);
+
+  const rowByFileId = useMemo(
+    () => new Map(combinedRows.map((r) => [r.fileId, r])),
+    [combinedRows],
+  );
 
   const perf = useMemo(
     () => buildSamplePerformance({
@@ -486,17 +280,17 @@ function Archive({ sample }: { sample: HubSample }) {
     [sampleEcLinks, combinedRows, effectiveMeta, hubContext, overviewOptions, annotationRevision],
   );
 
-  // 代表电池信息映射
+  // 仅保留手动代表（绝不出现自动代表）
   const repInfo = useMemo(() => {
-    const repFileIds = new Set<number>();
-    const manualRepDigests = new Set<string>();
+    const manualRepFileIds = new Set<number>();
     const validCyclingFileIds = new Set<number>();
     for (const cond of perf.conditions) {
       const g = cond.group;
-      if (g.rep) repFileIds.add(g.rep.row.fileId);
-      if (g.manualRepDigest) manualRepDigests.add(g.manualRepDigest);
+      if (g.rep && (g.repSource === "manual_group" || g.repSource === "manual_star")) {
+        manualRepFileIds.add(g.rep.row.fileId);
+      }
       for (const m of g.members) {
-        if (m.status === "valid" && !m.unreachedCutoff) {
+        if (m.status === "valid" && !m.unreachedCutoff && m.healthFlag !== "dead") {
           validCyclingFileIds.add(m.row.fileId);
         }
       }
@@ -504,23 +298,27 @@ function Archive({ sample }: { sample: HubSample }) {
     const groupKey = `hub:${sample.id}`;
     const pref = effectiveMeta?.groupPrefs?.[groupKey];
     const currentManualDigest = pref?.repDigest ?? null;
-    const currentManualLink = currentManualDigest
-      ? sampleEcLinks.find((l) =>
-        (l.currentDigest || l.digest) === currentManualDigest
-        || l.digest === currentManualDigest
-        || (l.currentFileId != null && effectiveMeta?.resolvedByFileId?.[l.currentFileId]?.historyDigests?.includes(currentManualDigest)))
-      : null;
+    if (currentManualDigest) {
+      for (const l of perf.normal) {
+        if (l.currentFileId == null) continue;
+        const fid = l.currentFileId;
+        const matched =
+          (l.currentDigest || l.digest) === currentManualDigest
+          || l.digest === currentManualDigest
+          || Boolean(effectiveMeta?.resolvedByFileId?.[fid]?.historyDigests?.includes(currentManualDigest));
+        if (matched && validCyclingFileIds.has(fid)) {
+          manualRepFileIds.add(fid);
+        }
+      }
+    }
     return {
-      repFileIds,
-      manualRepDigests,
+      manualRepFileIds,
       validCyclingFileIds,
       groupKey,
       currentManualDigest,
-      currentManualName: currentManualLink?.lastFileName ?? "",
     };
-  }, [perf.conditions, sample.id, effectiveMeta, sampleEcLinks]);
+  }, [perf.conditions, perf.normal, sample.id, effectiveMeta]);
 
-  // 剔除站状态（打开前若总览尚未加载全范围清单，先补齐轻量清单与标注确保不空）
   const [binOpen, setBinOpen] = useState(false);
   const [binRows, setBinRows] = useState<OverviewRow[]>([]);
   const [binLoading, setBinLoading] = useState(false);
@@ -610,12 +408,11 @@ function Archive({ sample }: { sample: HubSample }) {
     }
   }, [fullRootTarget, loadReplicateMeta, overviewTarget, overviewRows, combinedRows]);
 
-  // 撤销剔除条
   const [excludeUndo, setExcludeUndo] = useState<{ digest: string; fileName: string; relativePath: string } | null>(null);
 
   const handleExclude = useCallback(async (link: HubEcLink) => {
     if (effectiveRootId == null) {
-      showToast("error", "请先选择电化学监控文件夹");
+      showToast("error", p.needWatchFolder);
       return;
     }
     const digest = link.currentDigest || link.digest;
@@ -631,7 +428,7 @@ function Archive({ sample }: { sample: HubSample }) {
       effectiveRootId,
     );
     if (!res.ok) {
-      showToast("error", res.error || "移入剔除站失败");
+      showToast("error", res.error || p.excludeFailed);
       return;
     }
     setExcludeUndo({ digest, fileName: link.lastFileName, relativePath });
@@ -654,7 +451,7 @@ function Archive({ sample }: { sample: HubSample }) {
       effectiveRootId,
     );
     if (!res.ok) {
-      showToast("error", res.error || "撤销剔除失败");
+      showToast("error", res.error || p.undoExcludeFailed);
       return;
     }
     showToast("success", p.restoredToast(target.fileName));
@@ -662,59 +459,189 @@ function Archive({ sample }: { sample: HubSample }) {
     void refreshUnreadSummary();
   }, [excludeUndo, effectiveRootId, annotateCells, showToast, fullRootTarget, loadReplicateMeta, refreshUnreadSummary]);
 
-  const handleSetRep = useCallback(async (link: HubEcLink) => {
+  const handleToggleRep = useCallback(async (link: HubEcLink) => {
+    const fid = link.currentFileId;
+    const isCurrentlyRep = fid != null && repInfo.manualRepFileIds.has(fid);
+    if (
+      !metaReady
+      || metaFailed
+      || rowsFailed
+      || fid == null
+      || (!isCurrentlyRep && !repInfo.validCyclingFileIds.has(fid))
+    ) {
+      showToast("error", p.repUnavailable);
+      return;
+    }
     const digest = link.currentDigest || link.digest;
-    const res = await setGroupRep({ groupKey: repInfo.groupKey, repDigest: digest });
+    const res = await setGroupRep({
+      groupKey: repInfo.groupKey,
+      repDigest: isCurrentlyRep ? null : digest,
+    });
     if (!res.ok) {
-      showToast("error", res.error || "设置代表失败");
+      showToast("error", res.error || (isCurrentlyRep ? p.clearRepFailed : p.setRepFailed));
       return;
     }
-    showToast("success", p.repSet(link.lastFileName));
-    if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
-  }, [setGroupRep, repInfo.groupKey, showToast, fullRootTarget, loadReplicateMeta]);
-
-  const handleClearRep = useCallback(async () => {
-    const res = await setGroupRep({ groupKey: repInfo.groupKey, repDigest: null });
-    if (!res.ok) {
-      showToast("error", res.error || "恢复自动推荐失败");
-      return;
+    if (fullRootTarget) {
+      try {
+        await loadReplicateMeta(fullRootTarget);
+      } catch {
+        showToast("error", p.repRefreshFailed);
+        return;
+      }
+      const after = useOverviewStore.getState();
+      if (after.replicateMetaStatus === "error") {
+        showToast("error", after.replicateMetaError || p.repRefreshFailed);
+        return;
+      }
     }
-    showToast("success", p.repCleared);
-    if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
-  }, [setGroupRep, repInfo.groupKey, showToast, fullRootTarget, loadReplicateMeta]);
+    showToast("success", isCurrentlyRep ? p.repCleared : p.repSet(link.lastFileName));
+  }, [
+    repInfo.manualRepFileIds,
+    repInfo.validCyclingFileIds,
+    repInfo.groupKey,
+    metaReady,
+    metaFailed,
+    rowsFailed,
+    setGroupRep,
+    showToast,
+    fullRootTarget,
+    loadReplicateMeta,
+  ]);
 
   const scheme = schemes.find((sc) => sc.id === sample.schemeId);
   const [edit, setEdit] = useState(false);
-  const [long, setLong] = useState(false);
-  const [collapsed, setCollapsed] = useState<Partial<Record<GroupKey, boolean>>>({});
-  const [showAll, setShowAll] = useState<Partial<Record<GroupKey, boolean>>>({});
+  const [infoOpen, setInfoOpen] = useState(false);
   const [offlineOpen, setOfflineOpen] = useState(false);
   const [changeFilter, setChangeFilter] = useState<"all" | "updated" | "new">("all");
   const [markingSeen, setMarkingSeen] = useState(false);
-  const sectionsRef = useRef(new Map<string, HTMLElement>());
+  const [hoveredFileId, setHoveredFileId] = useState<number | null>(null);
+  const [focusedFileId, setFocusedFileId] = useState<number | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
 
-  // 正常范围内记录 + XRD 分段（例外记录单独折叠，绝不挤占正常记录前 4 行）
-  const normalSet = useMemo(() => new Set(perf.normal), [perf.normal]);
+  useEffect(() => () => {
+    if (focusTimerRef.current != null) window.clearTimeout(focusTimerRef.current);
+  }, []);
+
   const linkChange = useCallback((link: HubEcLink): LinkChangeKind => {
     const fid = link.currentFileId;
     const mapped = fid != null ? perf.changeKindByFileId.get(fid) : undefined;
     return mapped ?? perf.linkChangeKinds.get(link.digest) ?? linkChangeKind(link);
   }, [perf.changeKindByFileId, perf.linkChangeKinds]);
-  const list = useMemo(() => {
-    const map = new Map<GroupKey, Link[]>(groups.map((k) => [k, []]));
-    for (const l of sampleXrdLinks) map.get("xrd")!.push(l);
-    for (const l of sampleEcLinks) {
-      if (!normalSet.has(l)) continue;
-      if (changeFilter !== "all" && linkChange(l) !== changeFilter) continue;
-      map.get(effectiveEcRole(l.role, l.summary?.programType, l.kind))!.push(l);
+
+  // 按分类统计全部正常记录
+  const groupedRecords = useMemo(() => {
+    const byTab: Record<ArchiveTabKey, HubEcLink[]> = {
+      cycling: [],
+      rate_test: [],
+      gitt: [],
+      activation: [],
+      cv: [],
+      eis: [],
+      xrd: [],
+      other: [],
+    };
+    for (const l of perf.normal) {
+      const grp: HubEcGroup = effectiveEcRole(l.role, l.summary?.programType, l.kind);
+      byTab[grp].push(l);
     }
-    return groups.flatMap((key) => {
-      const items = map.get(key)!;
-      if (!items.length && key !== "xrd") return [];
-      items.sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || b.addedAt.localeCompare(a.addedAt));
-      return [{ key, items, label: key === "xrd" ? "XRD" : HUB_COPY.ec.groups[key] }];
-    });
-  }, [sampleXrdLinks, sampleEcLinks, normalSet, changeFilter, linkChange]);
+    return byTab;
+  }, [perf.normal]);
+
+  const tabCounts = useMemo<Record<ArchiveTabKey, number>>(() => ({
+    cycling: groupedRecords.cycling.length,
+    rate_test: groupedRecords.rate_test.length,
+    gitt: groupedRecords.gitt.length,
+    activation: groupedRecords.activation.length,
+    cv: groupedRecords.cv.length,
+    eis: groupedRecords.eis.length,
+    xrd: sampleXrdLinks.length,
+    other: groupedRecords.other.length,
+  }), [groupedRecords, sampleXrdLinks.length]);
+
+  const defaultTab = useMemo(() => resolveDefaultArchiveTab(tabCounts), [tabCounts]);
+  const [userPickedTab, setUserPickedTab] = useState<ArchiveTabKey | null>(null);
+  const activeTab: ArchiveTabKey = userPickedTab ?? defaultTab;
+
+  const visibleTabs = useMemo<ArchiveTabKey[]>(() => {
+    const tabs: ArchiveTabKey[] = [...ARCHIVE_CORE_TABS];
+    if (tabCounts.other > 0 || activeTab === "other") tabs.push("other");
+    return tabs;
+  }, [tabCounts.other, activeTab]);
+
+  // 散点图数据（全样品常规循环正常记录，不受 changeFilter 限制以便完整预览同批分布）
+  const scatterPoints = useMemo(() => {
+    return buildArchiveScatterPoints(
+      groupedRecords.cycling.map((link) => {
+        const fid = link.currentFileId;
+        const row = fid != null ? rowByFileId.get(fid) : undefined;
+        return {
+          link,
+          row,
+          isRep: fid != null && repInfo.manualRepFileIds.has(fid),
+          changeKind: linkChange(link),
+        };
+      }),
+    );
+  }, [groupedRecords.cycling, rowByFileId, repInfo.manualRepFileIds, linkChange]);
+
+  // 当前激活分类的卡片（健康评估 + 排序：置顶 > 手动代表 > 正常 > 死电池沉底）
+  const activeEcCards = useMemo(() => {
+    if (activeTab === "xrd") return [];
+    const source = groupedRecords[activeTab];
+    const filtered = changeFilter === "all"
+      ? source
+      : source.filter((l) => linkChange(l) === changeFilter);
+
+    return filtered
+      .map((link) => {
+        const fid = link.currentFileId;
+        const row = fid != null ? rowByFileId.get(fid) : undefined;
+        const health = row && row.state === "ok"
+          ? resolveCellHealth(row)
+          : {
+              flag: link.summary?.healthFlag ?? (link.summary?.terminalStatus === "no_discharge" ? "no_discharge" : "ok"),
+              reasons: Array.isArray(link.summary?.healthReasons) ? link.summary.healthReasons : [],
+            };
+        const isNoDischarge = Boolean(row?.hasNoDischarge) || health.flag === "no_discharge" || link.summary?.terminalStatus === "no_discharge";
+        const isDead = isNoDischarge || health.flag === "dead";
+        const isRep = fid != null && repInfo.manualRepFileIds.has(fid) && !isDead;
+        const canSetRep = canMarkArchiveRepresentative({
+          activeTab,
+          isDead,
+          fid,
+          metaReady,
+          rowsFailed,
+          validCyclingFileIds: repInfo.validCyclingFileIds,
+        });
+        return {
+          link,
+          row,
+          fid,
+          changeKind: linkChange(link),
+          isDead,
+          isNoDischarge,
+          healthReasons: health.reasons,
+          isRep,
+          canSetRep,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isDead !== b.isDead) return a.isDead ? 1 : -1;
+        if (a.link.isPrimary !== b.link.isPrimary) return a.link.isPrimary ? -1 : 1;
+        if (a.isRep !== b.isRep) return a.isRep ? -1 : 1;
+        return b.link.addedAt.localeCompare(a.link.addedAt);
+      });
+  }, [activeTab, groupedRecords, changeFilter, linkChange, rowByFileId, repInfo.manualRepFileIds, repInfo.validCyclingFileIds, metaReady, rowsFailed]);
+
+  const activeDeadCount = useMemo(
+    () => activeEcCards.filter((c) => c.isDead).length,
+    [activeEcCards],
+  );
+
+  const sortedXrdLinks = useMemo(
+    () => [...sampleXrdLinks].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || b.addedAt.localeCompare(a.addedAt)),
+    [sampleXrdLinks],
+  );
 
   const unreadFileItems = useMemo(() => {
     const items: { fileId: number; digest: string }[] = [];
@@ -746,269 +673,428 @@ function Archive({ sample }: { sample: HubSample }) {
     }
   }, [markingSeen, unreadFileItems, markFilesSeen, effectiveVersion, showToast]);
 
+  const origin = useMemo(() => ({ sampleId: sample.id, sampleName: sample.name }), [sample.id, sample.name]);
+
+  const handleOpenEcLink = useCallback((link: HubEcLink) => {
+    void jumpToEcFile({
+      ...origin,
+      path: link.currentPath,
+      kind: link.kind,
+      role: effectiveEcRole(link.role, link.summary?.programType, link.kind),
+    });
+  }, [origin]);
+
+  const handleOpenCurveByFileId = useCallback((fileId: number) => {
+    const hit = perf.normal.find((l) => l.currentFileId === fileId);
+    if (hit) handleOpenEcLink(hit);
+  }, [perf.normal, handleOpenEcLink]);
+
+  const handleLocateFile = useCallback((fileId: number) => {
+    if (activeTab !== "cycling") setUserPickedTab("cycling");
+    if (changeFilter !== "all") setChangeFilter("all");
+    setFocusedFileId(fileId);
+    if (focusTimerRef.current != null) window.clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = window.setTimeout(() => setFocusedFileId(null), 1800);
+    window.requestAnimationFrame(() => {
+      const card = paneRef.current?.querySelector(`[data-archive-file-id="${fileId}"]`);
+      if (card && typeof card.scrollIntoView === "function") {
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    });
+  }, [activeTab, changeFilter]);
+
+  const handleToggleEcPin = useCallback((link: HubEcLink) => {
+    void updateEcLink({ digest: link.digest, isPrimary: !link.isPrimary });
+  }, [updateEcLink]);
+
+  const handleMoveEcRole = useCallback((link: HubEcLink, role: HubEcRole) => {
+    void updateEcLink({ digest: link.digest, role });
+  }, [updateEcLink]);
+
+  const handleCopyEcPath = useCallback((link: HubEcLink) => {
+    const text = link.currentPath || link.currentRelPath || link.lastRelPath || link.lastFileName;
+    void copyTextToClipboard(text).then((ok) => {
+      showToast(ok ? "success" : "error", ok ? p.copiedPath : p.copyFailed);
+    });
+  }, [showToast]);
+
+  const handleToggleXrdPin = useCallback((link: HubXrdLink) => {
+    void updateXrdLink({ id: link.id, isPrimary: !link.isPrimary });
+  }, [updateXrdLink]);
+
   const references = refs
     .filter((r) => r.sampleId === sample.id)
-    .map((r) => `${schemes.find((sc) => sc.id === r.schemeId)?.name} · ${r.refLabel}`)
-    .join("、");
+    .map((r) => `${schemes.find((sc) => sc.id === r.schemeId)?.name ?? ""} · ${r.refLabel}`)
+    .filter(Boolean);
 
-  const showPerfStrip = sampleEcLinks.length > 0;
-  const handleSelectCard = useCallback((card: PerformanceCard) => {
-    openHubOverview({
-      sample,
-      role: card.role,
-      program: card.program,
-      bucketId: card.bucketId,
-    });
-  }, [sample]);
+  const hasSampleMeta = Boolean(sample.formula?.trim() || sample.processNote?.trim() || references.length > 0);
+  const sampleDotColor = sample.color || scheme?.color || "var(--accent)";
+
+  const handleRetryRows = useCallback(() => {
+    if (fullRootTarget && metaFailed) void loadReplicateMeta(fullRootTarget);
+    setRetryTick((x) => x + 1);
+  }, [fullRootTarget, metaFailed, loadReplicateMeta]);
 
   return (
-    <div className="min-w-0 flex-1 overflow-y-auto px-4 py-3">
-      <header className="rounded-[var(--radius-card)] border border-[var(--divider)] bg-[var(--bg-panel)] px-4 py-2.5">
-        <div className="hub-line">
-          <i className="size-3 shrink-0 rounded-full" style={{ background: sample.color || scheme?.color || "var(--accent)" }} />
-          <h2 className="truncate text-[17px] font-semibold" title={sample.name}>{sample.name}</h2>
-          <span className="hub-muted truncate">{scheme?.name}</span>
+    <div ref={paneRef} className="hub-archive-pane min-w-0 flex-1 overflow-y-auto px-4 pb-6 pt-0">
+      {/* ① 顶部双联液态玻璃悬浮样品头（与左侧 36px 导航胶囊水平齐平） */}
+      <header className="hub-archive-floating-bar" data-archive-floating-header="true">
+        <CapsuleIsland size="sm" className="hub-pill hub-archive-header-info">
+          <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: sampleDotColor }} aria-hidden="true" />
+          <h2 className="truncate text-[13.5px] font-semibold text-[var(--text-primary)]" title={sample.name}>
+            {sample.name}
+          </h2>
           {scheme && (
-            <button
-              type="button"
-              className="hub-action text-[11px] text-[var(--accent)]"
+            <span className="hub-inline-chip shrink-0" title={scheme.name}>
+              {scheme.name}
+            </span>
+          )}
+          <Popover.Root open={infoOpen} onOpenChange={setInfoOpen}>
+            <Popover.Trigger asChild>
+              <button
+                type="button"
+                className="hub-action h-6 shrink-0 gap-1 px-1.5 text-[11px] text-[var(--text-secondary)]"
+                data-archive-info-trigger="true"
+                title={hasSampleMeta ? p.sampleInfoBtn : p.sampleInfoEmpty}
+              >
+                <Info size={12} />
+                <span className="hub-archive-info-label">{hasSampleMeta ? p.sampleInfoBtn : p.sampleInfoEmpty}</span>
+              </button>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Content align="start" sideOffset={6} className="hub-popup z-40 w-[320px] p-3 text-[12px]">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--text-primary)]">{sample.name}</span>
+                  <button
+                    type="button"
+                    className="hub-action h-6 px-2 text-[11px] text-[var(--accent)]"
+                    onClick={() => { setInfoOpen(false); setEdit(true); }}
+                  >
+                    <Pencil size={11} />
+                    {HUB_COPY.sample.edit}
+                  </button>
+                </div>
+                <div className="flex flex-col gap-1.5 text-[11.5px]">
+                  <div>
+                    <span className="hub-muted">{HUB_COPY.sample.formulaLabel}：</span>
+                    <span className="text-[var(--text-primary)]">{sample.formula?.trim() || HUB_COPY.sample.formulaEmpty}</span>
+                  </div>
+                  <div>
+                    <span className="hub-muted">{HUB_COPY.sample.processLabel}：</span>
+                    <span className="text-[var(--text-primary)]">{sample.processNote?.trim() || HUB_COPY.sample.processEmpty}</span>
+                  </div>
+                  {references.length > 0 && (
+                    <div>
+                      <span className="hub-muted">{HUB_COPY.sample.referencedBy}</span>
+                      <span className="text-[var(--text-primary)]">{references.join("、")}</span>
+                    </div>
+                  )}
+                </div>
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+        </CapsuleIsland>
+
+        <CapsuleIsland size="sm" className="hub-pill hub-archive-header-actions">
+          {scheme && (
+            <CapsuleButton
               onClick={() => openHubOverview({ schemeId: scheme.id, schemeName: scheme.name })}
             >
               {p.same}
-            </button>
+            </CapsuleButton>
           )}
-          <button type="button" className="hub-action ml-auto" onClick={() => setEdit(true)}>
+          <CapsuleButton onClick={() => setEdit(true)} title={HUB_COPY.sample.edit}>
             <Pencil size={12} />
-            {HUB_COPY.sample.edit}
-          </button>
-          <button type="button" className="hub-action" onClick={() => openInbox("ec", "pending", { targetSampleId: sample.id })}>
-            {t.sort}
-          </button>
-          <Button kind="primary" className="shrink-0" onClick={() => openHubOverview({ sample })}>
+            <span>{p.sampleEditShort}</span>
+          </CapsuleButton>
+          <CapsuleButton onClick={() => openInbox("ec")} title={HUB_COPY.ec.goAssign}>
+            <FolderInput size={12} />
+            <span>{p.goInboxShort}</span>
+          </CapsuleButton>
+          <CapsuleButton
+            primary
+            onClick={() => openHubOverview({ sample })}
+          >
             {p.sample}
-          </Button>
-        </div>
-        <div className="hub-line my-1">
-          <span className="truncate" title={sample.formula}>{sample.formula || HUB_COPY.sample.formulaEmpty}</span>
-          {references && <span className="hub-muted truncate" title={references}>{HUB_COPY.sample.referencedBy}{references}</span>}
-        </div>
-        <button type="button" className="hub-line hub-muted w-full text-left" disabled={!sample.processNote} onClick={() => setLong(!long)}>
-          <span className={long ? "break-all whitespace-pre-wrap" : "truncate"}>{sample.processNote || HUB_COPY.sample.processEmpty}</span>
-          {sample.processNote && <small className="shrink-0">{long ? t.collapse : t.expand}</small>}
-        </button>
+          </CapsuleButton>
+        </CapsuleIsland>
       </header>
 
-      {showPerfStrip && (
-        <ArchivePerformanceStrip
-          cards={perf.cards}
-          loading={loadingRows || metaLoading}
-          failed={rowsFailed || metaFailed}
-          onRetry={() => {
-            loadedMetaSigRef.current = "";
-            if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
-            setRetryTick((n) => n + 1);
-          }}
-          sampleNewCount={perf.newCount}
-          sampleUpdatedCount={perf.updatedCount}
-          onOpenNewData={() => openHubOverview({ newDataPreview: true, returnTab: "archive" })}
-          onSelectCard={handleSelectCard}
-        />
-      )}
+      {/* ② 左右双预览散点图（切到非循环分类时自动折叠为紧凑细栏） */}
+      <ArchiveDualScatter
+        sampleId={sample.id}
+        activeGroup={activeTab}
+        points={scatterPoints}
+        loading={metaLoading || loadingRows}
+        failed={metaFailed || rowsFailed}
+        hoveredFileId={hoveredFileId}
+        onHoverFile={setHoveredFileId}
+        onLocateFile={handleLocateFile}
+        onOpenCurve={handleOpenCurveByFileId}
+        onRetry={handleRetryRows}
+      />
 
-      {/* 合并锚点导航与变化筛选为单排，避免头部药丸多层堆积 (P1-4) */}
-      <nav className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-app)] py-2">
-        <div className="hub-line overflow-x-auto">
-          {list.map(({ key, label, items }) => (
-            <button
-              type="button"
-              className="hub-chip h-[24px] text-[11px]"
-              key={key}
-              onClick={() => {
-                setCollapsed((prev) => ({ ...prev, [key]: false }));
-                requestAnimationFrame(() => sectionsRef.current.get(key)?.scrollIntoView({ block: "start" }));
-              }}
-            >
-              {label} {items.length}
-            </button>
-          ))}
+      {/* ③ 统一分类切换与变化筛选栏 */}
+      <nav className="hub-archive-tabbar" aria-label={p.categoryNavAria} data-archive-unified-bar="true">
+        <div className="hub-archive-tabs" role="tablist">
+          {visibleTabs.map((key) => {
+            const count = tabCounts[key];
+            const selected = activeTab === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                className="hub-archive-tab"
+                data-archive-tab={key}
+                data-empty={count === 0 ? "true" : undefined}
+                onClick={() => setUserPickedTab(key)}
+              >
+                <span>{tabLabel(key)}</span>
+                <span className="hub-archive-tab-count">{count}</span>
+              </button>
+            );
+          })}
         </div>
 
-        {sampleEcLinks.length > 0 && (
-          <div className="hub-line flex-wrap gap-1.5" data-archive-change-filter="true">
-            <span className="hub-muted text-[11px]">变化</span>
+        <div className="hub-archive-bar-right">
+          {activeTab !== "xrd" && (perf.updatedCount > 0 || perf.newCount > 0) && (
+            <div className="flex items-center gap-1" data-archive-change-filter="true">
+              <button
+                type="button"
+                className="hub-chip h-[24px] px-2 text-[11px]"
+                aria-pressed={changeFilter === "all"}
+                data-archive-filter="all"
+                onClick={() => setChangeFilter("all")}
+              >
+                {p.filterAll}
+              </button>
+              {perf.updatedCount > 0 && (
+                <button
+                  type="button"
+                  className="hub-chip h-[24px] px-2 text-[11px]"
+                  aria-pressed={changeFilter === "updated"}
+                  data-archive-filter="updated"
+                  onClick={() => setChangeFilter(changeFilter === "updated" ? "all" : "updated")}
+                >
+                  {p.onlyUpdated(perf.updatedCount)}
+                </button>
+              )}
+              {perf.newCount > 0 && (
+                <button
+                  type="button"
+                  className="hub-chip h-[24px] px-2 text-[11px]"
+                  aria-pressed={changeFilter === "new"}
+                  data-archive-filter="new"
+                  onClick={() => setChangeFilter(changeFilter === "new" ? "all" : "new")}
+                >
+                  {p.onlyNew(perf.newCount)}
+                </button>
+              )}
+            </div>
+          )}
+
+          {unreadFileItems.length > 0 && (
             <button
               type="button"
-              className="hub-chip h-[22px] text-[11px]"
-              aria-pressed={changeFilter === "all"}
-              data-archive-filter="all"
+              className="hub-action h-[24px] px-2 text-[11px] text-[var(--accent)]"
+              disabled={markingSeen}
+              data-archive-mark-seen="true"
+              onClick={() => void handleMarkSampleSeen()}
+            >
+              {p.markSampleSeen}
+            </button>
+          )}
+
+          {activeTab === "xrd" && (
+            <button
+              type="button"
+              className="hub-action h-[24px] px-2 text-[11px] text-[var(--accent)]"
+              onClick={() => openInbox("xrd")}
+            >
+              <Plus size={12} />
+              {p.linkXrdShort}
+            </button>
+          )}
+
+          {perf.counts.excluded > 0 && (
+            <button
+              type="button"
+              className="hub-chip h-[24px] px-2 text-[11px]"
+              data-archive-open-bin="true"
+              onClick={() => void openExcludedBin()}
+            >
+              <Trash2 size={11} />
+              <span>{p.excluded}</span>
+              <span className="tabular-nums opacity-75">{perf.counts.excluded}</span>
+            </button>
+          )}
+
+          {perf.counts.offline > 0 && (
+            <button
+              type="button"
+              className="hub-chip h-[24px] px-2 text-[11px]"
+              aria-pressed={offlineOpen}
+              data-archive-offline-toggle="true"
+              onClick={() => setOfflineOpen((v) => !v)}
+            >
+              <CloudOff size={11} />
+              <span>{p.offline}</span>
+              <span className="tabular-nums opacity-75">{perf.counts.offline}</span>
+            </button>
+          )}
+        </div>
+      </nav>
+
+      {/* 撤销剔除轻提示 */}
+      {excludeUndo && (
+        <div className="hub-archive-undo-bar" role="status" data-archive-exclude-undo="true">
+          <span className="truncate">{p.excludedToast(excludeUndo.fileName)}</span>
+          <button
+            type="button"
+            className="hub-action h-6 px-2 text-[11.5px] font-medium text-[var(--accent)]"
+            onClick={() => void handleUndoExclude()}
+          >
+            <RotateCcw size={11} />
+            {p.undo}
+          </button>
+        </div>
+      )}
+
+      {/* ④ 当前激活分类的长方形卡片网格 */}
+      {activeTab === "xrd" ? (
+        sortedXrdLinks.length > 0 ? (
+          <div className="hub-archive-card-grid" data-archive-grid="xrd">
+            {sortedXrdLinks.map((link) => (
+              <XrdArchiveCard
+                key={link.id}
+                link={link}
+                onOpen={(datasetId) => jumpToXrdDataset(datasetId, origin)}
+                onTogglePrimary={handleToggleXrdPin}
+                onUnlink={(l) => void unlink(l)}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="hub-archive-empty-box" data-archive-empty="xrd">
+            <p className="text-[12.5px] text-[var(--text-secondary)]">{HUB_COPY.xrd.empty}</p>
+            <button
+              type="button"
+              className="hub-action mt-2 text-[12px] text-[var(--accent)]"
+              onClick={() => openInbox("xrd")}
+            >
+              <Plus size={13} />
+              {HUB_COPY.xrd.goAssign}
+            </button>
+          </div>
+        )
+      ) : activeEcCards.length > 0 ? (
+        <>
+          <div className="hub-archive-card-grid" data-archive-grid={activeTab}>
+            {activeEcCards.map((item) => (
+              <ArchiveRecordCard
+                key={item.link.digest}
+                link={item.link}
+                row={item.row}
+                group={activeTab}
+                changeKind={item.changeKind}
+                progress={item.fid != null ? perf.progressByFileId.get(item.fid) : undefined}
+                mismatch={item.fid != null && perf.mismatchByFileId.has(item.fid)}
+                isRep={item.isRep}
+                isDead={item.isDead}
+                isNoDischarge={item.isNoDischarge}
+                healthReasons={item.healthReasons}
+                canSetRep={item.canSetRep}
+                pending={loadingRows && item.fid != null && !item.row && item.link.summary?.firstSqDischarge == null}
+                failed={rowsFailed && item.fid != null && !item.row && item.link.summary?.firstSqDischarge == null}
+                hovered={item.fid != null && hoveredFileId === item.fid}
+                focused={item.fid != null && focusedFileId === item.fid}
+                onHover={setHoveredFileId}
+                onOpenCurve={handleOpenEcLink}
+                onTogglePin={handleToggleEcPin}
+                onToggleRep={(l) => void handleToggleRep(l)}
+                onExclude={(l) => void handleExclude(l)}
+                onUnlink={(l) => void unlink(l)}
+                onMoveRole={handleMoveEcRole}
+                onCopyPath={handleCopyEcPath}
+                onRetry={handleRetryRows}
+              />
+            ))}
+          </div>
+          {activeDeadCount > 0 && activeDeadCount < activeEcCards.length && (
+            <p className="mt-2 px-1 text-[11px] text-[var(--text-tertiary)]">
+              {p.deadSectionNote(activeDeadCount)}
+            </p>
+          )}
+        </>
+      ) : (
+        <div className="hub-archive-empty-box" data-archive-empty={activeTab}>
+          <p className="text-[12.5px] text-[var(--text-secondary)]">
+            {changeFilter !== "all" ? p.filterEmpty : p.tabEmpty(tabLabel(activeTab))}
+          </p>
+          {changeFilter !== "all" ? (
+            <button
+              type="button"
+              className="hub-action mt-2 text-[12px] text-[var(--accent)]"
               onClick={() => setChangeFilter("all")}
             >
               {p.filterAll}
             </button>
+          ) : (
             <button
               type="button"
-              className="hub-chip h-[22px] text-[11px]"
-              aria-pressed={changeFilter === "updated"}
-              data-archive-filter="updated"
-              onClick={() => setChangeFilter("updated")}
+              className="hub-action mt-2 text-[12px] text-[var(--accent)]"
+              onClick={() => openInbox("ec")}
             >
-              {p.onlyUpdated(perf.updatedCount)}
-            </button>
-            <button
-              type="button"
-              className="hub-chip h-[22px] text-[11px]"
-              aria-pressed={changeFilter === "new"}
-              data-archive-filter="new"
-              onClick={() => setChangeFilter("new")}
-            >
-              {p.onlyNew(perf.newCount)}
-            </button>
-            {perf.newCount + perf.updatedCount > 0 && (
-              <button
-                type="button"
-                className="hub-action h-[22px] px-1.5 text-[11px] text-[var(--accent)]"
-                data-archive-mark-seen="true"
-                disabled={markingSeen}
-                onClick={() => void handleMarkSampleSeen()}
-              >
-                {p.markSampleSeen}
-              </button>
-            )}
-          </div>
-        )}
-      </nav>
-
-      {sampleEcLinks.length > 0 && (
-        <div className="hub-archive-counts" data-archive-counts="true">
-          <span className="tabular-nums">{p.counts(perf.counts.total, perf.counts.normal)}</span>
-          {perf.counts.excluded > 0 && (
-            <button
-              type="button"
-              className="hub-chip h-[22px] text-[11px] text-[var(--danger)]"
-              data-archive-excluded-btn="true"
-              onClick={() => void openExcludedBin()}
-            >
-              {p.excluded} {perf.counts.excluded} 份
+              <FolderInput size={13} />
+              {HUB_COPY.ec.goAssign}
             </button>
           )}
         </div>
       )}
 
-      {excludeUndo && (
-        <div className="hub-line mb-2 rounded-lg border border-[var(--divider)] bg-[var(--bg-panel)] px-3 py-1.5 text-[11.5px]" role="status">
-          <span className="truncate">{p.excludedToast(excludeUndo.fileName)}</span>
-          <button type="button" className="hub-action ml-auto text-[var(--accent)]" onClick={() => void handleUndoExclude()}>
-            <RotateCcw size={12} />
-            {p.undo}
-          </button>
-          <button type="button" className="hub-action" onClick={() => setExcludeUndo(null)}>{t.close}</button>
-        </div>
-      )}
-
-      {list.map(({ key, items, label }) => (
-        <section
-          className="mb-3 scroll-mt-11"
-          key={key}
-          ref={(el) => {
-            if (el) sectionsRef.current.set(key, el);
-            else sectionsRef.current.delete(key);
-          }}
-        >
-          <div className="hub-line mb-1">
-            <button
-              type="button"
-              className="hub-action font-semibold"
-              aria-expanded={!collapsed[key]}
-              onClick={() => setCollapsed({ ...collapsed, [key]: !collapsed[key] })}
-            >
-              {collapsed[key] ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-              {label} {items.length}
-            </button>
-            {key === "xrd" && (
-              <button type="button" className="hub-action ml-auto" onClick={() => openInbox("xrd", "pending", { targetSampleId: sample.id })}>
-                {HUB_COPY.xrd.goAssign}
-              </button>
-            )}
+      {/* 离线记录展开区（点击工具栏「暂时找不到 N」展开） */}
+      {offlineOpen && perf.counts.offline > 0 && (
+        <section className="mt-4" data-archive-offline-section="true">
+          <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+            <CloudOff size={13} />
+            <span>{p.offline}（{p.files(perf.counts.offline)}）</span>
           </div>
-          {!collapsed[key] && (
-            <>
-              {!items.length ? (
-                <p className="hub-muted p-2">{key === "xrd" ? HUB_COPY.xrd.empty : p.noResult}</p>
-              ) : (
-                <div className="hub-archive-group-card">
-                  {(showAll[key] ? items : items.slice(0, 4)).map((link) => {
-                    if ("datasetId" in link) {
-                      return <RecordRow key={link.id} link={link} sample={sample} />;
-                    }
-                    const fid = link.currentFileId ?? -1;
-                    const digest = link.currentDigest || link.digest;
-                    const isManualRep =
-                      repInfo.currentManualDigest != null
-                      && (digest === repInfo.currentManualDigest
-                        || link.digest === repInfo.currentManualDigest
-                        || Boolean(effectiveMeta?.resolvedByFileId?.[fid]?.historyDigests?.includes(repInfo.currentManualDigest)));
-                    const changeKind = linkChange(link);
-                    return (
-                      <RecordRow
-                        key={link.digest}
-                        link={link}
-                        sample={sample}
-                        changeKind={changeKind}
-                        progress={perf.progressByFileId.get(fid) ?? ""}
-                        inlineMetrics={perf.inline.get(fid)}
-                        metricsLoading={loadingRows && fid >= 0 && !perf.inline.has(fid)}
-                        isRep={repInfo.repFileIds.has(fid)}
-                        isManualRep={isManualRep}
-                        currentManualRepName={repInfo.currentManualName}
-                        canSetRep={key === "cycling" && repInfo.validCyclingFileIds.has(fid)}
-                        onSetRep={(l) => void handleSetRep(l)}
-                        onClearRep={() => void handleClearRep()}
-                        onExclude={(l) => void handleExclude(l)}
-                      />
-                    );
-                  })}
-                </div>
-              )}
-              {items.length > 4 && (
-                <button type="button" className="hub-action hub-muted mt-1" onClick={() => setShowAll({ ...showAll, [key]: !showAll[key] })}>
-                  {showAll[key] ? t.less : t.all(items.length)}
-                </button>
-              )}
-            </>
-          )}
-        </section>
-      ))}
-
-      {perf.counts.offline > 0 && (
-        <section className="mb-3" data-archive-offline-section="true">
-          <div className="hub-line mb-1">
-            <button
-              type="button"
-              className="hub-action hub-muted font-medium"
-              aria-expanded={offlineOpen}
-              onClick={() => setOfflineOpen((v) => !v)}
-            >
-              {offlineOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              {p.offline} {perf.counts.offline} 份
-            </button>
-          </div>
-          {offlineOpen && (
-            <div className="hub-archive-group-card">
-              {perf.offline.map((link) => (
-                <RecordRow
+          <div className="hub-archive-card-grid">
+            {perf.offline.map((link) => {
+              const grp = effectiveEcRole(link.role, link.summary?.programType, link.kind);
+              const healthFlag = link.summary?.healthFlag ?? "ok";
+              const isNoDischarge = healthFlag === "no_discharge" || link.summary?.terminalStatus === "no_discharge";
+              const isDead = isNoDischarge || healthFlag === "dead";
+              return (
+                <ArchiveRecordCard
                   key={link.digest}
                   link={link}
-                  sample={sample}
-                  isOffline
-                  onExclude={(l) => void handleExclude(l)}
+                  group={grp}
+                  changeKind="seen"
+                  isRep={false}
+                  isDead={isDead}
+                  isNoDischarge={isNoDischarge}
+                  healthReasons={Array.isArray(link.summary?.healthReasons) ? link.summary.healthReasons : []}
+                  canSetRep={false}
+                  pending={false}
+                  failed={false}
+                  hovered={false}
+                  focused={false}
+                  offline
+                  onHover={setHoveredFileId}
+                  onOpenCurve={handleOpenEcLink}
+                  onTogglePin={handleToggleEcPin}
+                  onUnlink={(l) => void unlink(l)}
+                  onMoveRole={handleMoveEcRole}
+                  onCopyPath={handleCopyEcPath}
                 />
-              ))}
-            </div>
-          )}
+              );
+            })}
+          </div>
         </section>
       )}
-
-      {sampleEcLinks.length === 0 && <p className="hub-muted p-2">{HUB_COPY.ec.empty}</p>}
 
       <SampleEditorDialog open={edit} editing={sample} defaultSchemeId={sample.schemeId} onOpenChange={setEdit} />
 

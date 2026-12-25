@@ -2145,7 +2145,7 @@ function renderOverviewCell(
 ) {
   if (col.id === "fileName") {
     const isStarred = member?.annotation?.starred === true;
-    const isAutoRep = Boolean(member?.isRep && !isStarred);
+    const isManualGroupRep = member?.repSource === "manual_group";
     const isExcluded = member?.annotation?.excluded === true;
     const isDuplicate = member?.status === "duplicate";
     const isSnapshotDup = member?.status === "snapshot_dup";
@@ -2168,13 +2168,13 @@ function renderOverviewCell(
               }}
               title={isStarred
                 ? copy.starPriorityActiveTip
-                : isAutoRep
-                  ? `自动推荐代表样${member?.distanceToMedian != null ? ` · 偏差=${member.distanceToMedian.toFixed(3)}` : ""}（点击标为优先候选）`
+                : isManualGroupRep
+                  ? copy.repManualGroupClickTip
                   : copy.starPriorityTip}
               aria-label={`优先候选 ${row.fileName}`}
               className={cn(
                 "shrink-0 rounded p-0.5 hover:bg-[var(--hover)]",
-                isStarred ? "text-amber-500" : isAutoRep ? "text-amber-500/70" : "text-[var(--text-tertiary)] opacity-45 hover:opacity-100",
+                isStarred ? "text-amber-500" : isManualGroupRep ? "text-amber-500/70" : "text-[var(--text-tertiary)] opacity-45 hover:opacity-100",
               )}
             >
               <Star size={11} fill={isStarred ? "currentColor" : "none"} />

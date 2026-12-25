@@ -577,7 +577,7 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
   const handleSetRep = useCallback(async (groupKey: string, repDigest: string | null, fileName?: string) => {
     const res = await setGroupRep({ groupKey, repDigest });
     if (!res.ok) showToast("error", res.error || "设置代表失败");
-    else showToast("success", repDigest ? `已将「${fileName ?? ""}」设为代表` : "已恢复自动推荐");
+    else showToast("success", repDigest ? `已将「${fileName ?? ""}」设为代表` : "已取消代表标记");
   }, [setGroupRep, showToast]);
 
   const handleRefresh = useCallback(() => {

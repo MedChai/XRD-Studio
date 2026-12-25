@@ -674,6 +674,7 @@ test('Item 28 R1: annotateCells exclude/undo immediately updates SchemeSidebar b
 
 test('Item 28: archive page shows no out-of-scope partition, old scope copy, or scope picker while keeping per-sample filters', () => {
   const detail = readFileSync(path.join(SRC, 'features/hub/SampleDetailPane.tsx'), 'utf8');
+  const recordCard = readFileSync(path.join(SRC, 'features/hub/ArchiveRecordCard.tsx'), 'utf8');
   const strip = readFileSync(path.join(SRC, 'features/hub/performance/ArchivePerformanceStrip.tsx'), 'utf8');
   const sidebar = readFileSync(path.join(SRC, 'features/hub/SchemeSidebar.tsx'), 'utf8');
   const ecSidebar = readFileSync(path.join(SRC, 'features/echem/EcFolderSidebar.tsx'), 'utf8');
@@ -699,8 +700,8 @@ test('Item 28: archive page shows no out-of-scope partition, old scope copy, or 
   assert.match(detail, /data-archive-filter="updated"/);
   assert.match(detail, /data-archive-filter="new"/);
   assert.match(detail, /data-archive-mark-seen="true"/);
-  assert.match(detail, /data-archive-new-chip="true"/);
-  assert.match(detail, /data-archive-updated-chip="true"/);
+  assert.match(recordCard, /data-archive-new-chip="true"/);
+  assert.match(recordCard, /data-archive-updated-chip="true"/);
   assert.match(detail, /markFilesSeen\(unreadFileItems, effectiveVersion\)/);
   assert.match(strip, /data-archive-changes-pill="true"/);
   assert.match(strip, /data-perf-updated-badge="true"/);

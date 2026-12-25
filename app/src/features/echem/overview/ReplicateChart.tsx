@@ -43,7 +43,7 @@ function formatRepTooltipHtml(
   if (extraMember) {
     lines.push(`<b>${escapeHtml(extraMember.row.fileName)}</b>`);
     if (extraMember.isRep) {
-      lines.push(`<span style="color:#f59e0b">${extraMember.repSource === "auto" ? "◇ 自动推荐代表样" : "★ 手动代表样"}</span>`);
+      lines.push(`<span style="color:#f59e0b">★ 手动代表样</span>`);
     }
     if (extraMember.status === "valid_excluded" || extraMember.status === "excluded") {
       lines.push(`<span style="color:#ef4444">已剔除${extraMember.annotation?.excludeReason ? ` · 理由：${escapeHtml(extraMember.annotation.excludeReason)}` : ""}</span>`);
@@ -212,7 +212,6 @@ export const ReplicateChart = memo(function ReplicateChart({
         pushVal(v);
         const offsetPx = computeJitterOffsetPx(pIdx, plotMembers.length, approxBarW);
         if (m.isRep) {
-          const isManual = m.repSource === "manual_group" || m.repSource === "manual_star";
           repScatterData.push({
             kind: "cell",
             value: [idx, v],
@@ -222,9 +221,7 @@ export const ReplicateChart = memo(function ReplicateChart({
             bucket,
             member: m,
             metricValue: v,
-            itemStyle: isManual
-              ? { color: "#f59e0b", borderColor: textPrimary, borderWidth: 1.2, opacity: 1 }
-              : { color: "rgba(245, 158, 11, 0.25)", borderColor: "#f59e0b", borderWidth: 1.6, opacity: 1 },
+            itemStyle: { color: "#f59e0b", borderColor: textPrimary, borderWidth: 1.2, opacity: 1 },
           });
         } else {
           normalScatterData.push({

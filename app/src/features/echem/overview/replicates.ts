@@ -275,7 +275,7 @@ export type ReplicateMemberStatus =
   | "parse_error"
   | "loading";
 
-export type ReplicateRepSource = "manual_group" | "manual_star" | "auto" | "none";
+export type ReplicateRepSource = "manual_group" | "manual_star" | "none";
 
 export interface MetricStats {
   n: number;
@@ -698,31 +698,6 @@ function selectRepresentative(
     m.distanceToMedian = used > 0 ? Math.sqrt(sqSum / used) : (dimParams.length === 0 ? 0 : null);
   }
 
-  const ranked = [...candidates].sort((a, b) => {
-    const missingA = dimParams.reduce((acc, d) => acc + (readCexMetric(a.row, d.key) == null ? 1 : 0), 0);
-    const missingB = dimParams.reduce((acc, d) => acc + (readCexMetric(b.row, d.key) == null ? 1 : 0), 0);
-    if (missingA !== missingB) return missingA - missingB;
-    const distA = a.distanceToMedian ?? Number.POSITIVE_INFINITY;
-    const distB = b.distanceToMedian ?? Number.POSITIVE_INFINITY;
-    if (Math.abs(distA - distB) > 1e-12) return distA - distB;
-    const cycA = isCexSummary(a.row) ? a.row.summary.totalCycles : 0;
-    const cycB = isCexSummary(b.row) ? b.row.summary.totalCycles : 0;
-    if (cycA !== cycB) return cycB - cycA;
-    return a.row.fileName.localeCompare(b.row.fileName, "zh-CN");
-  });
-
-  const autoBest = ranked[0] ?? null;
-  let autoReason = "无满足条件的有效候选电池";
-  if (candidates.length === 1) {
-    autoReason = "组内唯一有效电池";
-  } else if (candidates.length === 2) {
-    autoReason = "仅 2 颗有效电池，距中位数等距（按循环完整度/名称选取）";
-  } else if (candidates.length > 2 && dimParams.length === 0) {
-    autoReason = "各核心指标无离散差异（按循环完整度/名称选取）";
-  } else if (autoBest && autoBest.distanceToMedian != null) {
-    autoReason = `综合核心指标距组中位数最近（偏差=${autoBest.distanceToMedian.toFixed(3)}）`;
-  }
-
   const manualGroupHit = manualRepDigest
     ? candidates.find((m) => m.digest === manualRepDigest || m.matchedDigest === manualRepDigest) ?? null
     : null;
@@ -739,7 +714,7 @@ function selectRepresentative(
 
   let rep: ReplicateMemberInfo | null = null;
   let repSource: ReplicateRepSource = "none";
-  let repReason = autoReason;
+  let repReason = "未指定代表电池";
   let repFallbackWarning: string | null = null;
 
   if (manualGroupHit) {
@@ -750,10 +725,6 @@ function selectRepresentative(
     rep = manualStarHit;
     repSource = "manual_star";
     repReason = "手动星标代表电池";
-  } else if (autoBest) {
-    rep = autoBest;
-    repSource = "auto";
-    repReason = autoReason;
   }
 
   if (manualRepDigest && !manualGroupHit) {
@@ -765,24 +736,26 @@ function selectRepresentative(
         ? "已剔除"
         : staleManual.status === "no_discharge"
           ? "未放电"
-          : staleManual.status === "snapshot_dup"
-            ? "旧快照副本"
-            : staleManual.unreachedCutoff
-              ? "未达截止圈"
-              : staleManual.status === "parse_error"
-                ? "解析报错"
-                : staleManual.status === "isolated_program"
-                  ? "已隔离程序"
-                  : staleManual.status === "filtered_rate"
-                    ? "非当前筛选倍率"
-                    : "不在候选池";
-      repFallbackWarning = `原手动代表样 ${staleManual.row.fileName}（${reasonTag}），${rep ? `已暂荐 ${rep.row.fileName}` : "暂无替代代表样"}`;
+          : staleManual.healthFlag === "dead"
+            ? "疑似废电池"
+            : staleManual.status === "snapshot_dup"
+              ? "旧快照副本"
+              : staleManual.unreachedCutoff
+                ? "未达截止圈"
+                : staleManual.status === "parse_error"
+                  ? "解析报错"
+                  : staleManual.status === "isolated_program"
+                    ? "已隔离程序"
+                    : staleManual.status === "filtered_rate"
+                      ? "非当前筛选倍率"
+                      : "不在候选池";
+      repFallbackWarning = `原手动代表样 ${staleManual.row.fileName}（${reasonTag}），${rep ? `已改用星标代表 ${rep.row.fileName}` : "请重新指定代表电池"}`;
     } else {
       const moved = allPreparedByDigest?.get(manualRepDigest);
       if (moved && moved.groupKey !== currentGroupKey) {
-        repFallbackWarning = `原手动代表样 ${moved.fileName}（已移至「${moved.groupName}」），${rep ? `已暂荐 ${rep.row.fileName}` : "暂无替代代表样"}`;
+        repFallbackWarning = `原手动代表样 ${moved.fileName}（已移至「${moved.groupName}」），${rep ? `已改用星标代表 ${rep.row.fileName}` : "请重新指定代表电池"}`;
       } else {
-        repFallbackWarning = `原手动代表样（${manualRepDigest.slice(0, 8)}…）已移出当前样品或不在当前筛选结果中，${rep ? `已暂荐 ${rep.row.fileName}` : "暂无替代代表样"}`;
+        repFallbackWarning = `原手动代表样（${manualRepDigest.slice(0, 8)}…）已移出当前样品或不在当前筛选结果中，${rep ? `已改用星标代表 ${rep.row.fileName}` : "请重新指定代表电池"}`;
       }
     }
   } else if (!manualGroupHit && !manualStarHit) {
@@ -794,16 +767,18 @@ function selectRepresentative(
         ? "已剔除"
         : staleStar.status === "no_discharge"
           ? "未放电"
-          : staleStar.status === "snapshot_dup"
-            ? "旧快照副本"
-            : staleStar.unreachedCutoff
-              ? "未达截止圈"
-              : staleStar.status === "parse_error"
-                ? "解析报错"
-                : staleStar.status === "filtered_rate"
-                  ? "非当前筛选倍率"
-                  : "不在候选池";
-      repFallbackWarning = `原星标样 ${staleStar.row.fileName}（${reasonTag}），${rep ? `已暂荐 ${rep.row.fileName}` : "暂无替代代表样"}`;
+          : staleStar.healthFlag === "dead"
+            ? "疑似废电池"
+            : staleStar.status === "snapshot_dup"
+              ? "旧快照副本"
+              : staleStar.unreachedCutoff
+                ? "未达截止圈"
+                : staleStar.status === "parse_error"
+                  ? "解析报错"
+                  : staleStar.status === "filtered_rate"
+                    ? "非当前筛选倍率"
+                    : "不在候选池";
+      repFallbackWarning = `原星标样 ${staleStar.row.fileName}（${reasonTag}），请重新指定代表电池`;
     }
   }
 
@@ -1374,7 +1349,9 @@ export function computeReplicateStats(
         stats[metricKey] = computeMetricStats(eligible.map((m) => readCexMetric(m.row, metricKey)));
       });
 
-      const repCandidates = validMembers.filter((m) => cutoffCycle == null || !m.unreachedCutoff);
+      const repCandidates = validMembers.filter(
+        (m) => (cutoffCycle == null || !m.unreachedCutoff) && m.healthFlag !== "dead",
+      );
       // Prefer an exact live match; never guess between multiple descendants.
       const preferred = pref?.repDigest;
       let effectiveRep = preferred;
@@ -1488,7 +1465,6 @@ function repSourceLabel(src: ReplicateRepSource): string {
   switch (src) {
     case "manual_group": return "手动覆写";
     case "manual_star": return "手动星标";
-    case "auto": return "自动推荐";
     default: return "无";
   }
 }
@@ -1555,7 +1531,7 @@ export const EXPORT_SUMMARY_COLUMNS = [
   "电压衰减均值 (mV)",
   "电压衰减 SD",
   "代表电池",
-  "代表样来源(手动覆写/手动星标/自动推荐/无)",
+  "代表样来源(手动覆写/手动星标/无)",
   "代表样推荐依据",
   "配方/工艺备注",
 ] as const;
@@ -1735,7 +1711,7 @@ export function buildReplicateExportPayload(
       ["排除在测末圈", meta.options.excludeLastCycle ? "是" : "否"],
       ["循环起始圈规则", meta.options.baseCycle != null ? `手动第 ${meta.options.baseCycle} 圈` : "自动跳过活化"],
       ["SD 计算方式", "样本标准差；少于 2 颗电池时不计算"],
-      ["代表样推荐核心指标", "首放比容量 / 末圈比容量 / 保持率（标准化到组中位数偏差最小）"],
+      ["代表样规则", "仅保留手动指定的代表电池（已停用自动推荐）"],
       ["含已剔除电池对照", "否（汇总与图表均不包含已剔除文件，明细表保留记录以便追溯）"],
       ["汇总组数", result.buckets.length],
       ["明细文件总数", detailRows.length],

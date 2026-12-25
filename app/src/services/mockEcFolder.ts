@@ -147,6 +147,30 @@ let active: MockRoot | undefined = roots[roots.length - 1];
 let task: FolderScanTask | null = null;
 let started = 0;
 
+/** 浏览器直接进入总样品库预览时，按需为默认 demo rootId=1 兜底，不干扰无根态单测。 */
+function ensureDemoRoot(rootId: number | null | undefined): boolean {
+  if (active) return rootId == null || active.root.id === rootId;
+  if (rootId === 1 && roots.length === 0) {
+    active = {
+      root: {
+        id: 1,
+        path: "D:\\DemoData",
+        version: 1,
+        seenRevision: 0,
+        issueCount: 0,
+        issues: [],
+        scannedAt: new Date().toISOString(),
+        removed: 0,
+        changes: { new: 0, updated: 0 },
+      },
+      seen: [],
+    };
+    roots.push(active);
+    return true;
+  }
+  return false;
+}
+
 function store() {
   try { localStorage.setItem(key, JSON.stringify(roots)); }
   catch { /* Preview still works if storage is unavailable. */ }
@@ -672,7 +696,7 @@ function handleMockReplicate(cmd: string, payload: Record<string, unknown>): Eng
       const scope = String(payload.scopeKey ?? "");
       const scopeKeys = Array.isArray(payload.scopeKeys) ? (payload.scopeKeys as string[]) : undefined;
       const directKeys = Array.isArray(payload.directKeys) ? (payload.directKeys as string[]) : undefined;
-      if (rootId != null && (!active || active.root.id !== rootId)) {
+      if (rootId != null && !ensureDemoRoot(rootId)) {
         return fail("跟踪文件夹不存在");
       }
       const resolvedByFileId: Record<number, ResolvedCellMeta> = {};
@@ -690,16 +714,18 @@ function handleMockReplicate(cmd: string, payload: Record<string, unknown>): Eng
             customGroupId: findDigestGroupId(rep, file.digest),
           };
         }
-        // Align Hub browser demo AM10-10 (fileId 101) without altering demo file counts.
-        if (matchesScopeFilter("AlMg-10", { scopeKey: scope, scopeKeys, directKeys })) {
-          resolvedByFileId[101] = {
-            fileId: 101,
-            digest: "hub-demo-am10-05c-1",
+        // Align all Hub browser catalog demo records (101–111) without altering demo file counts.
+        for (const catFile of MOCK_HUB_CATALOG_WATCH_FILES) {
+          const folderPath = catFile.key.includes("/") ? catFile.key.slice(0, catFile.key.lastIndexOf("/")) : "";
+          if (!matchesScopeFilter(folderPath, { scopeKey: scope, scopeKeys, directKeys })) continue;
+          resolvedByFileId[catFile.id] = {
+            fileId: catFile.id,
+            digest: catFile.digest,
             historyDigests: [],
-            matchedDigest: "hub-demo-am10-05c-1",
+            matchedDigest: catFile.digest,
             matchSource: "digest",
-            annotation: rep.annotationsByDigest["hub-demo-am10-05c-1"] ?? null,
-            customGroupId: findDigestGroupId(rep, "hub-demo-am10-05c-1"),
+            annotation: rep.annotationsByDigest[catFile.digest] ?? null,
+            customGroupId: findDigestGroupId(rep, catFile.digest),
           };
         }
       }
@@ -1020,7 +1046,8 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
       return ok(listing(String(payload.key ?? "")));
     case "ec.watch_seen": {
       if (Array.isArray(payload.items)) {
-        if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹已切换，请重新选择");
+        const reqRootId = payload.rootId == null ? null : Number(payload.rootId);
+        if (!ensureDemoRoot(reqRootId) || !active) return fail("跟踪文件夹已切换，请重新选择");
         const version = Number(payload.upToVersion ?? payload.version ?? active.root.version);
         const seen = new Set(active.seen);
         const before = seen.size;
@@ -1142,12 +1169,14 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
       return ok(state());
     }
     case "ec.overview_folders": {
-      if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹不存在");
+      const reqRootId = payload.rootId == null ? null : Number(payload.rootId);
+      if (!ensureDemoRoot(reqRootId) || !active) return fail("跟踪文件夹不存在");
       return ok(buildMockFoldersResponse());
     }
     case "ec.watch_unread_summary":
     case "ec.overview_list": {
-      if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹不存在");
+      const reqRootId = payload.rootId == null ? null : Number(payload.rootId);
+      if (!ensureDemoRoot(reqRootId) || !active) return fail("跟踪文件夹不存在");
       const scope = String(payload.scopeKey ?? payload.key ?? "");
       const rawScopeKeys = Array.isArray(payload.scopeKeys) ? (payload.scopeKeys as string[]) : undefined;
       const rawDirectKeys = Array.isArray(payload.directKeys) ? (payload.directKeys as string[]) : undefined;
@@ -1236,7 +1265,8 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
       });
     }
     case "ec.overview_batch": {
-      if (!active || active.root.id !== payload.rootId) return fail("跟踪文件夹不存在");
+      const reqRootId = payload.rootId == null ? null : Number(payload.rootId);
+      if (!ensureDemoRoot(reqRootId) || !active) return fail("跟踪文件夹不存在");
       const ids = Array.isArray(payload.ids) ? (payload.ids as number[]) : [];
       const opts = (payload.options as Partial<OverviewOptions> | undefined) ?? {};
       const items = ids.map((id) => {
@@ -1272,9 +1302,14 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
               plannedRateLabel: "0.5C",
               voltageWindow: "2.7–4.3V",
               measuredVoltageWindow: "2.70–4.30V",
+              firstSqCharge: 204.8,
               firstSqDischarge: 178.4,
               baseSqDischarge: 178.4,
               endSqDischarge: 162.8,
+              firstQCharge: 0.2908,
+              firstQDischarge: 0.2533,
+              baseQDischarge: 0.2533,
+              endQDischarge: 0.2312,
               ice: 87.1,
               retention: 91.3,
               meanEfficiency: 99.6,
@@ -1282,7 +1317,8 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
               startTime: "2026-11-13 10:21:03",
               channel: "006",
               rateStages: [],
-              activationCount: 0,
+              activationCount: 3,
+              activationRange: "1–3",
             },
           } as unknown as OverviewBatchItem;
         }
@@ -1318,31 +1354,33 @@ export function mockEcFolder(cmd: string, payload: Record<string, unknown>): Eng
             }
             return {
               ...baseItem,
-              terminalStatus: "completed",
+              terminalStatus: catFile.id === 107 ? "no_discharge" : catFile.id === 108 ? "protected_or_abnormal" : "completed",
               hasNoDischarge: catFile.id === 107,
               summary: {
                 programType: catFile.id === 102 ? "gitt" : catFile.id === 105 ? "rate_test" : catFile.id === 109 ? "standalone_activation" : "cycling",
                 programTypeLabel: catFile.id === 102 ? "GITT" : catFile.id === 105 ? "倍率测试" : catFile.id === 109 ? "纯活化" : "常规循环",
-                totalCycles: catFile.id === 107 ? 1 : 45,
-                baseCycle: 4,
-                endCycle: catFile.id === 107 ? 1 : 45,
+                totalCycles: catFile.id === 107 ? 1 : catFile.id === 108 ? 6 : 45,
+                baseCycle: catFile.id === 107 ? 1 : 4,
+                endCycle: catFile.id === 107 ? 1 : catFile.id === 108 ? 6 : 45,
                 cutoffReached: false,
                 massMg: 1.4,
-                plannedRateC: 0.5,
-                plannedRateLabel: "0.5C",
+                plannedRateC: catFile.id === 103 || catFile.id === 108 ? 1.0 : 0.5,
+                plannedRateLabel: catFile.id === 103 || catFile.id === 108 ? "1C" : "0.5C",
                 voltageWindow: "2.7–4.3V",
                 measuredVoltageWindow: "2.70–4.30V",
-                firstSqDischarge: catFile.id === 107 ? 0 : 180.5,
-                baseSqDischarge: catFile.id === 107 ? 0 : 180.5,
-                endSqDischarge: catFile.id === 107 ? 0 : 168.2,
-                ice: catFile.id === 107 ? 0 : 87.4,
-                retention: catFile.id === 107 ? null : 93.2,
+                firstSqCharge: catFile.id === 107 ? 12.4 : catFile.id === 108 ? 52.9 : 206.5,
+                firstSqDischarge: catFile.id === 107 ? 0 : catFile.id === 108 ? 6.4 : 180.5,
+                baseSqDischarge: catFile.id === 107 ? 0 : catFile.id === 108 ? 6.4 : 180.5,
+                endSqDischarge: catFile.id === 107 ? 0 : catFile.id === 108 ? 0.4 : 168.2,
+                ice: catFile.id === 107 ? 0 : catFile.id === 108 ? 12.1 : 87.4,
+                retention: catFile.id === 107 ? null : catFile.id === 108 ? 6.2 : 93.2,
                 meanEfficiency: 99.5,
                 lastCycleMayBeRunning: false,
                 startTime: "2026-11-18 09:00:00",
-                channel: "004",
+                channel: catFile.id === 108 ? "033" : "004",
                 rateStages: [],
-                activationCount: catFile.id === 109 ? 3 : 0,
+                activationCount: catFile.id === 109 ? 3 : 3,
+                activationRange: "1–3",
               },
             } as unknown as OverviewBatchItem;
           }

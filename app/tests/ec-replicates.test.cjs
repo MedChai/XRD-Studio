@@ -269,10 +269,12 @@ test('isolates unreached cutoff cells from endpoint denominators while keeping f
   approx(b.stats.endSqDischarge.mean, 162);
   assert.equal(b.stats.retention.n, 2);
   approx(b.stats.retention.mean, 91);
-  assert.notEqual(b.rep.row.fileId, 3);
+  // Item 31: auto-representative is disabled globally; no manual rep -> null
+  assert.equal(b.rep, null);
+  assert.equal(b.repSource, 'none');
 });
 
-test('representative recommendation uses median distance, respects manual priority, and warns on stale manual rep', () => {
+test('representative selection is strictly manual (no auto fallback), respects priority, and warns on stale manual rep', () => {
   const d1 = '1'.repeat(64);
   const d2 = '2'.repeat(64);
   const d3 = '3'.repeat(64);
@@ -283,10 +285,11 @@ test('representative recommendation uses median distance, respects manual priori
   ];
   const hubContext = makeHub(rows, { 1: 10, 2: 10, 3: 10 });
 
+  // No manual rep marked -> strictly rep === null, repSource === 'none'
   const autoRes = rep.computeReplicateStats(rows, rep.emptyReplicateMeta(), { options: DEFAULT_OPTS, hubContext });
-  assert.equal(autoRes.buckets[0].rep.row.fileId, 2);
-  assert.equal(autoRes.buckets[0].repSource, 'auto');
-  approx(autoRes.buckets[0].repDistance, 0);
+  assert.equal(autoRes.buckets[0].rep, null);
+  assert.equal(autoRes.buckets[0].repSource, 'none');
+  assert.equal(autoRes.buckets[0].members.some((m) => m.isRep), false);
 
   const starMeta = rep.emptyReplicateMeta();
   starMeta.annotationsByDigest[d3] = makeAnn(d3, { starred: true, starredAt: '2026-12-20T01:00:00Z' });
@@ -300,7 +303,7 @@ test('representative recommendation uses median distance, respects manual priori
   assert.equal(grpRes.buckets[0].rep.row.fileId, 1);
   assert.equal(grpRes.buckets[0].repSource, 'manual_group');
 
-  // Excluding manual group rep triggers automatic fallback + warning
+  // Excluding manual group rep falls back to manual_star (if present) + warning
   // Item 22: excluded cells NEVER re-enter denominator even if legacy includeExcluded flag is passed
   starMeta.annotationsByDigest[d1] = makeAnn(d1, { excluded: true, excludeReason: '短路' });
   const fbRes = rep.computeReplicateStats(rows, starMeta, { options: DEFAULT_OPTS, includeExcluded: true, hubContext });
@@ -310,10 +313,11 @@ test('representative recommendation uses median distance, respects manual priori
   assert.equal(fbRes.buckets[0].excludedCount, 1);
   assert.match(fbRes.buckets[0].repFallbackWarning, /low\.cex/);
 
+  // Excluding remaining manual star -> NO auto fallback (rep === null, repSource === 'none')
   starMeta.annotationsByDigest[d3] = makeAnn(d3, { starred: true, excluded: true, excludeReason: '漏液' });
   const fbRes2 = rep.computeReplicateStats(rows, starMeta, { options: DEFAULT_OPTS, includeExcluded: true, hubContext });
-  assert.equal(fbRes2.buckets[0].rep.row.fileId, 2);
-  assert.equal(fbRes2.buckets[0].repSource, 'auto');
+  assert.equal(fbRes2.buckets[0].rep, null);
+  assert.equal(fbRes2.buckets[0].repSource, 'none');
   assert.equal(fbRes2.buckets[0].n, 1);
   assert.equal(fbRes2.buckets[0].excludedCount, 2);
   assert.equal(fbRes2.buckets[0].stats.endSqDischarge.sd, null);
@@ -366,7 +370,8 @@ test('buildReplicateExportPayload builds 3 exact sheets with Hub metadata and nu
   const repIdx = exported.summarySheet.columns.indexOf('代表电池');
   assert.equal(row[srcIdx], '总样品库');
   assert.equal(row[endSdIdx], null);
-  assert.equal(row[repIdx], 'only.cex');
+  // Item 31: auto-rep disabled -> unstarred single cell is not auto-marked as representative
+  assert.equal(row[repIdx], '');
 
   const exclDetail = exported.detailSheet.rows.find((r) => r[2] === 'bad.cex');
   const reasonIdx = exported.detailSheet.columns.indexOf('剔除理由(含历史保留)');

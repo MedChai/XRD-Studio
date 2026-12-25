@@ -374,6 +374,11 @@ Inspector 参数预设区、峰表双击左界/右界。
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
   v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
   `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **0.7.7 档案页双散点与卡片重构、全软件取消自动代表（基于 v0.7.6，业务库维持 `SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1`）**:
+  - **总样品库「档案」页四段式重构**:顶部压缩为 `36px` 液态玻璃双胶囊悬浮样品头（与左侧三页签胶囊齐平，配方与工艺备注收进浮层）；`ArchiveDualScatter.tsx` 左右双预览散点图取代文字版性能速览（左默认首放比容量 vs 首效、右默认循环首圈容量 vs 容量保持率，带预设切换、工况筛选、默认隐藏极低容量/死电池防压缩量程、三方悬停/点击联动及非循环自动收起）；单行现代分类与变化切换栏（默认仅展示常规循环，右侧收口变化筛选/标已读/剔除站/暂时找不到）；`ArchiveRecordCard.tsx` 升级为 2–3 列长方形信息卡片网格（常规循环直出首充/首放/首效与循环首圈/末圈/保持率 6 项核心指标含圈号与缺质量切 `mAh`，死电池灰化沉底并附一键移入剔除站，其余 6 类测试各自匹配专属指标卡片）。
+  - **全软件取消自动代表**:档案页、性能总览表格/图表（`replicates.ts`、`ReplicateTable.tsx`、`ReplicateChart.tsx`、`SlimTable.tsx`、`SlimOverviewPage.tsx`）及导出统一仅认用户手动星标代表电池，手动星标实时同步卡片与双散点图。
+  - **轻摘要 v2 零重解析升级**:`hub_store.py` 轻摘要补齐 `firstSqCharge`/`baseCycle`/`baseSqDischarge`/`endCycle`/`activationCount`（`v=2`），老库从已有 `ec_tier1_cache` 毫秒级回填、不触发 LAND SDK 重解析。
+  - **回归测试增量**:`engine/tests/test_item31_archive_snapshot.py` 与 `app/tests/item31-archive-redesign.test.cjs`。
 - **0.7.6 总样品库体验优化、收件箱百倍提速与 UI 规范全面收口（基于 v0.7.5，业务库维持 `SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1`）**:
   - **档案/收件箱体验与新旧数据分流**:档案页去除「范围外」切片（始终完整展示已归档文件与成绩）并修复侧栏右键污染共享范围；收件箱按含测试程序的直接子文件夹命名打包且仅展示待归类新文件；档案左侧栏与样品内支持「新加入 / 已更新」分开标示、快速筛选、「本样标为已读」及剔除站实时同步；总览「新数据」拆解未归类 / 已归档新加入 / 已归档已更新。
   - **收件箱归类百倍提速与流畅连贯重构**:后端 `ec_cache.py` 新增 `ec_tier1_summary` 轻摘要缓存与 5000 条内存 LRU（不升 `SCHEMA_VERSION` / `CEX_TIER1_SCHEMA_VER`），`hub_store.py` 合并冗余 IPC 并支持 `hub.ec_link(hydrate=False)`、`db.py` 启用 WAL `PRAGMA synchronous=NORMAL`（181 份真实数据实测单次归类后端 ~623 ms → ~4 ms）；前端新增 `app/src/features/hub/optimistic.ts`，实现 0 ms 乐观移除 + FIFO 顺序队列 + 精准回滚 + `1-9` 快捷槽常驻不跳高 + 不自动选下一张 + 保持磁吸模式。

@@ -46,6 +46,7 @@ MAX_NAME_LEN = 80
 MAX_TEXT_LEN = 1000
 MAX_BATCH = 500
 SUMMARY_MEM_CACHE_LIMIT = 5000
+HUB_CEX_SUMMARY_VER = 2
 _SUPPORTED_KINDS = ("cex", "CV", "EIS")
 
 # ---------- Stem cleaning & conflict hint heuristics (inbox suggestion only) ----------
@@ -548,7 +549,7 @@ def cex_tier1_to_hub_summary(data: dict) -> dict:
 
     if total <= 0:
         return {
-            "v": 1,
+            "v": HUB_CEX_SUMMARY_VER,
             "programType": "unknown",
             "programTypeLabel": "待核/未分类",
             "plannedSummary": "",
@@ -561,8 +562,13 @@ def cex_tier1_to_hub_summary(data: dict) -> dict:
             "clockSuspicious": is_clock_suspicious(start_time),
             "massMg": mass_mg if has_mass else None,
             "totalCycles": 0,
+            "firstSqCharge": None,
             "firstSqDischarge": None,
+            "baseCycle": None,
+            "baseSqDischarge": None,
+            "endCycle": None,
             "endSqDischarge": None,
+            "activationCount": 0,
             "ice": None,
             "retention": None,
             "terminalStatus": "no_discharge",
@@ -587,10 +593,12 @@ def cex_tier1_to_hub_summary(data: dict) -> dict:
     measured_win = compute_measured_voltage_window(adapter, total)
 
     q_dis_list = [_finite_float(v) for v in (cycles.get("qDischarge") or [])]
+    sq_chg_list = [_finite_float(v) for v in (cycles.get("sqCharge") or [])] if has_mass else []
     sq_dis_list = [_finite_float(v) for v in (cycles.get("sqDischarge") or [])] if has_mass else []
     eff_list = [_finite_float(v) for v in (cycles.get("efficiency") or [])]
 
     first_q_dis = q_dis_list[0] if q_dis_list else None
+    first_sq_chg = sq_chg_list[0] if sq_chg_list else None
     first_sq_dis = sq_dis_list[0] if sq_dis_list else None
     ice = eff_list[0] if eff_list else None
 
@@ -605,14 +613,28 @@ def cex_tier1_to_hub_summary(data: dict) -> dict:
         if qd is not None and qd > 0:
             end_idx = i
             break
+    end_cycle = (end_idx + 1) if end_idx is not None else None
     end_sq_dis = (sq_dis_list[end_idx] if (has_mass and end_idx is not None and end_idx < len(sq_dis_list)) else None)
 
     base_cycle = proto.get("baseCycle")
+    base_sq_dis = (
+        sq_dis_list[base_cycle - 1]
+        if (has_mass and base_cycle is not None and 1 <= base_cycle <= len(sq_dis_list))
+        else None
+    )
+    activation_cycles = proto.get("activationCycles") or []
+    activation_count = len(activation_cycles)
     retention = None
-    if has_mass and base_cycle is not None and end_idx is not None and 1 <= base_cycle <= len(sq_dis_list):
-        b_sq = sq_dis_list[base_cycle - 1]
-        if b_sq is not None and b_sq > 0 and end_sq_dis is not None and (end_idx + 1) >= base_cycle:
-            retention = float(end_sq_dis / b_sq * 100.0)
+    if (
+        has_mass
+        and base_cycle is not None
+        and end_idx is not None
+        and base_sq_dis is not None
+        and base_sq_dis > 0
+        and end_sq_dis is not None
+        and (end_idx + 1) >= base_cycle
+    ):
+        retention = float(end_sq_dis / base_sq_dis * 100.0)
 
     probe = {
         "totalCycles": total,
@@ -633,7 +655,7 @@ def cex_tier1_to_hub_summary(data: dict) -> dict:
     )
 
     return {
-        "v": 1,
+        "v": HUB_CEX_SUMMARY_VER,
         "programType": proto.get("programType", "unknown"),
         "programTypeLabel": proto.get("programTypeLabel", "待核/未分类"),
         "plannedSummary": proto.get("plannedSummary", ""),
@@ -646,8 +668,13 @@ def cex_tier1_to_hub_summary(data: dict) -> dict:
         "clockSuspicious": is_clock_suspicious(start_time),
         "massMg": mass_mg if has_mass else None,
         "totalCycles": total,
+        "firstSqCharge": first_sq_chg,
         "firstSqDischarge": first_sq_dis,
+        "baseCycle": base_cycle,
+        "baseSqDischarge": base_sq_dis,
+        "endCycle": end_cycle,
         "endSqDischarge": end_sq_dis,
+        "activationCount": activation_count,
         "ice": ice,
         "retention": retention,
         "terminalStatus": terminal,
@@ -731,6 +758,18 @@ class HubStore:
     def _summary_from_tier1(self, kind: str, data: dict) -> dict | None:
         return tier1_to_hub_summary(kind, data)
 
+    @staticmethod
+    def _is_fresh_summary(kind: str, summary: dict | None) -> bool:
+        if not isinstance(summary, dict):
+            return False
+        if kind == "cex":
+            try:
+                ver = int(summary.get("v") or 1)
+            except (TypeError, ValueError):
+                return False
+            return ver >= HUB_CEX_SUMMARY_VER
+        return True
+
     def _prefetch_summaries(
         self,
         pairs: list[tuple[str, str]],
@@ -745,12 +784,15 @@ class HubStore:
             return {}
 
         resolved: dict[tuple[str, str], dict] = {}
+        stale_fallbacks: dict[tuple[str, str], dict] = {}
         missing: list[tuple[str, str]] = []
         for digest, kind in unique_pairs:
             mem = self._get_mem_summary(digest, kind)
-            if mem is not None:
+            if self._is_fresh_summary(kind, mem):
                 resolved[(digest, kind)] = mem
             else:
+                if isinstance(mem, dict):
+                    stale_fallbacks[(digest, kind)] = mem
                 missing.append((digest, kind))
 
         disk_cache = getattr(self.cex, "disk_cache", None)
@@ -762,10 +804,12 @@ class HubStore:
             still_missing: list[tuple[str, str]] = []
             for pair in missing:
                 summary = disk_hits.get(pair)
-                if summary is not None:
+                if self._is_fresh_summary(pair[1], summary):
                     self._put_mem_summary(pair[0], pair[1], summary)
                     resolved[pair] = summary
                 else:
+                    if isinstance(summary, dict):
+                        stale_fallbacks[pair] = summary
                     still_missing.append(pair)
             missing = still_missing
 
@@ -792,6 +836,10 @@ class HubStore:
                     to_persist.append((digest, kind, summary))
             except Exception:
                 continue
+
+        for pair, fallback in stale_fallbacks.items():
+            if pair not in resolved:
+                resolved[pair] = fallback
 
         if to_persist and disk_cache is not None and hasattr(disk_cache, "put_summary_batch"):
             with contextlib.suppress(Exception):
