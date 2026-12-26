@@ -851,7 +851,7 @@ function Archive({ sample }: { sample: HubSample }) {
                 data-empty={count === 0 ? "true" : undefined}
                 onClick={() => setUserPickedTab(key)}
               >
-                <span>{tabLabel(key)}</span>
+                <span title={tabLabel(key)}>{p.compact.tabs[key]}</span>
                 <span className="hub-archive-tab-count">{count}</span>
               </button>
             );
@@ -863,7 +863,7 @@ function Archive({ sample }: { sample: HubSample }) {
             <div className="flex items-center gap-1" data-archive-change-filter="true">
               <button
                 type="button"
-                className="hub-chip h-[24px] px-2 text-[11px]"
+                className="hub-chip h-[22px] px-1.5 text-[11px]"
                 aria-pressed={changeFilter === "all"}
                 data-archive-filter="all"
                 onClick={() => setChangeFilter("all")}
@@ -873,23 +873,23 @@ function Archive({ sample }: { sample: HubSample }) {
               {perf.updatedCount > 0 && (
                 <button
                   type="button"
-                  className="hub-chip h-[24px] px-2 text-[11px]"
+                  className="hub-chip h-[22px] px-1.5 text-[11px]"
                   aria-pressed={changeFilter === "updated"}
                   data-archive-filter="updated"
                   onClick={() => setChangeFilter(changeFilter === "updated" ? "all" : "updated")}
                 >
-                  {p.onlyUpdated(perf.updatedCount)}
+                  {p.compact.updateCount(perf.updatedCount)}
                 </button>
               )}
               {perf.newCount > 0 && (
                 <button
                   type="button"
-                  className="hub-chip h-[24px] px-2 text-[11px]"
+                  className="hub-chip h-[22px] px-1.5 text-[11px]"
                   aria-pressed={changeFilter === "new"}
                   data-archive-filter="new"
                   onClick={() => setChangeFilter(changeFilter === "new" ? "all" : "new")}
                 >
-                  {p.onlyNew(perf.newCount)}
+                  {p.badgeNew(perf.newCount)}
                 </button>
               )}
             </div>
@@ -898,19 +898,20 @@ function Archive({ sample }: { sample: HubSample }) {
           {unreadFileItems.length > 0 && (
             <button
               type="button"
-              className="hub-action h-[24px] px-2 text-[11px] text-[var(--accent)]"
+              className="hub-action h-[22px] px-1.5 text-[11px] text-[var(--accent)]"
               disabled={markingSeen}
               data-archive-mark-seen="true"
+              title={p.markSampleSeen}
               onClick={() => void handleMarkSampleSeen()}
             >
-              {p.markSampleSeen}
+              {p.compact.markSeen}
             </button>
           )}
 
           {activeTab === "xrd" && (
             <button
               type="button"
-              className="hub-action h-[24px] px-2 text-[11px] text-[var(--accent)]"
+              className="hub-action h-[22px] px-1.5 text-[11px] text-[var(--accent)]"
               onClick={() => openInbox("xrd")}
             >
               <Plus size={12} />
@@ -921,12 +922,12 @@ function Archive({ sample }: { sample: HubSample }) {
           {perf.counts.excluded > 0 && (
             <button
               type="button"
-              className="hub-chip h-[24px] px-2 text-[11px]"
+              className="hub-chip h-[22px] px-1.5 text-[11px]"
               data-archive-open-bin="true"
               onClick={() => void openExcludedBin()}
             >
               <Trash2 size={11} />
-              <span>{p.excluded}</span>
+              <span>{p.compact.bin}</span>
               <span className="tabular-nums opacity-75">{perf.counts.excluded}</span>
             </button>
           )}
@@ -934,13 +935,13 @@ function Archive({ sample }: { sample: HubSample }) {
           {perf.counts.offline > 0 && (
             <button
               type="button"
-              className="hub-chip h-[24px] px-2 text-[11px]"
+              className="hub-chip h-[22px] px-1.5 text-[11px]"
               aria-pressed={offlineOpen}
               data-archive-offline-toggle="true"
               onClick={() => setOfflineOpen((v) => !v)}
             >
               <CloudOff size={11} />
-              <span>{p.offline}</span>
+              <span>{p.compact.offline}</span>
               <span className="tabular-nums opacity-75">{perf.counts.offline}</span>
             </button>
           )}

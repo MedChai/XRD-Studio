@@ -27,6 +27,7 @@ import type { LinkChangeKind } from "./performance/buildSamplePerformance";
 
 const ap = t.archivePerformance;
 const copy = HUB_COPY;
+const short = ap.compact;
 
 export type RetentionTone = "high" | "mid" | "low" | "neutral";
 
@@ -70,32 +71,34 @@ export function extractCyclingCardMetrics(link: HubEcLink, row?: OverviewRow): C
     row && row.state === "ok" && !row.stale && isCexSummary(row) ? row.summary : null;
   const snap = link.summary ?? {};
 
-  const massMg = finiteOrNull(liveCex?.massMg ?? snap.massMg);
+  const source = liveCex ?? snap;
+  const massMg = finiteOrNull(source.massMg);
   const hasMass = massMg != null && massMg > 0;
   const missingMass = !hasMass;
   const unit: "mAh/g" | "mAh" = hasMass ? "mAh/g" : "mAh";
 
   const firstCharge = hasMass
-    ? finiteOrNull(liveCex?.firstSqCharge ?? snap.firstSqCharge)
+    ? finiteOrNull(source.firstSqCharge)
     : finiteOrNull(liveCex?.firstQCharge);
   const firstDischarge = hasMass
-    ? finiteOrNull(liveCex?.firstSqDischarge ?? snap.firstSqDischarge)
+    ? finiteOrNull(source.firstSqDischarge)
     : finiteOrNull(liveCex?.firstQDischarge);
-  const ice = finiteOrNull(liveCex?.ice ?? snap.ice);
-  const baseCycle = finiteOrNull(liveCex?.baseCycle ?? snap.baseCycle);
+  const ice = finiteOrNull(source.ice);
+  const baseCycle = finiteOrNull(source.baseCycle);
   const baseDischarge = hasMass
-    ? finiteOrNull(liveCex?.baseSqDischarge ?? snap.baseSqDischarge)
+    ? finiteOrNull(source.baseSqDischarge)
     : finiteOrNull(liveCex?.baseQDischarge);
-  const endCycle = finiteOrNull(liveCex?.endCycle ?? snap.endCycle ?? snap.totalCycles);
+  const endCycle = finiteOrNull(source.endCycle === undefined && !liveCex ? snap.totalCycles : source.endCycle);
   const endDischarge = hasMass
-    ? finiteOrNull(liveCex?.endSqDischarge ?? snap.endSqDischarge)
+    ? finiteOrNull(source.endSqDischarge)
     : finiteOrNull(liveCex?.endQDischarge);
-  const retention = finiteOrNull(liveCex?.retention ?? snap.retention);
-  const activationCount = finiteOrNull(liveCex?.activationCount ?? snap.activationCount);
+  const retention = finiteOrNull(source.retention);
+  const activationCount = finiteOrNull(source.activationCount);
 
-  const rateLabel = liveCex?.plannedRateC != null && liveCex.plannedRateC > 0
-    ? `${Number(liveCex.plannedRateC.toFixed(4))}C`
-    : (liveCex?.plannedRateLabel || snap.plannedRateLabel || (snap.plannedRateC != null ? `${Number(snap.plannedRateC.toFixed(4))}C` : ""));
+  const rate = liveCex?.plannedRateC ?? snap.plannedRateC;
+  const rateLabel = rate != null && rate > 0
+    ? `${Number(rate.toFixed(4))}C`
+    : (liveCex?.plannedRateLabel || snap.plannedRateLabel || "");
   const voltageWindow = (liveCex?.voltageWindow || liveCex?.measuredVoltageWindow || snap.voltageWindow || snap.measuredVoltageWindow || "").trim();
   const channel = String(liveCex?.channel ?? snap.channel ?? "").trim();
   const running = Boolean(liveCex?.lastCycleMayBeRunning);
@@ -149,332 +152,129 @@ export interface ArchiveRecordCardProps {
   onRetry?: () => void;
 }
 
-function CyclingMetricsBody({
-  link,
-  row,
-  isNoDischarge,
-  pending,
-  failed,
-  onRetry,
-}: {
-  link: HubEcLink;
-  row?: OverviewRow;
-  isNoDischarge: boolean;
-  pending: boolean;
-  failed: boolean;
-  onRetry?: () => void;
+function Metric({ label, value, title = label, unit = "", tone }: {
+  label: string;
+  value: string;
+  title?: string;
+  unit?: string;
+  tone?: RetentionTone;
 }) {
-  const m = useMemo(() => extractCyclingCardMetrics(link, row), [link, row]);
-  const capDigits = m.unit === "mAh" ? 3 : 1;
-
-  const subMeta = [
-    m.rateLabel,
-    m.voltageWindow,
-    m.channel ? ap.channelPrefix(m.channel) : "",
-    m.activationCount != null && m.activationCount > 0 ? ap.activation(m.activationCount) : "",
-    m.massMg != null ? ap.massUnit(m.massMg) : "",
-  ].filter(Boolean);
-
   return (
-    <>
-      <div className="hub-archive-card-sub">
-        {subMeta.length > 0 ? (
-          <span className="truncate">{subMeta.join(" · ")}</span>
-        ) : (
-          <span className="hub-muted">{ap.unknown}</span>
-        )}
-        {m.running && (
-          <span className="hub-archive-running-pill">
-            <span className="hub-archive-running-dot" aria-hidden="true" />
-            {ap.running}
-          </span>
-        )}
-        {m.missingMass && !isNoDischarge && (
-          <span className="hub-inline-chip hub-inline-chip-warn">{ap.missingMassShort}</span>
-        )}
-        {pending && <span className="hub-muted text-[11px]">{ap.pending}</span>}
-        {failed && onRetry && (
-          <button type="button" className="hub-action h-5 px-1 text-[11px] text-[var(--accent)]" onClick={onRetry}>
-            <RefreshCw size={10} />
-            {ap.retry}
-          </button>
-        )}
-      </div>
-
-      <div className="hub-archive-kpi-grid" data-archive-cycling-kpis="true">
-        <div className="hub-archive-kpi-cell">
-          <span className="hub-archive-kpi-label">{ap.firstCharge}</span>
-          <span className="hub-archive-kpi-val">
-            {fmt(m.firstCharge, capDigits)}
-            {m.firstCharge != null && <span className="hub-archive-kpi-unit">{m.unit}</span>}
-          </span>
-        </div>
-        <div className="hub-archive-kpi-cell">
-          <span className="hub-archive-kpi-label">{ap.firstDischarge}</span>
-          <span className="hub-archive-kpi-val">
-            {fmt(m.firstDischarge, capDigits)}
-            {m.firstDischarge != null && <span className="hub-archive-kpi-unit">{m.unit}</span>}
-          </span>
-        </div>
-        <div className="hub-archive-kpi-cell">
-          <span className="hub-archive-kpi-label">{ap.iceKpi}</span>
-          <span className="hub-archive-kpi-val">
-            {fmt(m.ice, 1)}
-            {m.ice != null && <span className="hub-archive-kpi-unit">%</span>}
-          </span>
-        </div>
-        <div className="hub-archive-kpi-cell">
-          <span className="hub-archive-kpi-label">{ap.cycleStart(m.baseCycle)}</span>
-          <span className="hub-archive-kpi-val">
-            {fmt(m.baseDischarge, capDigits)}
-            {m.baseDischarge != null && <span className="hub-archive-kpi-unit">{m.unit}</span>}
-          </span>
-        </div>
-        <div className="hub-archive-kpi-cell">
-          <span className="hub-archive-kpi-label">{ap.cycleEnd(m.endCycle)}</span>
-          <span className="hub-archive-kpi-val">
-            {fmt(m.endDischarge, capDigits)}
-            {m.endDischarge != null && <span className="hub-archive-kpi-unit">{m.unit}</span>}
-          </span>
-        </div>
-        <div className="hub-archive-kpi-cell">
-          <span className="hub-archive-kpi-label">{ap.retentionKpi}</span>
-          <span className="hub-archive-kpi-val" data-retention-tone={m.retentionTone}>
-            {fmt(m.retention, 1)}
-            {m.retention != null && <span className="hub-archive-kpi-unit">%</span>}
-          </span>
-        </div>
-      </div>
-    </>
+    <div className="hub-archive-kpi-cell" title={`${title} ${value} ${unit}`.trim()}>
+      <span className="hub-archive-kpi-label">{label}</span>
+      <span className="hub-archive-kpi-val" data-retention-tone={tone}>{value}</span>
+    </div>
   );
 }
 
-function NonCyclingMetricsBody({
-  link,
-  row,
-  group,
-}: {
-  link: HubEcLink;
-  row?: OverviewRow;
-  group: HubEcGroup;
-}) {
+function CardMetrics({ link, row, group, pending, failed, onRetry }: Pick<ArchiveRecordCardProps,
+  "link" | "row" | "group" | "pending" | "failed" | "onRetry">) {
   const snap = link.summary ?? {};
-  const liveCex: CexOverviewSummary | null = row && row.state === "ok" && !row.stale && isCexSummary(row) ? row.summary : null;
-  const liveCv: CvOverviewSummary | null = row && row.state === "ok" && !row.stale && isCvSummary(row) ? row.summary : null;
-  const liveEis: EisOverviewSummary | null = row && row.state === "ok" && !row.stale && isEisSummary(row) ? row.summary : null;
-
-  if (group === "rate_test") {
-    const stages = liveCex?.rateStages ?? [];
-    const hasMass = (liveCex?.massMg ?? snap.massMg ?? 0) > 0;
-    const unit = hasMass ? "mAh/g" : "mAh";
-    const capDigits = hasMass ? 1 : 3;
-    const win = liveCex?.voltageWindow || snap.voltageWindow || "";
-    const ch = liveCex?.channel || snap.channel || "";
-    const firstDis = hasMass
-      ? finiteOrNull(liveCex?.firstSqDischarge ?? snap.firstSqDischarge)
-      : finiteOrNull(liveCex?.firstQDischarge);
-    const endDis = hasMass
-      ? finiteOrNull(liveCex?.endSqDischarge ?? snap.endSqDischarge)
-      : finiteOrNull(liveCex?.endQDischarge);
-    const ice = finiteOrNull(liveCex?.ice ?? snap.ice);
-    return (
+  const live = row?.state === "ok" && !row.stale ? row : undefined;
+  const cex = live && isCexSummary(live) ? live.summary : null;
+  const cv: CvOverviewSummary | null = live && isCvSummary(live) ? live.summary : null;
+  const eis: EisOverviewSummary | null = live && isEisSummary(live) ? live.summary : null;
+  const m = useMemo(() => extractCyclingCardMetrics(link, row), [link, row]);
+  const digits = m.missingMass ? 3 : 1;
+  const percent = (value: number | null) => value == null ? "—" : `${fmt(value)}%`;
+  const stages = cex?.rateStages ?? [];
+  const activation = m.activationCount ?? (group === "activation" ? snap.totalCycles : null);
+  let info = [
+    m.rateLabel || (stages.length && group === "rate_test" ? ap.stages(stages.length) : ""),
+    m.voltageWindow.replace(/\s+/g, ""),
+    m.channel && short.channel(m.channel),
+    activation != null && activation > 0 && short.activation(activation),
+    !m.missingMass && m.massMg != null && short.mass(m.massMg),
+  ].filter(Boolean).join(" · ");
+  let unit: string = m.unit;
+  let metrics;
+  if (group === "cycling" || group === "activation" || (group === "rate_test" && !stages.length)) {
+    metrics = (
       <>
-        <div className="hub-archive-card-sub">
-          <span className="truncate">
-            {[snap.plannedRateLabel || (stages.length > 0 ? ap.stages(stages.length) : ""), win, ch ? ap.channelPrefix(ch) : ""].filter(Boolean).join(" · ") || ap.unknown}
-          </span>
-          {!hasMass && <span className="hub-inline-chip hub-inline-chip-warn">{ap.missingMassShort}</span>}
-        </div>
-        {stages.length > 0 ? (
-          <div className="flex flex-wrap gap-1.5 pt-1">
-            {stages.slice(0, 6).map((st, idx) => {
-              const rateText = st.cRate != null && st.cRate > 0
-                ? `${Number(st.cRate.toFixed(3))}C`
-                : st.specificCurrentMaG != null
-                  ? `${Number(st.specificCurrentMaG.toFixed(1))} mA/g`
-                  : `${Number(st.currentMa.toFixed(3))} mA`;
-              const stageCap = hasMass ? st.meanDischargeSq : st.meanDischargeQ;
-              return (
-                <span key={`${rateText}-${idx}`} className="hub-archive-stage-pill">
-                  <span className="text-[var(--text-secondary)]">{rateText}</span>
-                  <span className="font-semibold tabular-nums text-[var(--text-primary)]">
-                    {stageCap != null && Number.isFinite(stageCap) ? `${stageCap.toFixed(capDigits)}` : "—"}
-                  </span>
-                </span>
-              );
-            })}
-          </div>
+        {group === "rate_test" ? (
+          <Metric label={ap.dualScatter.cycleEndShort} title={ap.last} value={fmt(m.endDischarge, digits)} unit={unit} />
         ) : (
-          <div className="hub-archive-kpi-grid hub-archive-kpi-grid-3">
-            <div className="hub-archive-kpi-cell">
-              <span className="hub-archive-kpi-label">{ap.firstDischarge}</span>
-              <span className="hub-archive-kpi-val">
-                {fmt(firstDis, capDigits)}
-                {firstDis != null && <span className="hub-archive-kpi-unit">{unit}</span>}
-              </span>
-            </div>
-            <div className="hub-archive-kpi-cell">
-              <span className="hub-archive-kpi-label">{ap.ice}</span>
-              <span className="hub-archive-kpi-val">
-                {fmt(ice)}
-                {ice != null && <span className="hub-archive-kpi-unit">%</span>}
-              </span>
-            </div>
-            <div className="hub-archive-kpi-cell">
-              <span className="hub-archive-kpi-label">{ap.last}</span>
-              <span className="hub-archive-kpi-val">
-                {fmt(endDis, capDigits)}
-                {endDis != null && <span className="hub-archive-kpi-unit">{unit}</span>}
-              </span>
-            </div>
-          </div>
+          <Metric label={short.charge} title={ap.firstCharge} value={fmt(m.firstCharge, digits)} unit={unit} />
+        )}
+        <Metric label={ap.first} title={ap.firstDischarge} value={fmt(m.firstDischarge, digits)} unit={unit} />
+        <Metric label={ap.ice} title={ap.iceKpi} value={percent(m.ice)} />
+        {group === "cycling" && (
+          <>
+            <Metric label={m.baseCycle == null ? ap.dualScatter.cycleStartShort : `C${m.baseCycle}`}
+              title={ap.cycleStart(m.baseCycle)} value={fmt(m.baseDischarge, digits)} unit={unit} />
+            <Metric label={m.endCycle == null ? ap.dualScatter.cycleEndShort : `C${m.endCycle}`}
+              title={ap.cycleEnd(m.endCycle)} value={fmt(m.endDischarge, digits)} unit={unit} />
+            <Metric label={ap.retention} title={ap.retentionKpi} value={percent(m.retention)} tone={m.retentionTone} />
+          </>
         )}
       </>
     );
-  }
-
-  if (group === "gitt") {
-    const win = liveCex?.voltageWindow || snap.voltageWindow || "";
-    const ch = liveCex?.channel || snap.channel || "";
-    const qualityText = liveCex?.gittQuality === "abnormal"
-      ? ap.abnormal
-      : liveCex?.gittQuality === "normal"
-        ? ap.normal
-        : snap.plannedSummary || ap.unknown;
-    return (
+  } else if (group === "rate_test") {
+    metrics = stages.slice(0, 6).map((stage, i) => {
+      const rate = stage.cRate != null && stage.cRate > 0
+        ? `${Number(stage.cRate.toFixed(3))}C`
+        : stage.specificCurrentMaG != null
+          ? `${Number(stage.specificCurrentMaG.toFixed(1))} mA/g`
+          : `${Number(stage.currentMa.toFixed(3))} mA`;
+      const cap = m.missingMass ? stage.meanDischargeQ : stage.meanDischargeSq;
+      return <Metric key={i} label={rate} value={fmt(cap, digits)} unit={unit} />;
+    });
+  } else if (group === "gitt") {
+    const quality = cex?.gittQuality === "abnormal" ? ap.abnormal : cex?.gittQuality === "normal" ? ap.normal : "—";
+    info = info || snap.plannedSummary || "";
+    metrics = (
       <>
-        <div className="hub-archive-card-sub">
-          <span className="truncate">{[snap.plannedRateLabel, win, ch ? ap.channelPrefix(ch) : ""].filter(Boolean).join(" · ") || ap.unknown}</span>
-        </div>
-        <div className="hub-archive-kpi-grid hub-archive-kpi-grid-3">
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{ap.pulse}</span>
-            <span className="hub-archive-kpi-val">
-              {liveCex?.gittFirstPulseCycle != null ? ap.cycle(liveCex.gittFirstPulseCycle) : "—"}
-            </span>
-          </div>
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{ap.last}</span>
-            <span className="hub-archive-kpi-val">{fmt(liveCex?.endSqDischarge ?? snap.endSqDischarge)}</span>
-          </div>
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{copy.ec.groups.gitt}</span>
-            <span className="hub-archive-kpi-val text-[12px]">{qualityText}</span>
-          </div>
-        </div>
+        <Metric label={short.pulse} title={ap.pulse} value={cex?.gittFirstPulseCycle != null ? `C${cex.gittFirstPulseCycle}` : "—"} />
+        <Metric label={ap.dualScatter.cycleEndShort} title={ap.last} value={fmt(m.endDischarge, digits)} unit={unit} />
+        <Metric label="GITT" value={quality} />
       </>
     );
-  }
-
-  if (group === "activation") {
-    const actCount = liveCex?.activationCount ?? snap.activationCount ?? snap.totalCycles ?? null;
-    const hasMass = (liveCex?.massMg ?? snap.massMg ?? 0) > 0;
-    const unit = hasMass ? "mAh/g" : "mAh";
-    const capDigits = hasMass ? 1 : 3;
-    const firstChg = hasMass
-      ? finiteOrNull(liveCex?.firstSqCharge ?? snap.firstSqCharge)
-      : finiteOrNull(liveCex?.firstQCharge);
-    const firstDis = hasMass
-      ? finiteOrNull(liveCex?.firstSqDischarge ?? snap.firstSqDischarge)
-      : finiteOrNull(liveCex?.firstQDischarge);
-    const ice = finiteOrNull(liveCex?.ice ?? snap.ice);
-    const win = liveCex?.voltageWindow || snap.voltageWindow || "";
-    const ch = liveCex?.channel || snap.channel || "";
-    return (
+  } else if (group === "cv") {
+    const scan = cv ? cv.scanRateVs : snap.scanRateVs;
+    info = cv ? `${fmt(cv.potentialMinV, 2)}–${fmt(cv.potentialMaxV, 2)} V · ${ap.segments(cv.measuredSegments)}` : snap.voltageWindow || "";
+    unit = "mV/s · mA";
+    metrics = (
       <>
-        <div className="hub-archive-card-sub">
-          <span className="truncate">{[actCount != null ? ap.activation(actCount) : "", win, ch ? ap.channelPrefix(ch) : ""].filter(Boolean).join(" · ") || ap.unknown}</span>
-          {!hasMass && <span className="hub-inline-chip hub-inline-chip-warn">{ap.missingMassShort}</span>}
-        </div>
-        <div className="hub-archive-kpi-grid hub-archive-kpi-grid-3">
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{ap.firstCharge}</span>
-            <span className="hub-archive-kpi-val">
-              {fmt(firstChg, capDigits)}
-              {firstChg != null && <span className="hub-archive-kpi-unit">{unit}</span>}
-            </span>
-          </div>
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{ap.firstDischarge}</span>
-            <span className="hub-archive-kpi-val">
-              {fmt(firstDis, capDigits)}
-              {firstDis != null && <span className="hub-archive-kpi-unit">{unit}</span>}
-            </span>
-          </div>
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{ap.ice}</span>
-            <span className="hub-archive-kpi-val">
-              {fmt(ice)}
-              {ice != null && <span className="hub-archive-kpi-unit">%</span>}
-            </span>
-          </div>
-        </div>
+        <Metric label={ap.scan} value={fmt(scan != null ? scan * 1000 : null, 2)} unit="mV/s" />
+        <Metric label="Imax" title={t.slimOverview.table.colMaxCurrent} value={fmt(cv?.maxCurrentMa, 3)} unit="mA" />
+        <Metric label="Imin" title={t.slimOverview.table.colMinCurrent} value={fmt(cv?.minCurrentMa, 3)} unit="mA" />
       </>
     );
-  }
-
-  if (group === "cv") {
-    const scanMv = liveCv?.scanRateVs != null
-      ? liveCv.scanRateVs * 1000
-      : snap.scanRateVs != null
-        ? snap.scanRateVs * 1000
-        : null;
-    const potWin = liveCv ? `${liveCv.potentialMinV.toFixed(2)}–${liveCv.potentialMaxV.toFixed(2)} V` : (snap.voltageWindow || "");
-    return (
+  } else if (group === "eis") {
+    info = eis ? `${eis.freqMinHz}–${eis.freqMaxHz} Hz` : snap.freqRangeHz || "";
+    unit = "Ω";
+    metrics = (
       <>
-        <div className="hub-archive-card-sub">
-          <span className="truncate">{[potWin, liveCv ? ap.segments(liveCv.measuredSegments) : ""].filter(Boolean).join(" · ") || ap.unknown}</span>
-        </div>
-        <div className="hub-archive-kpi-grid hub-archive-kpi-grid-3">
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{ap.scan}</span>
-            <span className="hub-archive-kpi-val">{fmt(scanMv, 2)}<span className="hub-archive-kpi-unit">mV/s</span></span>
-          </div>
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{t.slimOverview.table.colMaxCurrent}</span>
-            <span className="hub-archive-kpi-val">{fmt(liveCv?.maxCurrentMa, 3)}</span>
-          </div>
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{t.slimOverview.table.colMinCurrent}</span>
-            <span className="hub-archive-kpi-val">{fmt(liveCv?.minCurrentMa, 3)}</span>
-          </div>
-        </div>
+        <Metric label={ap.high} value={fmt(eis?.highFreqZRealOhm, 2)} unit={unit} />
+        <Metric label={ap.low} value={fmt(eis?.lowFreqZMagOhm, 1)} unit={unit} />
+        <Metric label="Rs" title={ap.saved} value={fmt(eis && !eis.fitAmbiguous ? eis.fitRsOhm : null, 2)} unit={unit} />
       </>
     );
+  } else {
+    info = snap.plannedSummary || snap.voltageWindow || ap.verify;
+    unit = "";
   }
-
-  if (group === "eis") {
-    const freqText = liveEis
-      ? `${liveEis.freqMinHz}–${liveEis.freqMaxHz} Hz`
-      : (snap.freqRangeHz || "");
-    const rs = liveEis && !liveEis.fitAmbiguous ? liveEis.fitRsOhm : null;
-    return (
-      <>
-        <div className="hub-archive-card-sub">
-          <span className="truncate">{freqText || ap.unknown}</span>
-        </div>
-        <div className="hub-archive-kpi-grid hub-archive-kpi-grid-3">
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{ap.high}</span>
-            <span className="hub-archive-kpi-val">{fmt(liveEis?.highFreqZRealOhm, 2)}<span className="hub-archive-kpi-unit">Ω</span></span>
-          </div>
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{ap.low}</span>
-            <span className="hub-archive-kpi-val">{fmt(liveEis?.lowFreqZMagOhm, 1)}<span className="hub-archive-kpi-unit">Ω</span></span>
-          </div>
-          <div className="hub-archive-kpi-cell">
-            <span className="hub-archive-kpi-label">{ap.saved}</span>
-            <span className="hub-archive-kpi-val">{fmt(rs, 2)}{rs != null && <span className="hub-archive-kpi-unit">Ω</span>}</span>
-          </div>
-        </div>
-      </>
-    );
-  }
-
+  const missing = unit === "mAh";
   return (
-    <div className="hub-archive-card-sub">
-      <span className="truncate">{snap.plannedSummary || snap.voltageWindow || ap.verify}</span>
-    </div>
+    <>
+      <div className="hub-archive-card-sub">
+        <span className="truncate" title={info || ap.unknown}>{info || ap.unknown}</span>
+        {m.running && <span className="hub-archive-running-dot" role="img" aria-label={ap.running} title={ap.running} />}
+        {pending && <span className="hub-muted">{ap.pending}</span>}
+        {failed && onRetry && (
+          <button type="button" className="flex items-center gap-1 text-[var(--accent)]" onClick={onRetry}>
+            <RefreshCw size={10} />{ap.retry}
+          </button>
+        )}
+        {unit && <span className={missing ? "ml-auto text-[var(--warning-text)]" : "ml-auto"}
+          title={missing ? ap.missingMassShort : unit}>{unit}</span>}
+      </div>
+      {metrics && (
+        <div className="hub-archive-kpi-grid" data-archive-cycling-kpis={group === "cycling" || undefined}>
+          {metrics}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -527,10 +327,10 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
       onMouseLeave={() => { if (fid != null) onHover(null); }}
     >
       <div className="hub-archive-card-head">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-0.5">
           <button
             type="button"
-            className={`hub-action h-6 w-6 shrink-0 p-0 ${link.isPrimary ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"}`}
+            className={`hub-action h-[22px] w-[22px] shrink-0 p-0 ${link.isPrimary ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"}`}
             title={link.isPrimary ? ap.pin : copy.ec.setPrimary}
             aria-label={link.isPrimary ? ap.pin : copy.ec.setPrimary}
             onClick={() => onTogglePin(link)}
@@ -539,19 +339,35 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
           </button>
           <button
             type="button"
-            className="min-w-0 truncate text-left text-[12.5px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent)]"
+            className="min-w-0 truncate text-left text-[12px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent)]"
             title={link.lastRelPath || link.lastFileName}
             onClick={() => onOpenCurve(link)}
           >
             {link.lastFileName}
           </button>
+          {isRep && <span className="hub-inline-chip hub-inline-chip-rep" title={ap.representative} data-archive-rep-badge="true">★</span>}
+          {changeKind === "new" && (
+            <span className="hub-inline-chip hub-inline-chip-new" title={ap.newlyAdded} data-archive-new-chip="true">{short.new}</span>
+          )}
+          {changeKind === "updated" && (
+            <span className="hub-inline-chip hub-inline-chip-updated" title={progress ? `${ap.updated} · ${progress}` : ap.updated}
+              data-archive-updated-chip="true">{short.updated}</span>
+          )}
+          {isDead && (
+            <span className="hub-inline-chip hub-inline-chip-danger"
+              title={[isNoDischarge ? ap.noDischarge : ap.deadCell, ...healthReasons].join(" · ")}>
+              {isNoDischarge ? short.noDischarge : short.dead}
+            </span>
+          )}
+          {mismatch && <span className="hub-inline-chip hub-inline-chip-warn" title={ap.verify}><AlertTriangle size={11} /></span>}
+          {offline && <span className="hub-inline-chip" title={ap.offline}>{short.offline}</span>}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           {!offline && !isDead && canSetRep && onToggleRep && (
             <button
               type="button"
-              className={`hub-action h-6 px-1.5 text-[11px] ${isRep ? "text-[var(--warning-text)]" : "text-[var(--text-secondary)]"}`}
+              className={`hub-action h-[22px] px-1 text-[11px] ${isRep ? "text-[var(--warning-text)]" : "text-[var(--text-secondary)]"}`}
               title={isRep ? ap.clearRep : ap.manual}
               aria-label={isRep ? ap.clearRep : ap.manual}
               data-archive-rep-toggle="true"
@@ -563,19 +379,19 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
           {!offline && isDead && onExclude && (
             <button
               type="button"
-              className="hub-action h-6 px-1.5 text-[11px] text-[var(--danger)]"
+              className="hub-action h-[22px] px-1 text-[11px] text-[var(--danger)]"
               title={ap.exclude}
+              aria-label={ap.exclude}
               data-archive-dead-exclude="true"
               onClick={() => onExclude(link)}
             >
-              <Trash2 size={11} />
-              <span>{ap.exclude}</span>
+              <Trash2 size={12} />
             </button>
           )}
           {!offline && (
             <button
               type="button"
-              className="hub-action h-6 px-1.5 text-[11px] text-[var(--accent)]"
+              className="hub-action h-[22px] px-1 text-[11px] text-[var(--accent)]"
               onClick={() => onOpenCurve(link)}
             >
               <ExternalLink size={11} />
@@ -584,7 +400,7 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
           )}
           <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
             <Popover.Trigger asChild>
-              <button type="button" className="hub-action h-6 w-6 p-0" aria-label={ap.moreActions}>
+              <button type="button" className="hub-action h-[22px] w-[22px] p-0" aria-label={ap.moreActions}>
                 <MoreHorizontal size={13} />
               </button>
             </Popover.Trigger>
@@ -649,51 +465,7 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
         </div>
       </div>
 
-      {/* 语义徽标行：仅在有徽标时渲染，避免无意义占位 */}
-      {(isRep || changeKind !== "seen" || isDead || mismatch || offline || Boolean(progress)) && (
-        <div className="flex flex-wrap items-center gap-1">
-          {isRep && (
-            <span className="hub-inline-chip hub-inline-chip-rep" data-archive-rep-badge="true">
-              <Star size={10} fill="currentColor" />
-              {ap.representative}
-            </span>
-          )}
-          {changeKind === "new" && (
-            <span className="hub-inline-chip hub-inline-chip-new" data-archive-new-chip="true">
-              {ap.newlyAdded}
-            </span>
-          )}
-          {changeKind === "updated" && (
-            <span className="hub-inline-chip hub-inline-chip-updated" data-archive-updated-chip="true">
-              {progress ? `${ap.updated} · ${progress}` : ap.updated}
-            </span>
-          )}
-          {isDead && (
-            <span
-              className="hub-inline-chip hub-inline-chip-danger"
-              title={healthReasons.join("；") || (isNoDischarge ? ap.noDischarge : ap.deadCell)}
-            >
-              <AlertTriangle size={10} />
-              {isNoDischarge ? ap.noDischarge : ap.deadCell}
-            </span>
-          )}
-          {mismatch && <span className="hub-inline-chip hub-inline-chip-warn">{ap.verify}</span>}
-          {offline && <span className="hub-inline-chip">{ap.offline}</span>}
-        </div>
-      )}
-
-      {group === "cycling" ? (
-        <CyclingMetricsBody
-          link={link}
-          row={row}
-          isNoDischarge={isNoDischarge}
-          pending={pending}
-          failed={failed}
-          onRetry={onRetry}
-        />
-      ) : (
-        <NonCyclingMetricsBody link={link} row={row} group={group} />
-      )}
+      <CardMetrics link={link} row={row} group={group} pending={pending} failed={failed} onRetry={onRetry} />
     </article>
   );
 });
@@ -712,10 +484,10 @@ export const XrdArchiveCard = memo(function XrdArchiveCard({
   return (
     <article className="hub-archive-card" data-archive-xrd-card={link.id}>
       <div className="hub-archive-card-head">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-0.5">
           <button
             type="button"
-            className={`hub-action h-6 w-6 shrink-0 p-0 ${link.isPrimary ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"}`}
+            className={`hub-action h-[22px] w-[22px] shrink-0 p-0 ${link.isPrimary ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"}`}
             title={link.isPrimary ? copy.xrd.primary : copy.xrd.setPrimary}
             onClick={() => onTogglePrimary(link)}
           >
@@ -723,17 +495,17 @@ export const XrdArchiveCard = memo(function XrdArchiveCard({
           </button>
           <button
             type="button"
-            className="min-w-0 truncate text-left text-[12.5px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent)]"
+            className="min-w-0 truncate text-left text-[12px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent)]"
             title={link.originalFilename || link.datasetName}
             onClick={() => onOpen(link.datasetId)}
           >
             {link.datasetName || link.originalFilename}
           </button>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
-            className="hub-action h-6 px-1.5 text-[11px] text-[var(--accent)]"
+            className="hub-action h-[22px] px-1 text-[11px] text-[var(--accent)]"
             onClick={() => onOpen(link.datasetId)}
           >
             <ExternalLink size={11} />
@@ -741,7 +513,7 @@ export const XrdArchiveCard = memo(function XrdArchiveCard({
           </button>
           <button
             type="button"
-            className="hub-action h-6 w-6 p-0 text-[var(--text-secondary)] hover:text-[var(--danger)]"
+            className="hub-action h-[22px] w-[22px] p-0 text-[var(--text-secondary)] hover:text-[var(--danger)]"
             title={copy.xrd.unlink}
             aria-label={copy.xrd.unlink}
             onClick={() => onUnlink(link)}
@@ -751,10 +523,10 @@ export const XrdArchiveCard = memo(function XrdArchiveCard({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1">
+      <div className="flex min-w-0 items-center gap-1">
         <span className="hub-inline-chip">{copy.xrd.roles[link.role] ?? link.role}</span>
         {link.isPrimary && <span className="hub-inline-chip hub-inline-chip-accent">{copy.xrd.primary}</span>}
-        {link.legacyBatchName && <span className="hub-inline-chip">{link.legacyBatchName}</span>}
+        {link.legacyBatchName && <span className="truncate text-[11px]" title={link.legacyBatchName}>{link.legacyBatchName}</span>}
       </div>
 
       <div className="hub-archive-card-sub">

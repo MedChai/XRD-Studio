@@ -44,6 +44,12 @@ const zh = loadTsModule(path.join(SRC, 'i18n/zh.ts'), { '../../package.json': { 
 const i18n = { t: zh.t };
 const scopeTree = loadTsModule(path.join(SRC, 'features/echem/overview/scopeTree.ts'));
 
+function loadAxesModel(localStorage) {
+  return loadTsModule(path.join(SRC, 'features/hub/performance/scatterAxes.ts'), {
+    '../../../i18n': i18n,
+  }, { localStorage });
+}
+
 function loadModel() {
   return loadTsModule(path.join(SRC, 'features/echem/overview/model.ts'), {
     '../../../i18n': i18n,
@@ -291,6 +297,17 @@ test('Item 31-card: extractCyclingCardMetrics renders all 6 cycling metrics, han
   assert.equal(nm.baseDischarge, 0.264);
   assert.equal(nm.endDischarge, 0.243);
   assert.equal(nm.retentionTone, 'mid');
+  const nmHtml = renderToStaticMarkup(React.createElement(cardMod.ArchiveRecordCard, {
+    link: linkFull, row: rowNoMass, group: 'cycling', changeKind: 'updated', progress: '40 → 120',
+    healthReasons: [], isRep: true, canSetRep: true, onToggleRep: () => {},
+  }));
+  const header = nmHtml.split('hub-archive-card-sub')[0];
+  assert.match(header, /hub-archive-card-head.*data-archive-rep-badge.*data-archive-updated-chip/);
+  assert.match(header, /40 → 120/);
+  assert.match(nmHtml, />mAh<.*0\.307.*0\.270.*C4.*0\.264.*C103.*0\.243/);
+  assert.doesNotMatch(nmHtml, /mAh\/g/);
+  assert.equal(html.match(/class="hub-archive-kpi-cell"/g).length, 6);
+  assert.match(html, />C4<.*>176\.0<.*>C103<.*>162\.0<.*>92\.0%/);
 
   // 3. Legacy v=1 snapshot without live row -> gracefully returns null (renders '—')
   const legacyLink = makeLink(3, {
@@ -348,19 +365,19 @@ test('Item 31-scatter: default presets, hide-dead filtering, and auto-collapse o
   const Icon = () => null;
   const scatterMod = loadTsModule(path.join(SRC, 'features/hub/performance/ArchiveDualScatter.tsx'), {
     'react': React,
+    './scatterAxes': loadAxesModel(),
     'echarts': { init: () => ({ setOption: () => {}, resize: () => {}, dispose: () => {}, on: () => {} }) },
     'lucide-react': { ChevronDown: Icon, ChevronUp: Icon, Eye: Icon, EyeOff: Icon, RefreshCw: Icon, ScatterChart: Icon },
     '../../../i18n': i18n,
-    '../../../services/engine': { COMPARE_COLORS: ['#007aff', '#34c759'] },
     '../../plot/chartLifecycle': { chartInitOptions: () => ({}), chartResizeObserver: () => ({ observe: () => {}, disconnect: () => {} }), useChartTheme: () => 'light' },
     '../../echem/overview/model': model,
   });
 
   // Decision 1A: Left defaults firstSqDischarge vs ice; Right defaults baseSqDischarge vs retention
-  assert.equal(scatterMod.LEFT_SCATTER_PRESETS[0].xKey, 'firstSqDischarge');
-  assert.equal(scatterMod.LEFT_SCATTER_PRESETS[0].yKey, 'ice');
-  assert.equal(scatterMod.RIGHT_SCATTER_PRESETS[0].xKey, 'baseSqDischarge');
-  assert.equal(scatterMod.RIGHT_SCATTER_PRESETS[0].yKey, 'retention');
+  assert.equal(loadAxesModel().LEFT_SCATTER_PRESETS[0].xKey, 'firstSqDischarge');
+  assert.equal(loadAxesModel().LEFT_SCATTER_PRESETS[0].yKey, 'ice');
+  assert.equal(loadAxesModel().RIGHT_SCATTER_PRESETS[0].xKey, 'baseSqDischarge');
+  assert.equal(loadAxesModel().RIGHT_SCATTER_PRESETS[0].yKey, 'retention');
 
   // Decision 2A: dead cells are hidden when hideDead=true and visible when hideDead=false
   const pts = scatterMod.buildArchiveScatterPoints([
@@ -383,30 +400,30 @@ test('Item 31-scatter: default presets, hide-dead filtering, and auto-collapse o
   const shown = scatterMod.filterArchiveScatterPoints(pts, { conditionKey: null, hideDead: false });
   assert.equal(shown.length, 2);
 
-  // Decision 3A: auto-collapse on non-cycling tabs, auto-restore on cycling, empty when 0 plottable
+  // Decision 3A: auto-collapse on non-cycling tabs, auto-restore on cycling, keep controls accessible when no pairs match
   assert.deepEqual(
-    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cycling', totalCyclingCount: 4, plottableCount: 4, manualCollapsed: null }),
+    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cycling', totalCyclingCount: 4, manualCollapsed: null }),
     { mode: 'expanded' },
   );
   assert.deepEqual(
-    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'rate_test', totalCyclingCount: 4, plottableCount: 4, manualCollapsed: null }),
+    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'rate_test', totalCyclingCount: 4, manualCollapsed: null }),
     { mode: 'collapsed' },
   );
   assert.deepEqual(
-    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cv', totalCyclingCount: 4, plottableCount: 4, manualCollapsed: false }),
+    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cv', totalCyclingCount: 4, manualCollapsed: false }),
     { mode: 'expanded' },
   );
   assert.deepEqual(
-    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cycling', totalCyclingCount: 4, plottableCount: 4, manualCollapsed: true }),
+    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cycling', totalCyclingCount: 4, manualCollapsed: true }),
     { mode: 'collapsed' },
   );
   assert.deepEqual(
-    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cycling', totalCyclingCount: 0, plottableCount: 0, manualCollapsed: null }),
+    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cycling', totalCyclingCount: 0, manualCollapsed: null }),
     { mode: 'empty', reason: 'no_cycling' },
   );
   assert.deepEqual(
-    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cycling', totalCyclingCount: 2, plottableCount: 0, manualCollapsed: null }),
-    { mode: 'empty', reason: 'no_mass' },
+    scatterMod.resolveDualScatterDisplayMode({ activeGroup: 'cycling', totalCyclingCount: 2, manualCollapsed: null }),
+    { mode: 'expanded' },
   );
 });
 
@@ -432,6 +449,7 @@ test('Item 31-hygiene: hub.css 100% CRLF & zero hardcoded colors; new files pass
     path.join(SRC, 'features/hub/SampleDetailPane.tsx'),
     path.join(SRC, 'features/hub/ArchiveRecordCard.tsx'),
     path.join(SRC, 'features/hub/performance/ArchiveDualScatter.tsx'),
+    path.join(SRC, 'features/hub/performance/scatterAxes.ts'),
     path.join(SRC, 'features/echem/overview/replicates.ts'),
   ];
   for (const fp of files) {
@@ -548,21 +566,21 @@ test('Item 31-B2 & M2: canMarkArchiveRepresentative blocks unready/non-candidate
   assert.equal(stats.buckets[0].rep.row.fileId, 101);
 });
 
-test('Item 31-M6 & M7: missing-mass scatter triggers no_mass empty strip, and rate_test/activation cards display proper units & mAh fallback', () => {
+test('Item 31-M6 & M7: missing-mass scatter keeps axis controls available, and rate_test/activation cards display proper units & mAh fallback', () => {
   const model = loadModel();
   const copy = loadTsModule(path.join(SRC, 'features/hub/copy.ts'), { '../../i18n/zh': zh });
   const Icon = () => null;
   const scatterMod = loadTsModule(path.join(SRC, 'features/hub/performance/ArchiveDualScatter.tsx'), {
     'react': React,
+    './scatterAxes': loadAxesModel(),
     'echarts': { init: () => ({ setOption: () => {}, resize: () => {}, dispose: () => {}, on: () => {} }) },
     'lucide-react': { ChevronDown: Icon, ChevronUp: Icon, Eye: Icon, EyeOff: Icon, RefreshCw: Icon, ScatterChart: Icon },
     '../../../i18n': i18n,
-    '../../../services/engine': { COMPARE_COLORS: ['#007aff', '#34c759'] },
     '../../plot/chartLifecycle': { chartInitOptions: () => ({}), chartResizeObserver: () => ({ observe: () => {}, disconnect: () => {} }), useChartTheme: () => 'light' },
     '../../echem/overview/model': model,
   });
 
-  // M6: All cycling cells lack massMg even though endCycle & retention exist -> renders empty no_mass strip (not empty charts)
+  // M6: All cycling cells lack massMg even though endCycle & retention exist -> show per-plot hints and allow absolute capacity axes
   const noMassPts = scatterMod.buildArchiveScatterPoints([
     {
       link: makeLink(5, { summary: { massMg: null, firstSqDischarge: null, baseSqDischarge: null, endSqDischarge: null, endCycle: 80, retention: 91.5 } }),
@@ -583,7 +601,8 @@ test('Item 31-M6 & M7: missing-mass scatter triggers no_mass empty strip, and ra
     onOpenCurve: () => {},
     onRetry: () => {},
   }));
-  assert.match(scatterHtml, /data-archive-dual-scatter="empty"/);
+  assert.match(scatterHtml, /data-archive-dual-scatter="expanded"/);
+  assert.equal((scatterHtml.match(/data-archive-custom=/g) ?? []).length, 2);
   assert.match(scatterHtml, /缺少活性物质质量/);
 
   // M7: rate_test missing-mass fallback to mAh & meanDischargeQ, plus activation units
@@ -659,4 +678,105 @@ test('Item 31-M6 & M7: missing-mass scatter triggers no_mass empty strip, and ra
   }));
   assert.match(actHtml, /215\.0.*mAh\/g/);
   assert.match(actHtml, /191\.2.*mAh\/g/);
+  for (const [group, summary, expected] of [
+    ['gitt', { gittFirstPulseCycle: 8 }, 'C8'],
+    ['cv', { scanRateVs: 0.005, measuredSegments: 3, maxCurrentMa: 2.58 }, '2.580'],
+    ['eis', { highFreqZRealOhm: 12.34, lowFreqZMagOhm: 55.2 }, '12.34'],
+  ]) {
+    const row = makeCexRow(10, { summary });
+    if (group !== 'gitt') row.kind = group.toUpperCase();
+    const html = renderToStaticMarkup(React.createElement(cardMod.ArchiveRecordCard, {
+      group, row, link: makeLink(10), changeKind: 'seen', healthReasons: [],
+    }));
+    assert.match(html, /hub-archive-kpi-grid/);
+    assert.ok(html.includes(expected), `${group} metric missing`);
+  }
+  const xrd = renderToStaticMarkup(React.createElement(cardMod.XrdArchiveCard, {
+    link: { id: 7, datasetName: 'XRD-01', pointCount: 4751, role: 'other' },
+  }));
+  assert.match(xrd, /hub-archive-card.*data-archive-xrd-card="7"/);
+  assert.ok(xrd.includes(copy.HUB_COPY.xrd.points(4751)));
+});
+
+test('archive scroll offset and container breakpoints keep navigation and cards compact', () => {
+  const css = readFileSync(path.join(SRC, 'features/hub/inbox/hub.css'), 'utf8');
+  assert.match(css, /\.hub-archive-tabbar \{[^}]*position: sticky;[^}]*top: 52px;[^}]*z-index: 19;[^}]*height: 32px;[^}]*backdrop-filter:/);
+  assert.match(css, /\.hub-archive-card \{[^}]*scroll-margin-top: 96px;/);
+  assert.match(css, /\.hub-archive-card-grid \{[^}]*gap: 8px;/);
+  for (const [width, columns] of [[580, 2], [860, 3]]) {
+    const rule = css.split(`@container archive (min-width: ${width}px)`)[1].split('}')[0];
+    assert.ok(rule.includes(`grid-template-columns: repeat(${columns}, minmax(0, 1fr))`));
+  }
+  assert.match(css, /\.hub-archive-kpi-grid \{[^}]*gap: 3px 6px;[^}]*white-space: nowrap;/);
+  const pane = readFileSync(path.join(SRC, 'features/hub/SampleDetailPane.tsx'), 'utf8');
+  assert.match(pane, /if \(a.isDead !== b.isDead\) return a.isDead \? 1 : -1;\s*if \(a.link.isPrimary/);
+  assert.match(pane, /data-archive-exclude-undo="true"[\s\S]*handleUndoExclude/);
+});
+
+test('archive axes persist independently, swap, reset and reject corrupted preferences', () => {
+  const store = new Map();
+  const axes = loadAxesModel({ getItem: k => store.get(k), setItem: (k, v) => store.set(k, v) });
+  const expected = [
+    'firstSqDischarge/ice', 'firstSqCharge/firstSqDischarge', 'massMg/firstSqDischarge', 'baseSqDischarge/retention',
+    'endCycle/retention', 'endSqDischarge/retention', 'baseSqDischarge/voltageDecayMv', 'ice/retention',
+    'massMg/retention', 'endCycle/endSqDischarge',
+  ];
+  assert.deepEqual(axes.COMMON_PAIRS.map(p => `${p.xKey}/${p.yKey}`), expected);
+  for (const side of ['left', 'right']) {
+    const initial = axes.defaultAxes(side);
+    assert.deepEqual(axes.loadAxes(side), initial);
+    for (const pair of axes.COMMON_PAIRS) {
+      axes.saveAxes(side, pair);
+      assert.ok(axes.sameAxes(pair, axes.loadAxes(side)));
+    }
+    const custom = { xKey: 'meanEfficiency', yKey: 'lastV50' };
+    axes.saveAxes(side, custom);
+    assert.deepEqual(axes.swapAxes(axes.loadAxes(side)), { xKey: 'lastV50', yKey: 'meanEfficiency' });
+    assert.deepEqual(axes.loadAxes(side === 'left' ? 'right' : 'left'), axes.defaultAxes(side === 'left' ? 'right' : 'left'));
+    axes.saveAxes(side, initial);
+    assert.deepEqual(axes.loadAxes(side), initial);
+    const key = [...store.keys()].find(k => k.endsWith(side));
+    assert.match(key, /v1/);
+    for (const invalid of ['{', 'null', '[]', '{"xKey":"ice"}', '{"xKey":"constructor","yKey":"ice"}', '{"xKey":"ice","yKey":"avgCe"}']) {
+      store.set(key, invalid);
+      assert.deepEqual(axes.loadAxes(side), initial);
+    }
+  }
+  const blocked = loadAxesModel({ getItem() { throw Error(); }, setItem() { throw Error(); } });
+  assert.deepEqual(blocked.loadAxes('left'), axes.defaultAxes('left'));
+  assert.doesNotThrow(() => blocked.saveAxes('right', axes.defaultAxes('right')));
+});
+
+test('archive scatter covers every numeric summary field, null-safe on either axis and precise for close points', () => {
+  const axes = loadAxesModel();
+  const scatter = loadTsModule(path.join(SRC, 'features/hub/performance/ArchiveDualScatter.tsx'), {
+    './scatterAxes': axes, '../../../i18n': i18n, '../../echem/overview/model': loadModel(),
+    '../../../services/engine': {}, '../../plot/chartLifecycle': {}, echarts: {},
+  });
+  const fields = readFileSync(path.join(SRC, 'features/echem/overview/model.ts'), 'utf8')
+    .split('export interface CexOverviewSummary {')[1].split('}')[0];
+  const keys = [...fields.matchAll(/(\w+)\??: number(?!\[)/g)].map(m => m[1]);
+  assert.deepEqual([...axes.METRIC_KEYS].sort(), keys.sort());
+  const summary = Object.fromEntries(keys.map((k, i) => [k, i + 1]));
+  const point = { ...axes.scatterMetrics(summary, {}), fileId: 1, conditionKey: 'one', fileName: 'test', healthReasons: [], conditionLabel: '' };
+  const cluster = (points, x, y) => scatter.clusterScatterPoints(points, x, y, new Map(), '');
+  for (const x of keys) {
+    assert.match(axes.axisTitle(x), /\(.+\)/);
+    for (const y of keys) {
+      const pairs = cluster([point, { ...point, fileId: 2, [x]: NaN }, { ...point, fileId: 3, [y]: null }], x, y);
+      assert.deepEqual([...pairs.xyByFileId], [[1, [summary[x], summary[y]]]]);
+    }
+  }
+  const near = cluster([{ ...point, firstV50: 3.711 }, { ...point, fileId: 2, firstV50: 3.712 }], 'firstV50', 'meanEfficiency');
+  assert.equal(near.normal.length, 2);
+  const tip = scatter.buildTooltipHtml(near.normal[0], { xKey: 'firstV50', yKey: 'meanEfficiency' });
+  assert.match(tip, /3\.711.*V.*%/);
+  assert.doesNotMatch(tip, /NaN/);
+  const missing = axes.scatterMetrics({ ...summary, massMg: null, retention: null, firstV50: Infinity }, summary);
+  assert.equal(missing.firstSqCharge, null);
+  assert.equal(missing.firstQCharge, summary.firstQCharge);
+  assert.equal(missing.retention, null);
+  assert.equal(missing.firstV50, null);
+  assert.ok(scatter.axisBounds([0.00001, 0.00002], 'firstQCharge').interval > 0);
+  assert.ok(scatter.axisBounds([4, 5], 'endCycle').interval >= 1);
 });

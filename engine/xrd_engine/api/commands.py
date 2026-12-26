@@ -68,7 +68,7 @@ from ..services.data_store import DataStore, sha256_of_file
 from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.7.7"
+ENGINE_VERSION = "0.7.8"
 
 
 class EngineError(Exception):

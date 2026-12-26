@@ -374,6 +374,10 @@ Inspector 参数预设区、峰表双击左界/右界。
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
   v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
   `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **0.7.8 档案页紧凑布局与自定义散点（`SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1` 不变）**：
+  - `SampleDetailPane.tsx` / `inbox/hub.css`：36px 样品头下是 32px 吸顶栏（`top: 52px`），卡片 `scroll-margin-top: 96px`，显示剔除撤销条时为 136px。档案容器宽度达 580 / 860px 时切换为两列 / 三列。
+  - `ArchiveRecordCard.tsx`：徽标内联、循环六指标合并为 2×3 网格，卡高约 103px；其他六类典型高度约 75–82px，不固定高度裁掉倍率档位。缺质量改用 `mAh`，不与 `mAh/g` 混算。
+  - `performance/scatterAxes.ts` / `ArchiveDualScatter.tsx`：左「首放 vs 首效」、右「首圈 vs 保持率」，各自记忆轴配置，可互换、重置。10 组常用搭配与自由选轴共用 `CexOverviewSummary` 的 35 个标量数值字段，轴名与单位由 `zh.ts` 提供；缺值跳过，不可隐藏换轴入口。
 - **0.7.7 档案页双散点与卡片重构、全软件取消自动代表（基于 v0.7.6，业务库维持 `SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1`）**:
   - **总样品库「档案」页四段式重构**:顶部压缩为 `36px` 液态玻璃双胶囊悬浮样品头（与左侧三页签胶囊齐平，配方与工艺备注收进浮层）；`ArchiveDualScatter.tsx` 左右双预览散点图取代文字版性能速览（左默认首放比容量 vs 首效、右默认循环首圈容量 vs 容量保持率，带预设切换、工况筛选、默认隐藏极低容量/死电池防压缩量程、三方悬停/点击联动及非循环自动收起）；单行现代分类与变化切换栏（默认仅展示常规循环，右侧收口变化筛选/标已读/剔除站/暂时找不到）；`ArchiveRecordCard.tsx` 升级为 2–3 列长方形信息卡片网格（常规循环直出首充/首放/首效与循环首圈/末圈/保持率 6 项核心指标含圈号与缺质量切 `mAh`，死电池灰化沉底并附一键移入剔除站，其余 6 类测试各自匹配专属指标卡片）。
   - **全软件取消自动代表**:档案页、性能总览表格/图表（`replicates.ts`、`ReplicateTable.tsx`、`ReplicateChart.tsx`、`SlimTable.tsx`、`SlimOverviewPage.tsx`）及导出统一仅认用户手动星标代表电池，手动星标实时同步卡片与双散点图。

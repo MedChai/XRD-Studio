@@ -1,8 +1,8 @@
+import * as Popover from "@radix-ui/react-popover";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
-import { ChevronDown, ChevronUp, Eye, EyeOff, RefreshCw, ScatterChart } from "lucide-react";
+import { ArrowLeftRight, ChevronDown, ChevronUp, Eye, EyeOff, RefreshCw, ScatterChart, X } from "lucide-react";
 import { t } from "../../../i18n";
-import { COMPARE_COLORS } from "../../../services/engine";
 import type { HubEcLink } from "../../../types/hub";
 import { chartInitOptions, chartResizeObserver, useChartTheme } from "../../plot/chartLifecycle";
 import {
@@ -16,45 +16,16 @@ import {
   type OverviewRow,
 } from "../../echem/overview/model";
 import type { LinkChangeKind } from "./buildSamplePerformance";
+import {
+  COMMON_PAIRS, LEFT_SCATTER_PRESETS, METRIC_KEYS, RIGHT_SCATTER_PRESETS,
+  axisTitle, defaultAxes, loadAxes, pairLabel, readMetricValue, requiresMass, sameAxes, saveAxes, scatterMetrics, swapAxes,
+  type ArchiveMetricKey, type ArchiveMetrics, type ScatterAxes, type ScatterSide,
+} from "./scatterAxes";
 
 const ap = t.archivePerformance;
 const ds = ap.dualScatter;
 
-export type ArchiveMetricKey =
-  | "firstSqDischarge"
-  | "firstSqCharge"
-  | "ice"
-  | "massMg"
-  | "baseSqDischarge"
-  | "endSqDischarge"
-  | "endCycle"
-  | "retention"
-  | "voltageDecayMv";
-
-export type LeftPresetId = "left_first_ice" | "left_charge_discharge" | "left_mass_first";
-export type RightPresetId = "right_base_ret" | "right_cycles_ret" | "right_end_ret" | "right_base_vdecay";
-
-export interface ScatterPresetDef<TId extends string = string> {
-  id: TId;
-  label: string;
-  xKey: ArchiveMetricKey;
-  yKey: ArchiveMetricKey;
-}
-
-export const LEFT_SCATTER_PRESETS: readonly ScatterPresetDef<LeftPresetId>[] = [
-  { id: "left_first_ice", label: ds.presets.left_first_ice, xKey: "firstSqDischarge", yKey: "ice" },
-  { id: "left_charge_discharge", label: ds.presets.left_charge_discharge, xKey: "firstSqCharge", yKey: "firstSqDischarge" },
-  { id: "left_mass_first", label: ds.presets.left_mass_first, xKey: "massMg", yKey: "firstSqDischarge" },
-];
-
-export const RIGHT_SCATTER_PRESETS: readonly ScatterPresetDef<RightPresetId>[] = [
-  { id: "right_base_ret", label: ds.presets.right_base_ret, xKey: "baseSqDischarge", yKey: "retention" },
-  { id: "right_cycles_ret", label: ds.presets.right_cycles_ret, xKey: "endCycle", yKey: "retention" },
-  { id: "right_end_ret", label: ds.presets.right_end_ret, xKey: "endSqDischarge", yKey: "retention" },
-  { id: "right_base_vdecay", label: ds.presets.right_base_vdecay, xKey: "baseSqDischarge", yKey: "voltageDecayMv" },
-];
-
-export interface ArchiveScatterPoint {
+export interface ArchiveScatterPoint extends ArchiveMetrics {
   fileId: number;
   digest: string;
   fileName: string;
@@ -67,36 +38,22 @@ export interface ArchiveScatterPoint {
   isNoDischarge: boolean;
   healthReasons: string[];
   hasMass: boolean;
-  firstSqCharge: number | null;
-  firstSqDischarge: number | null;
-  ice: number | null;
-  massMg: number | null;
-  baseCycle: number | null;
-  baseSqDischarge: number | null;
-  endCycle: number | null;
-  endSqDischarge: number | null;
-  retention: number | null;
-  voltageDecayMv: number | null;
 }
 
 export interface DualScatterCollapseInput {
   activeGroup: string;
   totalCyclingCount: number;
-  plottableCount: number;
   manualCollapsed: boolean | null;
 }
 
 export type DualScatterDisplayMode =
-  | { mode: "empty"; reason: "no_cycling" | "no_mass" }
+  | { mode: "empty"; reason: "no_cycling" }
   | { mode: "collapsed" }
   | { mode: "expanded" };
 
 export function resolveDualScatterDisplayMode(input: DualScatterCollapseInput): DualScatterDisplayMode {
   if (input.totalCyclingCount <= 0) {
     return { mode: "empty", reason: "no_cycling" };
-  }
-  if (input.plottableCount <= 0) {
-    return { mode: "empty", reason: "no_mass" };
   }
   if (input.manualCollapsed === true) {
     return { mode: "collapsed" };
@@ -105,10 +62,6 @@ export function resolveDualScatterDisplayMode(input: DualScatterCollapseInput): 
     return { mode: "collapsed" };
   }
   return { mode: "expanded" };
-}
-
-function finiteOrNull(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
 function fmtNum(v: number | null | undefined, digits = 1): string {
@@ -143,8 +96,7 @@ export function buildArchiveScatterPoints(items: readonly {
     if (link.currentFileId == null) continue;
     const liveCex = row && row.state === "ok" && !row.stale && isCexSummary(row) ? row.summary : null;
     const snap = link.summary ?? {};
-    const massMg = finiteOrNull(liveCex?.massMg ?? snap.massMg);
-    const hasMass = massMg != null && massMg > 0;
+    const metrics = scatterMetrics(liveCex, snap);
     const health = row && row.state === "ok"
       ? resolveCellHealth(row)
       : {
@@ -167,17 +119,8 @@ export function buildArchiveScatterPoints(items: readonly {
       isDead,
       isNoDischarge,
       healthReasons: health.reasons,
-      hasMass,
-      firstSqCharge: hasMass ? finiteOrNull(liveCex?.firstSqCharge ?? snap.firstSqCharge) : null,
-      firstSqDischarge: hasMass ? finiteOrNull(liveCex?.firstSqDischarge ?? snap.firstSqDischarge) : null,
-      ice: finiteOrNull(liveCex?.ice ?? snap.ice),
-      massMg,
-      baseCycle: finiteOrNull(liveCex?.baseCycle ?? snap.baseCycle),
-      baseSqDischarge: hasMass ? finiteOrNull(liveCex?.baseSqDischarge ?? snap.baseSqDischarge) : null,
-      endCycle: finiteOrNull(liveCex?.endCycle ?? snap.endCycle ?? snap.totalCycles),
-      endSqDischarge: hasMass ? finiteOrNull(liveCex?.endSqDischarge ?? snap.endSqDischarge) : null,
-      retention: finiteOrNull(liveCex?.retention ?? snap.retention),
-      voltageDecayMv: finiteOrNull(liveCex?.voltageDecayMv),
+      hasMass: metrics.massMg != null,
+      ...metrics,
     });
   }
   return out;
@@ -192,20 +135,6 @@ export function filterArchiveScatterPoints(
     if (opts.hideDead && pt.isDead) return false;
     return true;
   });
-}
-
-function readMetricValue(pt: ArchiveScatterPoint, key: ArchiveMetricKey): number | null {
-  switch (key) {
-    case "firstSqDischarge": return pt.firstSqDischarge;
-    case "firstSqCharge": return pt.firstSqCharge;
-    case "ice": return pt.ice;
-    case "massMg": return pt.massMg;
-    case "baseSqDischarge": return pt.baseSqDischarge;
-    case "endSqDischarge": return pt.endSqDischarge;
-    case "endCycle": return pt.endCycle;
-    case "retention": return pt.retention;
-    case "voltageDecayMv": return pt.voltageDecayMv;
-  }
 }
 
 function computeMedian(values: number[]): number | null {
@@ -231,15 +160,22 @@ interface ClusteredDatum {
   hasRep: boolean;
   isDead: boolean;
   color: string;
+  symbol: string;
 }
 
-function clusterScatterPoints(
+const CONDITION_SHAPES = ["circle", "rect", "diamond", "triangle", "roundRect"];
+function conditionShape(index: number) {
+  return CONDITION_SHAPES[index % CONDITION_SHAPES.length];
+}
+
+export function clusterScatterPoints(
   points: readonly ArchiveScatterPoint[],
   xKey: ArchiveMetricKey,
   yKey: ArchiveMetricKey,
   colorByCondition: ReadonlyMap<string, string>,
   fallbackColor: string,
 ): { normal: ClusteredDatum[]; reps: ClusteredDatum[]; dead: ClusteredDatum[]; xyByFileId: Map<number, [number, number]> } {
+  const shapes = new Map([...colorByCondition.keys()].map((key, i) => [key, conditionShape(i)]));
   const normalGroups = new Map<string, ArchiveScatterPoint[]>();
   const repGroups = new Map<string, ArchiveScatterPoint[]>();
   const deadGroups = new Map<string, ArchiveScatterPoint[]>();
@@ -250,7 +186,7 @@ function clusterScatterPoints(
     const y = readMetricValue(pt, yKey);
     if (x == null || y == null) continue;
     xyByFileId.set(pt.fileId, [x, y]);
-    const bucketKey = `${pt.conditionKey}|${x.toFixed(1)}|${y.toFixed(1)}`;
+    const bucketKey = `${pt.conditionKey}|${x}|${y}`;
     const target = pt.isDead ? deadGroups : pt.isRep ? repGroups : normalGroups;
     const arr = target.get(bucketKey);
     if (arr) arr.push(pt);
@@ -271,6 +207,7 @@ function clusterScatterPoints(
         hasRep,
         isDead,
         color: colorByCondition.get(lead.conditionKey) ?? fallbackColor,
+        symbol: shapes.get(lead.conditionKey) ?? "circle",
       });
     }
     return res;
@@ -284,11 +221,17 @@ function clusterScatterPoints(
   };
 }
 
-function buildTooltipHtml(datum: ClusteredDatum): string {
+export function buildTooltipHtml(datum: ClusteredDatum, axes: ScatterAxes): string {
+  const axisValue = (key: ArchiveMetricKey, value: number) => {
+    const [, name, unit] = ds.axes[key];
+    return `${name} <b>${Number(value.toPrecision(8))}</b> ${unit}`;
+  };
   const lines: string[] = [];
   if (datum.count > 1) {
     lines.push(`<div style="font-weight:600;margin-bottom:4px">${escapeHtml(ds.clusterTitle(datum.count))}</div>`);
   }
+  lines.push(`<div>X · ${axisValue(axes.xKey, datum.value[0])}</div>`,
+    `<div>Y · ${axisValue(axes.yKey, datum.value[1])}</div>`);
   for (const pt of datum.points.slice(0, 4)) {
     const badges: string[] = [];
     if (pt.isRep) badges.push(`★${ap.representative}`);
@@ -331,7 +274,7 @@ function niceStep(span: number): number {
   return 10 * exp;
 }
 
-function axisBounds(values: number[], isPercent: boolean): { min: number; max: number; interval: number } | undefined {
+export function axisBounds(values: number[], key: ArchiveMetricKey): { min: number; max: number; interval: number } | undefined {
   if (values.length === 0) return undefined;
   let min = values[0];
   let max = values[0];
@@ -340,20 +283,82 @@ function axisBounds(values: number[], isPercent: boolean): { min: number; max: n
     if (v > max) max = v;
   }
   const span = max - min;
-  const pad = span > 1e-6 ? span * 0.14 : Math.max(Math.abs(max) * 0.12, 5);
-  const step = niceStep((max + pad) - (min - pad));
+  const unit = ds.axes[key][2];
+  const discrete = unit === ds.axes.endCycle[2] || key === "gittFirstPulseStep";
+  const pad = span > 0 ? span * 0.14 : Math.max(Math.abs(max) * 0.08, discrete ? 1 : 0.01);
+  const step = Math.max(discrete ? 1 : 0, niceStep(span + 2 * pad));
   let lo = Math.floor((min - pad) / step) * step;
   let hi = Math.ceil((max + pad) / step) * step;
   if (min >= 0) lo = Math.max(0, lo);
-  if (isPercent && max <= 100 && hi > 105) hi = 105;
-  return { min: Number(lo.toFixed(4)), max: Number(hi.toFixed(4)), interval: Number(step.toFixed(4)) };
+  if (unit === "%" && max <= 100 && hi > 105) hi = 105;
+  return { min: Number(lo.toPrecision(12)), max: Number(hi.toPrecision(12)), interval: step };
 }
 
-const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string>({
+function ScatterControls({ side, axes, onChange }: {
+  side: ScatterSide;
+  axes: ScatterAxes;
+  onChange: (axes: ScatterAxes) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const shortcuts = (side === "left" ? LEFT_SCATTER_PRESETS : RIGHT_SCATTER_PRESETS).slice(0, 2);
+  const custom = !shortcuts.some((item) => sameAxes(item, axes));
+  return (
+    <div className="hub-archive-scatter-head" role="group" aria-label={side === "left" ? ds.leftTab : ds.rightTab}>
+      {shortcuts.map((item) => (
+        <button key={item.id} type="button" className="hub-archive-preset-btn" aria-pressed={sameAxes(item, axes)}
+          data-archive-preset={item.id} onClick={() => onChange(item)}>
+          {pairLabel(item)}
+        </button>
+      ))}
+      <Popover.Root open={open} onOpenChange={setOpen}>
+        <Popover.Trigger asChild>
+          <button type="button" className="hub-archive-preset-btn hub-archive-custom" aria-pressed={custom}
+            data-archive-custom={side} aria-label={`${ds.custom} · ${pairLabel(axes)}`} title={`${ds.custom} · ${pairLabel(axes)}`}>
+            <span className="truncate">{custom ? pairLabel(axes) : ds.custom}</span><ChevronDown size={11} />
+          </button>
+        </Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content align="end" sideOffset={6} collisionPadding={12} aria-label={ds.custom}
+            className="hub-popup hub-archive-axes" data-archive-axes={side}>
+            <div className="flex items-center justify-between">
+              <strong>{ds.common}</strong>
+              <Popover.Close className="hub-action" aria-label={ds.close}><X size={13} /></Popover.Close>
+            </div>
+            <div className="grid grid-cols-2 gap-1">
+              {COMMON_PAIRS.map((item) => (
+                <button key={item.id} type="button" className="hub-archive-preset-btn justify-center"
+                  data-archive-pair={item.id} aria-pressed={sameAxes(item, axes)}
+                  onClick={() => { onChange(item); setOpen(false); }}>
+                  {pairLabel(item)}
+                </button>
+              ))}
+            </div>
+            <strong className="border-t border-[var(--divider)] pt-2">{ds.chooseAxes}</strong>
+            {(["xKey", "yKey"] as const).map((key) => (
+              <label key={key} className="flex items-center gap-2">
+                {key === "xKey" ? ds.xAxis : ds.yAxis}
+                <select className="hub-select flex-1" data-archive-axis={key} value={axes[key]}
+                  onChange={(event) => onChange({ ...axes, [key]: event.target.value })}>
+                  {METRIC_KEYS.map((metric) => <option key={metric} value={metric}>{axisTitle(metric)}</option>)}
+                </select>
+              </label>
+            ))}
+            <div className="flex items-center justify-between">
+              <button type="button" className="hub-chip" data-archive-swap onClick={() => onChange(swapAxes(axes))}>
+                <ArrowLeftRight size={12} />{ds.swap}
+              </button>
+              <button type="button" className="hub-action text-[var(--accent)]" data-archive-reset
+                onClick={() => onChange(defaultAxes(side))}>{ds.reset}</button>
+            </div>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
+    </div>
+  );
+}
+
+const SingleScatterCanvas = memo(function SingleScatterCanvas({
   side,
-  presets,
-  presetId,
-  onPresetChange,
   points,
   colorByCondition,
   hoveredFileId,
@@ -361,10 +366,7 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
   onLocateFile,
   onOpenCurve,
 }: {
-  side: "left" | "right";
-  presets: readonly ScatterPresetDef<TId>[];
-  presetId: TId;
-  onPresetChange: (id: TId) => void;
+  side: ScatterSide;
   points: readonly ArchiveScatterPoint[];
   colorByCondition: ReadonlyMap<string, string>;
   hoveredFileId: number | null;
@@ -384,10 +386,11 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
   const [readySize, setReadySize] = useState({ width: 0, height: 0 });
   const theme = useChartTheme();
 
-  const preset = useMemo(
-    () => presets.find((item) => item.id === presetId) ?? presets[0],
-    [presets, presetId],
-  );
+  const [axes, setAxes] = useState(() => loadAxes(side));
+  const changeAxes = (next: ScatterAxes) => {
+    setAxes(next);
+    saveAxes(side, next);
+  };
 
   const tokens = useMemo(() => ({
     textPrimary: cssVar("--text-primary"),
@@ -402,8 +405,8 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
   }), [theme]);
 
   const clustered = useMemo(
-    () => clusterScatterPoints(points, preset.xKey, preset.yKey, colorByCondition, tokens.accent || COMPARE_COLORS[0]),
-    [points, preset.xKey, preset.yKey, colorByCondition, tokens.accent],
+    () => clusterScatterPoints(points, axes.xKey, axes.yKey, colorByCondition, tokens.accent),
+    [points, axes.xKey, axes.yKey, colorByCondition, tokens.accent],
   );
 
   const hoverCoalescer = useMemo(
@@ -416,6 +419,7 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
     const el = containerRef.current;
     if (!el) return;
     let instance: echarts.ECharts | null = null;
+    let locateTimer: number | undefined;
 
     const ensureInit = (w: number, h: number) => {
       if (w <= 0 || h <= 0) return;
@@ -426,14 +430,19 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
           const d = params.data as ClusteredDatum | undefined;
           if (d && typeof d.fileId === "number") hoverCoalescer.schedule(d.fileId);
         });
+        instance.on("mouseout", () => hoverCoalescer.schedule(null));
         instance.on("globalout", () => {
           hoverCoalescer.schedule(null);
         });
         instance.on("click", (params) => {
           const d = params.data as ClusteredDatum | undefined;
-          if (d && typeof d.fileId === "number") onLocateRef.current(d.fileId);
+          if (!d || typeof d.fileId !== "number") return;
+          // Keep the point under the pointer until a possible double-click resolves.
+          window.clearTimeout(locateTimer);
+          locateTimer = window.setTimeout(() => onLocateRef.current(d.fileId), 300);
         });
         instance.on("dblclick", (params) => {
+          window.clearTimeout(locateTimer);
           const d = params.data as ClusteredDatum | undefined;
           if (d && typeof d.fileId === "number") onOpenCurveRef.current(d.fileId);
         });
@@ -448,6 +457,7 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
     observer.observe(el);
 
     return () => {
+      window.clearTimeout(locateTimer);
       observer.disconnect();
       if (instance) {
         instance.dispose();
@@ -469,10 +479,8 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
     const medianX = computeMedian(normalX);
     const medianY = computeMedian(normalY);
 
-    const xIsPct = preset.xKey === "ice" || preset.xKey === "retention";
-    const yIsPct = preset.yKey === "ice" || preset.yKey === "retention";
-    const xBounds = axisBounds(xVals, xIsPct);
-    const yBounds = axisBounds(yVals, yIsPct);
+    const xBounds = axisBounds(xVals, axes.xKey);
+    const yBounds = axisBounds(yVals, axes.yKey);
 
     const markLineData: Record<string, unknown>[] = [];
     if (medianX != null) {
@@ -488,24 +496,15 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
       });
     }
 
-    const hoveredXy = hoveredFileId != null ? clustered.xyByFileId.get(hoveredFileId) : undefined;
-    const hoverOverlay = buildScatterHoverOverlaySeries(hoveredXy ? { xy: hoveredXy } : undefined);
-    if (hoverOverlay.data.length > 0 && tokens.accent) {
-      hoverOverlay.data[0].itemStyle = {
-        color: tokens.accent,
-        borderColor: tokens.panelBg || tokens.textPrimary,
-        borderWidth: 2,
-        opacity: 1,
-      };
-    }
-
     const option: echarts.EChartsOption = {
       animation: false,
       animationDurationUpdate: 0,
-      grid: { left: 54, right: 16, top: 14, bottom: 44, containLabel: false },
+      grid: { left: 66, right: 28, top: 16, bottom: 46, outerBoundsMode: "none" },
       tooltip: {
         trigger: "item",
         confine: true,
+        extraCssText: "max-width:95%;max-height:95%;overflow:auto;white-space:normal;overflow-wrap:anywhere;line-height:1.4",
+        enterable: true,
         backgroundColor: tokens.panelBg,
         borderColor: tokens.divider,
         borderWidth: 1,
@@ -513,12 +512,12 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
         formatter: (params: unknown) => {
           const p = params as { data?: ClusteredDatum };
           if (!p.data || !Array.isArray(p.data.points)) return "";
-          return buildTooltipHtml(p.data);
+          return buildTooltipHtml(p.data, axes);
         },
       },
       xAxis: {
         type: "value",
-        name: ds.axes[preset.xKey],
+        name: axisTitle(axes.xKey),
         nameLocation: "middle",
         nameGap: 28,
         nameTextStyle: { color: tokens.textSecondary, fontSize: 11 },
@@ -528,13 +527,13 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
         axisLine: { lineStyle: { color: tokens.divider } },
         axisTick: { show: false },
         splitLine: { lineStyle: { color: tokens.plotGrid } },
-        axisLabel: { color: tokens.textTertiary, fontSize: 11, margin: 8 },
+        axisLabel: { color: tokens.textTertiary, fontSize: 11, margin: 7, hideOverlap: true },
       },
       yAxis: {
         type: "value",
-        name: ds.axes[preset.yKey],
+        name: axisTitle(axes.yKey),
         nameLocation: "middle",
-        nameGap: 38,
+        nameGap: 52,
         nameTextStyle: { color: tokens.textSecondary, fontSize: 11 },
         min: yBounds?.min,
         max: yBounds?.max,
@@ -542,17 +541,14 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
         axisLine: { lineStyle: { color: tokens.divider } },
         axisTick: { show: false },
         splitLine: { lineStyle: { color: tokens.plotGrid } },
-        axisLabel: { color: tokens.textTertiary, fontSize: 11, margin: 8 },
+        axisLabel: { color: tokens.textTertiary, fontSize: 11, margin: 7, hideOverlap: true },
       },
       series: [
         {
           id: `${side}-normal`,
           type: "scatter",
           z: 3,
-          symbolSize: (d: unknown) => {
-            const datum = d as ClusteredDatum;
-            return datum && datum.count > 1 ? 13 : 9;
-          },
+          symbolSize: 9,
           label: {
             show: true,
             position: "top",
@@ -567,6 +563,7 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
           },
           data: clustered.normal.map((d) => ({
             ...d,
+            symbolSize: d.count > 1 ? 13 : 9,
             itemStyle: {
               color: d.color,
               borderColor: tokens.panelBg,
@@ -590,10 +587,10 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
           id: `${side}-rep`,
           type: "scatter",
           z: 6,
-          symbol: STAR_SYMBOL,
           symbolSize: 15,
           data: clustered.reps.map((d) => ({
             ...d,
+            symbol: STAR_SYMBOL,
             itemStyle: {
               color: tokens.warning,
               borderColor: tokens.textPrimary,
@@ -606,64 +603,58 @@ const SingleScatterCanvas = memo(function SingleScatterCanvas<TId extends string
           id: `${side}-dead`,
           type: "scatter",
           z: 4,
-          symbol: DEAD_CROSS_SYMBOL,
           symbolSize: 10,
           data: clustered.dead.map((d) => ({
             ...d,
+            symbol: DEAD_CROSS_SYMBOL,
             itemStyle: {
               color: tokens.danger,
               opacity: 0.72,
             },
           })),
         },
-        hoverOverlay,
+        buildScatterHoverOverlaySeries(),
       ],
     };
 
     instance.setOption(option, { notMerge: true, lazyUpdate: false });
-  }, [clustered, preset, readySize, side, tokens, hoveredFileId]);
+  }, [clustered, axes, readySize, side, tokens]);
+
+  // A full notMerge update destroys the tooltip under the pointer.
+  useLayoutEffect(() => {
+    const instance = chartRef.current;
+    if (!instance || !readySize.width || !readySize.height) return;
+    const hoveredXy = hoveredFileId != null ? clustered.xyByFileId.get(hoveredFileId) : undefined;
+    const hoverOverlay = buildScatterHoverOverlaySeries(hoveredXy ? { xy: hoveredXy } : undefined);
+    if (hoverOverlay.data.length > 0 && tokens.accent) {
+      hoverOverlay.data[0].itemStyle = {
+        color: tokens.accent,
+        borderColor: tokens.panelBg || tokens.textPrimary,
+        borderWidth: 2,
+        opacity: 1,
+      };
+    }
+
+    instance.setOption({ series: [hoverOverlay] });
+  }, [clustered, readySize, tokens, hoveredFileId]);
 
   const hasData = clustered.normal.length + clustered.reps.length + clustered.dead.length > 0;
 
+  const needsMass = [axes.xKey, axes.yKey].some(requiresMass);
+  const missingMass = needsMass && points.length > 0 && points.every((pt) => !pt.hasMass);
   return (
     <div className="hub-archive-scatter-card" data-archive-scatter-plot={side}>
-      <div className="hub-archive-scatter-head">
-        <div className="flex flex-nowrap items-center gap-1 overflow-x-auto" role="tablist" aria-label={side === "left" ? ds.leftTab : ds.rightTab}>
-          {presets.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={item.id === presetId}
-              className="hub-archive-preset-btn"
-              data-archive-preset={item.id}
-              onClick={() => onPresetChange(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-      </div>
+      <ScatterControls side={side} axes={axes} onChange={changeAxes} />
       <div className="hub-archive-scatter-canvas-wrap">
-        <div ref={containerRef} className="hub-archive-scatter-canvas" />
+        <div ref={containerRef} className="hub-archive-scatter-canvas" data-x={axes.xKey} data-y={axes.yKey}
+          style={{ visibility: hasData ? "visible" : "hidden" }} />
         {!hasData && (
-          <div className="hub-archive-scatter-nodata">{ap.noResult}</div>
+          <div className="hub-archive-scatter-nodata">{missingMass ? ds.emptyNoMassHint : ds.noPair}</div>
         )}
       </div>
     </div>
   );
-}) as <TId extends string>(props: {
-  side: "left" | "right";
-  presets: readonly ScatterPresetDef<TId>[];
-  presetId: TId;
-  onPresetChange: (id: TId) => void;
-  points: readonly ArchiveScatterPoint[];
-  colorByCondition: ReadonlyMap<string, string>;
-  hoveredFileId: number | null;
-  onHoverFile: (fileId: number | null) => void;
-  onLocateFile: (fileId: number) => void;
-  onOpenCurve: (fileId: number) => void;
-}) => React.JSX.Element;
+});
 
 export interface ArchiveDualScatterProps {
   sampleId: number;
@@ -690,8 +681,6 @@ export const ArchiveDualScatter = memo(function ArchiveDualScatter({
   onOpenCurve,
   onRetry,
 }: ArchiveDualScatterProps) {
-  const [leftPreset, setLeftPreset] = useState<LeftPresetId>("left_first_ice");
-  const [rightPreset, setRightPreset] = useState<RightPresetId>("right_base_ret");
   const [conditionFilter, setConditionFilter] = useState<string | null>(null);
   const [hideDead, setHideDead] = useState<boolean>(true);
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
@@ -723,13 +712,19 @@ export const ArchiveDualScatter = memo(function ArchiveDualScatter({
     return [...map.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "zh-CN"));
   }, [points]);
 
+  const theme = useChartTheme();
   const colorByCondition = useMemo(() => {
-    const map = new Map<string, string>();
-    conditions.forEach((c, idx) => {
-      map.set(c.key, COMPARE_COLORS[idx % COMPARE_COLORS.length]);
-    });
-    return map;
-  }, [conditions]);
+    const palette = [
+      cssVar("--accent"),
+      `color-mix(in srgb, ${cssVar("--danger")} 75%, ${cssVar("--warning-text")})`,
+      `color-mix(in srgb, ${cssVar("--success")} 52%, ${cssVar("--accent")})`,
+    ];
+    const neutral = cssVar("--text-secondary");
+    // Three inks and five shapes give 15 distinct combinations before the neutral fallback.
+    return new Map(conditions.map((c, i) => [c.key,
+      i < palette.length * CONDITION_SHAPES.length ? palette[i % palette.length] : neutral,
+    ]));
+  }, [conditions, theme]);
 
   const effectiveCondition = conditionFilter && conditions.some((c) => c.key === conditionFilter)
     ? conditionFilter
@@ -751,31 +746,13 @@ export const ArchiveDualScatter = memo(function ArchiveDualScatter({
     [points, effectiveCondition, hideDead],
   );
 
-  const activeLeftPreset = useMemo(
-    () => LEFT_SCATTER_PRESETS.find((item) => item.id === leftPreset) ?? LEFT_SCATTER_PRESETS[0],
-    [leftPreset],
-  );
-  const activeRightPreset = useMemo(
-    () => RIGHT_SCATTER_PRESETS.find((item) => item.id === rightPreset) ?? RIGHT_SCATTER_PRESETS[0],
-    [rightPreset],
-  );
-
-  const plottableCount = useMemo(
-    () => points.filter((pt) =>
-      (readMetricValue(pt, activeLeftPreset.xKey) != null && readMetricValue(pt, activeLeftPreset.yKey) != null)
-      || (readMetricValue(pt, activeRightPreset.xKey) != null && readMetricValue(pt, activeRightPreset.yKey) != null),
-    ).length,
-    [points, activeLeftPreset, activeRightPreset],
-  );
-
   const display = useMemo(
     () => resolveDualScatterDisplayMode({
       activeGroup,
       totalCyclingCount: points.length,
-      plottableCount,
       manualCollapsed,
     }),
-    [activeGroup, points.length, plottableCount, manualCollapsed],
+    [activeGroup, points.length, manualCollapsed],
   );
 
   const handleToggleCollapse = useCallback(() => {
@@ -793,9 +770,7 @@ export const ArchiveDualScatter = memo(function ArchiveDualScatter({
               ? ap.pending
               : failed
                 ? ap.failed
-                : display.reason === "no_mass"
-                  ? ds.emptyNoMassHint
-                  : ds.emptyHint}
+                : ds.emptyHint}
           </span>
         </div>
         {failed && (
@@ -850,7 +825,7 @@ export const ArchiveDualScatter = memo(function ArchiveDualScatter({
               >
                 {ds.allConditions}
               </button>
-              {conditions.map((c) => (
+              {conditions.map((c, index) => (
                 <button
                   key={c.key}
                   type="button"
@@ -859,7 +834,8 @@ export const ArchiveDualScatter = memo(function ArchiveDualScatter({
                   onClick={() => setConditionFilter(effectiveCondition === c.key ? null : c.key)}
                 >
                   <span
-                    className="h-2 w-2 shrink-0 rounded-full"
+                    className="hub-archive-condition-marker"
+                    data-shape={conditionShape(index)}
                     style={{ background: colorByCondition.get(c.key) }}
                     aria-hidden="true"
                   />
@@ -931,9 +907,6 @@ export const ArchiveDualScatter = memo(function ArchiveDualScatter({
         <div className="hub-archive-scatter-slot" data-slot="left">
           <SingleScatterCanvas
             side="left"
-            presets={LEFT_SCATTER_PRESETS}
-            presetId={leftPreset}
-            onPresetChange={setLeftPreset}
             points={visiblePoints}
             colorByCondition={colorByCondition}
             hoveredFileId={hoveredFileId}
@@ -945,9 +918,6 @@ export const ArchiveDualScatter = memo(function ArchiveDualScatter({
         <div className="hub-archive-scatter-slot" data-slot="right">
           <SingleScatterCanvas
             side="right"
-            presets={RIGHT_SCATTER_PRESETS}
-            presetId={rightPreset}
-            onPresetChange={setRightPreset}
             points={visiblePoints}
             colorByCondition={colorByCondition}
             hoveredFileId={hoveredFileId}
