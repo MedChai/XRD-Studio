@@ -187,7 +187,23 @@ export interface HubLoadPayload {
   migratedLegacyGroupCount: number;
 }
 
+export type LocationTarget =
+  | { sampleId: number; rootId?: number | null }
+  | { linkDigest: string; rootId?: number | null }
+  | { rootId: number; fileId: number; expectedDigest?: string }
+  | { datasetId: number };
+
+export interface HubLocation {
+  identity: string; locationKey: string; kind: HubEcKind | "xrd"; role: string;
+  origin: "current" | "last" | "source" | "stored"; matchSource: string | null;
+  displayPath: string; parent: string; folderKey: string; excluded: boolean;
+  status: "available" | "parent_only" | "missing" | "unrecorded" | "unavailable";
+  datasetId?: number;
+  reason?: "timeout" | "invalid" | "access" | "remote" | null;
+}
+
 export interface HubEcLinkInput {
+  lastRootKey?: string;
   digest: string;
   kind: HubEcKind;
   role?: HubEcRole;
@@ -358,6 +374,8 @@ export interface HubLinkConflict {
 }
 
 export interface HubLinkByFilesInput {
+  expectedDigests?: Record<number, string>;
+  confirmedOwners?: Record<number, number>;
   rootId?: number | null;
   fileIds: number[];
   sampleId: number;
@@ -445,7 +463,14 @@ export interface HubInboxFilter {
 }
 export type HubInboxFilterByView = Partial<Record<`${HubInboxPool}:${HubInboxState}`, HubInboxFilter>>;
 
+export interface InboxReturn {
+  label: string;
+  pool: HubInboxPool; state: HubInboxState; packKey: string; itemKey: string;
+  scrollTop: number; drawerTop: number; onlyNew: boolean;
+}
+
 export interface HubReturnContext {
+  inbox?: InboxReturn;
   fromWorkspace: "hub" | "ec" | "xrd";
   label: string;
   rootId?: number | null;

@@ -511,7 +511,8 @@ export function isCutoffReachedForOptions(
 ): boolean {
   if (cutoffCycle == null) return true;
   if (!isCexSummary(row)) return false;
-  return row.summary.cutoffReached === true && row.summary.endCycle === cutoffCycle;
+  return row.summary.cutoffReached === true && row.summary.endCycle === cutoffCycle
+    && (row.summary.baseCycle == null || row.summary.baseCycle <= cutoffCycle);
 }
 
 function selectCanonicalRow(

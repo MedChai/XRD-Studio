@@ -34,10 +34,13 @@ interface PublicationProps {
 export interface PublicationDialogProps extends PublicationProps {
   name: string;
   build: (size: FigureSize, font: FigureFont, figureTitle: string) => BuiltFigure | null;
+  /** 外部参数改变时触发重新构图（如语言切换）。 */
+  buildKey?: string;
+  children?: ReactNode;
 }
 
 /** 电化学入口在打开时冻结曲线。父图悬停时重建的回调无需重新绘制预览。 */
-export function PublicationDialog({ build, name, ...props }: PublicationDialogProps) {
+export function PublicationDialog({ build, buildKey = "", name, children, ...props }: PublicationDialogProps) {
   const font = useAppStore((s) => s.figureFont);
   const [size, setSize] = useState<FigureSize>("single");
   const [figureTitle, setFigureTitle] = useState(name);
@@ -52,7 +55,7 @@ export function PublicationDialog({ build, name, ...props }: PublicationDialogPr
     } catch {
       return null;
     }
-  }, [size, font, figureTitle]);
+  }, [size, font, figureTitle, buildKey]);
   return (
     <PublicationSheet
       {...props}
@@ -61,7 +64,9 @@ export function PublicationDialog({ build, name, ...props }: PublicationDialogPr
       onSizeChange={setSize}
       figureTitle={figureTitle}
       onFigureTitleChange={setFigureTitle}
-    />
+    >
+      {children}
+    </PublicationSheet>
   );
 }
 
@@ -82,6 +87,7 @@ export function PublicationSheet({
   figureTitle, onFigureTitleChange, initialFormat = "png", savePng, saveSvg, children,
 }: PublicationSheetProps) {
   const [format, setFormat] = useState<FigureFormat>(initialFormat);
+  const [dpi, setDpi] = useState<300 | 600>(600);
   const [layouts, setLayouts] = useState<Partial<Record<FigureSize, FigureLayout>>>({});
   const layout = layouts[size] ?? AUTO_LAYOUT;
   const updateLayout = (next: FigureLayout) => {
@@ -124,7 +130,7 @@ export function PublicationSheet({
     try {
       const result = format === "svg"
         ? await saveSvg(withPhysicalSize(preview.svg, figure.widthMm, figure.heightMm, figure.width, figure.height))
-        : await savePng(renderFigurePng(figure.option, figure.width, figure.height, undefined, layout));
+        : await savePng(renderFigurePng(figure.option, figure.width, figure.height, dpi / 96, layout));
       if (result.ok) {
         notify("success", t.command.exportSuccess);
         onClose();
@@ -173,9 +179,17 @@ export function PublicationSheet({
             <span className="flex items-center gap-2">
               {t.plot.exportFormat}
               <Segmented value={format} onChange={setFormat} options={[
-                { value: "png", label: "PNG 600 dpi" }, { value: "svg", label: "SVG" },
+                { value: "png", label: "PNG" }, { value: "svg", label: "SVG" },
               ]} />
             </span>
+            {format === "png" && (
+              <span className="flex items-center gap-2">
+                {t.ecPlot.exportDpi}
+                <Segmented value={String(dpi)} onChange={(v) => setDpi(v === "300" ? 300 : 600)} options={[
+                  { value: "300", label: t.ecPlot.dpi300 }, { value: "600", label: t.ecPlot.dpi600 },
+                ]} />
+              </span>
+            )}
             {children}
           </div>
           <div className="mt-2 text-[11px] text-[var(--text-tertiary)]">{hint}</div>

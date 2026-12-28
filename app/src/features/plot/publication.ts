@@ -15,6 +15,13 @@ import { axisLabel, orderedRange, toDisplayX, type XDisplay } from "../../servic
 import { FIGURE_FONT_STACKS, type FigureFont } from "../../services/figure";
 import { ecPublicationAxis, ecPublicationNames, xrdPublicationName } from "./publicationLabels";
 import type { EcExportView } from "../echem/ecExportView";
+import type {
+  DqdvUnitStyle,
+  EcMarkLine,
+  PlotLanguage,
+  PlotLegendPosition,
+} from "../echem/plotStyle";
+import type { PlotLineType } from "../echem/cex/palettes";
 import { dualBandBounds, paddedValueBounds, sharedXBounds } from "./axisBounds";
 
 export type FigureSize = "single" | "double";
@@ -804,6 +811,7 @@ export interface EcPubSeries {
   color?: string;
   opacity?: number;
   dashed?: boolean;
+  lineType?: PlotLineType;
   /** 空心点:不完整末圈等异常标记,出版图里保留这个语义。 */
   hollow?: boolean;
   /** 点线模式:在折线上画实心小圆点。 */
@@ -819,6 +827,7 @@ export interface EcPubAxis {
   type?: "value" | "log";
   min?: number;
   max?: number;
+  interval?: number;
   minInterval?: number;
   inverse?: boolean;
   formatter?: (value: number) => string;
@@ -852,6 +861,13 @@ export interface EcFigureInput {
   equalAspect?: boolean;
   size: FigureSize;
   font: FigureFont;
+  language?: PlotLanguage;
+  dqdvUnitStyle?: DqdvUnitStyle;
+  lineWidthPx?: number;
+  symbolSizePx?: number;
+  legendPosition?: PlotLegendPosition;
+  zeroLine?: boolean;
+  markLines?: EcMarkLine[];
 }
 
 function isLiteralColor(color: string | undefined): color is string {
@@ -884,7 +900,15 @@ function formatLogRichTick(value: number): string {
   return value.toExponential(0);
 }
 
-function ecAxisOptions(axis: EcPubAxis, min = axis.min, max = axis.max, pad = false, family = "sans-serif") {
+function ecAxisOptions(
+  axis: EcPubAxis,
+  min = axis.min,
+  max = axis.max,
+  pad = false,
+  family = "sans-serif",
+  language: PlotLanguage = "en",
+  dqdvUnitStyle: DqdvUnitStyle = "slash",
+) {
   const typography = figureTypography(family);
   const tick = {
     show: true,
@@ -910,10 +934,11 @@ function ecAxisOptions(axis: EcPubAxis, min = axis.min, max = axis.max, pad = fa
     nameTextStyle: { ...typography.nameTextStyle, textMargin: EC_AXIS_TITLE_MARGIN },
     type: axis.type ?? "value",
     inverse: axis.inverse,
-    name: ecPublicationAxis(axis.name),
+    name: ecPublicationAxis(axis.name, language, dqdvUnitStyle),
     nameLocation: "middle" as const,
     min: safeMin ?? bounds?.min,
     max: safeMax ?? bounds?.max,
+    ...(axis.interval != null && axis.interval > 0 ? { interval: axis.interval } : {}),
     minInterval: axis.minInterval,
     axisLine: { show: false, onZero: false },
     axisTick: tick,
@@ -940,20 +965,88 @@ function ecAxisOptions(axis: EcPubAxis, min = axis.min, max = axis.max, pad = fa
   };
 }
 
+function buildPrintMarkLine(
+  family: string,
+  zeroLine?: boolean,
+  markLines?: EcMarkLine[],
+): echarts.MarkLineComponentOption | undefined {
+  const data: Record<string, unknown>[] = [];
+  if (zeroLine) {
+    data.push({
+      yAxis: 0,
+      lineStyle: { color: "#666666", width: pt(0.7), type: "dashed" },
+      label: { show: false },
+    });
+  }
+  for (const line of markLines ?? []) {
+    if (line.x == null && line.y == null) continue;
+    data.push({
+      ...(line.x != null ? { xAxis: line.x } : { yAxis: line.y }),
+      lineStyle: {
+        color: isLiteralColor(line.color) ? line.color : "#444444",
+        width: pt(0.7),
+        type: line.dashed === false ? "solid" : "dashed",
+      },
+      label: line.label
+        ? {
+            show: true,
+            formatter: line.label,
+            position: line.x != null ? "insideEndTop" : "insideEndTop",
+            fontFamily: family,
+            fontSize: pt(6.5),
+            fontWeight: "bold",
+            color: INK,
+          }
+        : { show: false },
+    });
+  }
+  if (!data.length) return undefined;
+  return {
+    silent: true,
+    symbol: ["none", "none"],
+    animation: false,
+    data: data as echarts.MarkLineComponentOption["data"],
+  };
+}
+
+function resolvePrintLineWidthPt(px: number | undefined): number {
+  if (px == null || !Number.isFinite(px)) return 1.0;
+  if (px <= 1.05) return 0.75;
+  if (px <= 1.65) return 1.0;
+  if (px <= 2.15) return 1.35;
+  return 1.75;
+}
+
+function resolvePrintSymbolSizePt(px: number | undefined): number {
+  if (px == null || !Number.isFinite(px)) return 2.4;
+  if (px <= 3.5) return 1.8;
+  if (px <= 5.5) return 2.5;
+  return 3.4;
+}
+
 function buildEcPrintSeries(
   visible: { item: EcPubSeries; index: number }[],
   names: string[],
   totalSeriesCount: number,
   hasView: boolean,
+  opts?: {
+    lineWidthPx?: number;
+    symbolSizePx?: number;
+    markLine?: echarts.MarkLineComponentOption;
+  },
 ): echarts.SeriesOption[] {
   const single = totalSeriesCount === 1;
-  return visible.map(({ item, index }): echarts.SeriesOption => {
+  const lineWidthPt = pt(resolvePrintLineWidthPt(opts?.lineWidthPx));
+  const scatterSymbolPt = pt(resolvePrintSymbolSizePt(opts?.symbolSizePx));
+  const lineSymbolPt = pt(Math.max(1.6, resolvePrintSymbolSizePt(opts?.symbolSizePx) * 0.88));
+  return visible.map(({ item, index }, visibleIdx): echarts.SeriesOption => {
     const color = isLiteralColor(item.color)
       ? item.color
       : single
         ? INK
         : PRINT_SERIES_COLORS[index % PRINT_SERIES_COLORS.length];
     const opacity = item.opacity;
+    const markLine = visibleIdx === 0 ? opts?.markLine : undefined;
     const base = {
       name: names[index],
       xAxisIndex: 0,
@@ -963,26 +1056,28 @@ function buildEcPrintSeries(
       silent: true,
       symbol: item.hollow ? "emptyCircle" : item.symbol ?? "circle",
       itemStyle: { color, ...(opacity != null ? { opacity } : {}) },
+      ...(markLine ? { markLine } : {}),
     };
     const area = item.kind === "area";
     if (item.scatter && !area) {
       return {
         ...base,
         type: "scatter",
-        symbolSize: pt(2.6),
+        symbolSize: scatterSymbolPt,
       };
     }
+    const lineType = item.lineType ?? (item.dashed ? "dashed" : "solid");
     return {
       ...base,
       type: "line",
       showSymbol: !!(item.hollow || (!area && item.showSymbol) || item.data.length === 1),
-      symbolSize: pt(item.hollow ? 3.2 : 2.2),
+      symbolSize: item.hollow ? pt(3.2) : lineSymbolPt,
       connectNulls: false,
       ...(area && { stack: "total", areaStyle: { color, opacity: hasView ? 0.55 : 0.35 } }),
       lineStyle: {
         color,
-        width: pt(1),
-        type: item.dashed ? ("dashed" as const) : ("solid" as const),
+        width: lineWidthPt,
+        type: lineType,
         ...(opacity != null ? { opacity } : {}),
       },
     };
@@ -990,20 +1085,46 @@ function buildEcPrintSeries(
 }
 
 export function buildEcFigure(input: EcFigureInput): BuiltFigure {
-  const { title, series, x, y, y2, view, equalAspect, size, font } = input;
+  const {
+    title, series, x, y, y2, view, equalAspect, size, font,
+    language = "en", dqdvUnitStyle = "slash", lineWidthPx, symbolSizePx,
+    legendPosition = "top", zeroLine, markLines,
+  } = input;
   const paper = FIGURE_SIZES[size];
   const { width, widthMm } = paper;
   const family = FIGURE_FONT_STACKS[font];
   const page = figurePage(title, family, width);
-  const names = ecPublicationNames(series.map((item) => item.name));
+  const names = ecPublicationNames(series.map((item) => item.name), language);
   const visible = series.map((item, index) => ({ item, index }))
     .filter(({ item }) => view?.selected[item.name] !== false);
   const legendNames = [...new Set(visible.map(({ index }) => names[index]))];
-  const band = ecLegendBand(legendNames, family, new Set(names).size > 1, width, page.top);
-  const plotTop = page.top + band.height;
+  let legend: echarts.LegendComponentOption | undefined;
+  let legendBandHeight = 0;
+  if (legendPosition === "hidden") {
+    legend = undefined;
+    legendBandHeight = 0;
+  } else if (legendPosition === "insideTopRight" || legendPosition === "insideBottomLeft") {
+    const inside = figureLegend(legendNames, family, new Set(names).size > 1);
+    legend = inside
+      ? {
+          ...inside,
+          ...(legendPosition === "insideTopRight"
+            ? { right: PAGE_MARGIN + pt(6), top: page.top + pt(6) }
+            : { left: PAGE_MARGIN + pt(36), bottom: PAGE_MARGIN + pt(26) }),
+          backgroundColor: "rgba(255,255,255,0.88)",
+          padding: [pt(2), pt(4)],
+        }
+      : undefined;
+    legendBandHeight = 0;
+  } else {
+    const band = ecLegendBand(legendNames, family, new Set(names).size > 1, width, page.top);
+    legend = band.legend;
+    legendBandHeight = band.height;
+  }
+  const plotTop = page.top + legendBandHeight;
   // For exceptionally large comparisons keep the selected column width and add
   // only the height needed for overflow rows, rather than covering or collapsing the plot.
-  const extra = Math.max(0, Math.ceil(band.height - paper.height / 3));
+  const extra = Math.max(0, Math.ceil(legendBandHeight - paper.height / 3));
   const height = paper.height + extra;
   const heightMm = paper.heightMm + extra * 25.4 / 96;
   // Nyquist 用固定的居中绘图区来确定阻抗比例尺，刻度布局不能再修改其宽高。
@@ -1055,8 +1176,13 @@ export function buildEcFigure(input: EcFigureInput): BuiltFigure {
   }
 
   const axisOptions = (axis: EcPubAxis, min = axis.min, max = axis.max, pad = false) =>
-    ecAxisOptions(axis, min, max, pad, family);
-  const printSeries = buildEcPrintSeries(visible, names, series.length, !!view);
+    ecAxisOptions(axis, min, max, pad, family, language, dqdvUnitStyle);
+  const markLine = buildPrintMarkLine(family, zeroLine, markLines);
+  const printSeries = buildEcPrintSeries(visible, names, series.length, !!view, {
+    lineWidthPx,
+    symbolSizePx,
+    markLine,
+  });
 
   const leftAxis = axisOptions(y, yMin, yMax);
   const option: echarts.EChartsOption = {
@@ -1065,7 +1191,7 @@ export function buildEcFigure(input: EcFigureInput): BuiltFigure {
     textStyle: { fontFamily: family },
     grid,
     title: page.title,
-    legend: band.legend,
+    legend,
     xAxis: axisOptions(x, xMin, xMax, !equalAspect),
     yAxis: y2 ? [
       { ...leftAxis, position: "left" },

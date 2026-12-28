@@ -225,6 +225,7 @@ export interface HubState {
   setNewDataSnapshot: (snapshot: import("./performance/slimOverviewModel").SlimNewDataSnapshot | null) => void;
   consumeNewDataSnapshot: () => import("./performance/slimOverviewModel").SlimNewDataSnapshot | null;
 
+  inboxReturn?: import("../../types/hub").InboxReturn;
   inbox: HubInboxPayload | null;
   inboxLoading: boolean;
   inboxError: string | null;
@@ -319,7 +320,7 @@ export interface HubState {
   ignoreExplicitItemKeys: (itemKeys: string[], reason?: string) => Promise<number>;
   createAndLinkItems: (input: InboxCreateInput) => Promise<HubCreateAndLinkResult | null>;
   batchCreateAndLinkGroups: (groups: InboxBatchGroupInput[]) => Promise<HubBatchCreateResult | null>;
-  linkEcByFileIds: (input: HubLinkByFilesInput) => Promise<HubLinkByFilesResult | null>;
+  linkEcByFileIds: (input: HubLinkByFilesInput, skippedConflicts?: number) => Promise<HubLinkByFilesResult | null>;
   ignoreEcByFileIds: (input: HubIgnoreByFilesInput) => Promise<HubIgnoreByFilesResult | null>;
   linkXrdBatch: (datasetIds: number[], sampleId: number, role?: HubXrdRole) => Promise<boolean>;
   setInboxPool: (pool: HubInboxPool) => void;
@@ -2293,7 +2294,7 @@ export const useHubStore = create<HubState>((set, get) => {
     }
     return res.data;
   }),
-  linkEcByFileIds: (input) => submit<HubLinkByFilesResult | null>(null, async () => {
+  linkEcByFileIds: (input, skippedConflicts = 0) => submit<HubLinkByFilesResult | null>(null, async () => {
     const startEpoch = scopeEpoch;
     const params = { rootId: currentRoot(), ...input };
     const res = await hubEcLinkByFiles(params);
@@ -2305,20 +2306,22 @@ export const useHubStore = create<HubState>((set, get) => {
     const { linked, reassigned, conflicts, undoOps } = res.data;
     const count = linked + reassigned;
     if (count) {
-      const baseText = HUB_COPY.inbox.assignedToast(count, sampleName(input.sampleId));
+      const baseText = input.expectedDigests
+        ? HUB_COPY.inbox.assignResult(linked, reassigned, skippedConflicts + res.data.skipped + res.data.dedupedCount + res.data.missingFileIds.length)
+        : HUB_COPY.inbox.assignedToast(count, sampleName(input.sampleId));
       record(
         baseText,
         count,
         undoOps,
         params.rootId,
         {
-          emitDockFeedback: false,
+          emitDockFeedback: !!input.expectedDigests && get().viewTab === "inbox",
           ...(conflicts.length > 0
             ? { feedbackTone: "warn", feedbackText: `${baseText}（${conflicts.length} 份冲突）` }
             : {}),
         },
       );
-      markNeedsSync(false, startEpoch);
+      markNeedsSync(get().viewTab === "inbox", startEpoch);
     }
     return res.data;
   }),

@@ -2,6 +2,7 @@
  *
  *  .cex 直接走蓝电;.txt/.csv 先由引擎读文件头识别,认出 CV/EIS 才算电化学数据,
  *  其余(XRD 文本谱图等)仍交给 XRD 导入。 */
+import type { InboxReturn } from "../../types/hub";
 import { engineCommand } from "../../services/engine";
 import { useAnalysisStore, useSelectionStore, useUiStore } from "../../stores";
 import { withLoadingToast } from "../../stores/loadingToast";
@@ -37,14 +38,14 @@ function ecReturnLabel(scopeName?: string | null): string {
   return scopeName ? `返回性能总览 · ${scopeName}` : "返回性能总览";
 }
 
-function recordHubOrigin(sampleId?: number | null, sampleName?: string | null) {
+function recordHubOrigin(sampleId?: number | null, sampleName?: string | null, inbox?: InboxReturn) {
   const sel = useSelectionStore.getState();
   if (sel.activeWorkspace !== "hub") return;
   sel.setWorkspaceReturnContext?.({
     fromWorkspace: "hub",
-    label: hubReturnLabel(sampleName ?? null),
+    label: inbox?.label ?? hubReturnLabel(sampleName ?? null),
     sampleId: sampleId ?? null,
-    hubTab: "archive",
+    hubTab: inbox ? "inbox" : "archive", ...(inbox ? { inbox } : {}),
   });
 }
 
@@ -84,7 +85,7 @@ export function returnFromWorkspace(): boolean {
     void import("../hub/store").then(({ useHubStore }) => {
       const hs = useHubStore.getState();
       // 通过返回入口重新进入 Hub 时，单次「仅看新加入」意图必须复位，避免收件箱卡在旧筛选。
-      if (hs.inboxOnlyNew) hs.setInboxOnlyNew(false);
+      if (hs.inboxOnlyNew && !ctx.inbox) hs.setInboxOnlyNew(false);
       // 绝不回滚用户在其他页面主动更改过的共享范围，只恢复原页签与定位上下文
       if (ctx.hubTab === "overview") {
         const savedSnap = hs.newDataSnapshot;
@@ -95,7 +96,14 @@ export function returnFromWorkspace(): boolean {
           focusFileId: ctx.focusFileId ?? null,
         });
       } else if (ctx.hubTab === "inbox") {
-        hs.setViewTab("inbox");
+        if (ctx.inbox) {
+          hs.exitMagnet();
+          const saved = ctx.inbox;
+          if (hs.inboxPool !== saved.pool || hs.inboxState !== saved.state || hs.inboxOnlyNew !== saved.onlyNew || hs.viewTab !== "inbox") {
+            hs.openInbox(saved.pool, saved.state, { onlyNew: saved.onlyNew });
+          }
+          useHubStore.setState({ inboxReturn: saved });
+        } else hs.setViewTab("inbox");
       } else if (ctx.sampleId != null) {
         hs.openSample(ctx.sampleId);
       } else {
@@ -149,6 +157,25 @@ export async function openEcFiles(paths: string[], archiveSampleId?: number | nu
     return;
   }
   if (useSelectionStore.getState().cexActive) useEcArchive.getState().open({ items, sampleId: archiveSampleId });
+}
+
+export async function openComparedFiles(files: readonly { path: string; kind: string; digest?: string }[], origin?: { sampleId: number; sampleName: string }) {
+  const unique = new Map(files.filter(f => f.path).map(f => [f.digest || normHintPath(f.path), f]));
+  const rows = [...unique.values()];
+  if (!rows.length || new Set(rows.map(r => r.kind)).size !== 1) return toast((await import("../../i18n")).t.hubActions.comparing);
+  if (rows.length > 64) return toast((await import("../../i18n")).t.hubActions.compareLimit);
+  if (origin) recordHubOrigin(origin.sampleId, origin.sampleName);
+  const paths = rows.map(r => r.path);
+  rememberEcFiles(paths);
+  const cex = rows[0].kind === "cex";
+  const openedIds = [...new Set(await (cex ? openCexFiles(paths) : openChiFiles(paths)))];
+  if (openedIds.length > 0 && openedIds.length < rows.length) {
+    toast((await import("../../i18n")).t.hubActions.partial(rows.length - openedIds.length));
+  }
+  if (openedIds.length >= 2) {
+    if (cex) useCexSession.getState().compare(openedIds);
+    else useChiSession.getState().compare(openedIds);
+  }
 }
 
 export async function chooseEcFiles(sampleId?: number) {
@@ -265,8 +292,8 @@ export function showHubWorkspace() {
 }
 
 /** 从总样品库直跳 XRD 页面并加载指定谱图。 */
-export function jumpToXrdDataset(datasetId: number, opts?: { sampleId?: number | null; sampleName?: string | null }) {
-  recordHubOrigin(opts?.sampleId, opts?.sampleName);
+export function jumpToXrdDataset(datasetId: number, opts?: { inbox?: InboxReturn; sampleId?: number | null; sampleName?: string | null }) {
+  recordHubOrigin(opts?.sampleId, opts?.sampleName, opts?.inbox);
   useUiStore.getState().setLibraryView("samples");
   useSelectionStore.getState().selectDataset(null, datasetId);
   void useAnalysisStore.getState().loadDataset(datasetId);
@@ -279,6 +306,7 @@ export function openXrdFromHub(datasetId: number, opts?: { sampleId?: number | n
 
 /** 从总样品库直跳电化学页面并打开指定文件。 */
 export async function jumpToEcFile(opts: {
+  inbox?: InboxReturn;
   path: string | null | undefined;
   kind: "cex" | "CV" | "EIS";
   role?: string;
@@ -289,7 +317,7 @@ export async function jumpToEcFile(opts: {
     toast("原文件当前离线，仅可查看保存的摘要快照");
     return;
   }
-  recordHubOrigin(opts.sampleId, opts.sampleName);
+  recordHubOrigin(opts.sampleId, opts.sampleName, opts.inbox);
   if (opts.role === "gitt" || /gitt/i.test(opts.path)) {
     markGittHintPath(opts.path);
   }

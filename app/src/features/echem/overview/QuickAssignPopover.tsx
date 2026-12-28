@@ -131,7 +131,7 @@ export function OverviewQuickAssignPopover({
   const [pendingTarget, setPendingTarget] = useState<{ id: number; name: string } | null>(null);
   const [conflicts, setConflicts] = useState<HubLinkConflict[]>([]);
   const [conflictNote, setConflictNote] = useState<string[]>([]);
-  const [appliedNonConflictIds, setAppliedNonConflictIds] = useState<number[]>([]);
+  const [nonConflictIdsToRetry, setNonConflictIdsToRetry] = useState<number[]>([]);
 
   const uniqueDigestCount = useMemo(() => {
     if (!digests || !digests.length) return fileIds.length;
@@ -154,7 +154,7 @@ export function OverviewQuickAssignPopover({
     setPendingTarget(null);
     setConflicts([]);
     setConflictNote([]);
-    setAppliedNonConflictIds([]);
+    setNonConflictIdsToRetry([]);
     if (!loaded) void loadHub(rootId ?? undefined);
   }, [open, loaded, loadHub, rootId]);
 
@@ -187,15 +187,16 @@ export function OverviewQuickAssignPopover({
         fileIds: ids,
         sampleId,
         overwriteExisting,
+        confirmedOwners: Object.fromEntries(conflicts.map(c => [c.fileId, c.currentSampleId])),
       });
       if (!res) return;
       const summary = summarizeAssignResult(res, sampleName, ids.length);
-      if (summary.hasConflicts && !overwriteExisting) {
+      if (summary.hasConflicts) {
         const conflictIdSet = new Set(
           res.conflicts.map((c) => c.fileId).filter((id): id is number => id != null),
         );
         const nonConflictIds = ids.filter((id) => !conflictIdSet.has(id));
-        setAppliedNonConflictIds(nonConflictIds);
+        setNonConflictIdsToRetry(nonConflictIds);
         setPendingTarget({ id: sampleId, name: sampleName });
         setConflicts(res.conflicts);
         setConflictNote(summary.details);
@@ -244,7 +245,7 @@ export function OverviewQuickAssignPopover({
         const conflictIdSet = new Set(
           res.conflicts.map((c) => c.fileId).filter((id): id is number => id != null),
         );
-        setAppliedNonConflictIds(fileIds.filter((id) => !conflictIdSet.has(id)));
+        setNonConflictIdsToRetry(fileIds.filter((id) => !conflictIdSet.has(id)));
         setPendingTarget({ id: res.sample.id, name: res.sample.name });
         setConflicts(res.conflicts);
         const notes: string[] = [];
@@ -485,13 +486,8 @@ export function OverviewQuickAssignPopover({
                   className="h-7 px-2 text-[11px]"
                   disabled={busy}
                   onClick={() => {
-                    if (appliedNonConflictIds.length > 0) {
-                      const msg = `已归入其余 ${appliedNonConflictIds.length} 份，保留冲突文件原归属`;
-                      if (onFeedback) onFeedback(msg, "warn");
-                      else notify("success", msg);
-                      onDone?.(appliedNonConflictIds);
-                    }
-                    setOpen(false);
+                    if (nonConflictIdsToRetry.length) void assignToSample(pendingTarget.id, pendingTarget.name, false, nonConflictIdsToRetry);
+                    else setOpen(false);
                   }}
                 >
                   跳过冲突文件
@@ -501,15 +497,7 @@ export function OverviewQuickAssignPopover({
                   className="h-7 px-2.5 text-[11px]"
                   disabled={busy}
                   onClick={() => {
-                    const conflictFileIds = conflicts
-                      .map((c) => c.fileId)
-                      .filter((id): id is number => id != null);
-                    void assignToSample(
-                      pendingTarget.id,
-                      pendingTarget.name,
-                      true,
-                      conflictFileIds.length ? conflictFileIds : fileIds,
-                    );
+                    void assignToSample(pendingTarget.id, pendingTarget.name, true, fileIds);
                   }}
                 >
                   改归为「{pendingTarget.name}」

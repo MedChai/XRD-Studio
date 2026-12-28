@@ -412,7 +412,7 @@ def test_cex_dqdv_uses_only_constant_current_and_links_to_records(tmp_path, offi
                 sources=[{"id": doc["id"], "cycles": [2], "sha256": response["sha256"], "massOverrideMg": 5}])
         with specific.open(encoding="utf-8-sig", newline="") as stream:
             scaled = next(csv.DictReader(stream))
-        assert scaled["mass_source"] == "manual" and scaled["unit"] == "mAh/(g·V)"
+        assert scaled["mass_source"] == "manual" and scaled["unit"] == "mAh/g/V"
         assert float(scaled["dQdV"]) == pytest.approx(200 * float(rows[0]["dQdV"]))
         sparse = command(engine, "cex.open", path=str(official_samples / "循环套叠.cex"))
         result, = command(engine, "cex.dqdv", id=sparse["id"], cycles="2")["results"]

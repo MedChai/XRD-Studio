@@ -3,7 +3,7 @@
 本页记录历史 LAND 表格方案。现行蓝电 CEX 入口和 dQ/dV 实现见[开发文档](./DEVELOPMENT_EC.md)。
 
 - **日期**：2026-10-05
-- **状态**：历史方案已由原生蓝电 `.cex` 工作区和总样品库替代。v0.7.8 档案页采用 36px 样品头与 32px 吸顶筛选栏，散点定位避开两栏；桌面三列循环卡约 103px 高（内联徽标、2×3 指标块），其他六类卡片通常约 75–82px。双图默认左「首放 vs 首效」、右「首圈 vs 保持率」，可独立记忆 10 组常用搭配或从 35 个维度中自由选轴，支持互换和重置。详见[开发文档](./DEVELOPMENT_EC.md)。
+- **状态**：历史方案已由原生蓝电 `.cex` 工作区和总样品库替代。v0.8.0 新增全栈总样品库本地文件夹定位（`hub.locations` 与 5 处 `<LocalLocations />` 入口）及 6 项核心体验修复，并全面升级电化学科研作图与出版导出（dQ/dV 默认质量归一化 `mAh/g/V` 与 `10 mV` 平滑、特征峰标线与 ΔV 表、循环对比显式白名单与短名复用、文献级跳圈 V-Q `<CycleSelector />` 与平均电压/ΔV 摘要表、Origin 宽表导出及统一 `<EcPlotStylePopover />` 无损同步 300/600 dpi PNG/SVG 出版导出）。业务库维持 `SCHEMA_VERSION = 16`、分层缓存维持 `CEX_TIER1_SCHEMA_VER = 1`。详见[开发文档](./DEVELOPMENT_EC.md)。
 - **目标平台**：XRD Studio（Tauri 2 + React 前端 / Python sidecar 引擎），集成现有项目与数据管理
 - **数据来源**：LAND（蓝电）测试平台导出文件（Excel .xls/.xlsx、CSV/TXT）
 - **电池构型**：Li 半电池为主（正极 vs 锂片扣电）

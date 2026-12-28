@@ -6,6 +6,8 @@ import { Button, Segmented } from "../../../components/controls";
 import { COMPARE_COLORS } from "../../../services/engine";
 import { useSelectionStore, useUiStore } from "../../../stores";
 import { openHubOverview } from "../../hub/performance/openHubOverview";
+import { t } from "../../../i18n";
+import { initialCheckedIds, pruneClosedCheckedIds } from "../cex/comparisonState";
 import { chiArchiveItem, useEcArchive } from "../EcArchiveDialog";
 import { ChiChart, eisTraces, type AxisRange, type Trace, type View } from "./ChiChart";
 import {
@@ -370,31 +372,25 @@ export function ChiCompareView({
   });
   const [eisView, setEisView] = useState<"nyquist" | "bode">("nyquist");
   const [equalAspect, setEqualAspect] = useState(true);
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => {
-    if (selectedIds) return new Set(selectedIds);
-    return new Set(docs.map((d) => d.id));
-  });
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => initialCheckedIds(selectedIds));
 
-  // 每次从外部重新发起 compare(ids) 时重置选中集合与技术类型
+  // 每次从外部重新发起 compare(ids) 时重置选中集合与技术类型；无显式 selectedIds 时保持不自动全选。
   useEffect(() => {
     if (selectedIds) {
       setCheckedIds(new Set(selectedIds));
       const firstPicked = selectedIds.length ? docs.find((d) => d.id === selectedIds[0]) : undefined;
       if (firstPicked) setTechnique(firstPicked.kind);
-    } else {
-      setCheckedIds(new Set(docs.map((d) => d.id)));
+    } else if (compareSeq > 0) {
+      setCheckedIds(new Set());
     }
     // 仅响应 compareSeq 变化，避免切换标签或关闭单文件时覆盖用户手动勾选
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [compareSeq]);
 
-  // 清理已关闭的文件 ID
+  // 清理已关闭的文件 ID（新开 CHI 标签绝不自动勾选进来）
   useEffect(() => {
     const openSet = new Set(docs.map((d) => d.id));
-    setCheckedIds((prev) => {
-      const next = [...prev].filter((id) => openSet.has(id));
-      return next.length === prev.size ? prev : new Set(next);
-    });
+    setCheckedIds((prev) => pruneClosedCheckedIds(prev, openSet));
   }, [docs]);
 
   const candidates = useMemo(
@@ -503,8 +499,13 @@ export function ChiCompareView({
                 filename={`辰华${technique}多文件对比_${chartView}`}
               />
             ) : (
-              <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-secondary)]">
-                请在右侧勾选需要叠图的 {technique} 文件
+              <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                  {t.ecPlot.compare.emptyChiTitle}
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  已打开 {candidates.length} 个 {technique} 文件 · 勾选即刻叠加，避免无关曲线干扰
+                </div>
               </div>
             )}
           </div>
@@ -522,11 +523,31 @@ export function ChiCompareView({
             />
           </section>
           <section className="chi-section space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h3>对比文件</h3>
-              <span className="text-[11px] text-[var(--text-secondary)]">
-                已选 {activeDocs.length}/{candidates.length}
-              </span>
+              <div className="flex items-center gap-2 text-[11px]">
+                <span className="text-[var(--text-secondary)]">
+                  已选 {activeDocs.length}/{candidates.length}
+                </span>
+                {candidates.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className="text-[var(--accent)] hover:underline"
+                      onClick={() => setCheckedIds(new Set(candidates.map((d) => d.id)))}
+                    >
+                      {t.ecPlot.compare.selectAll}
+                    </button>
+                    <button
+                      type="button"
+                      className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+                      onClick={() => setCheckedIds(new Set())}
+                    >
+                      {t.ecPlot.compare.clear}
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
             {candidates.length === 0 ? (
               <p className="text-[12px] text-[var(--text-secondary)]">当前没有已打开的 {technique} 文件</p>
@@ -549,7 +570,7 @@ export function ChiCompareView({
                         />
                       )}
                       <span className="min-w-0 flex-1 truncate">{doc.filename}</span>
-                      <span className="shrink-0 text-[10px] text-[var(--text-secondary)]">{doc.pointCount} 点</span>
+                      <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">{doc.pointCount} 点</span>
                     </label>
                   );
                 })}

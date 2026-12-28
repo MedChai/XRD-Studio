@@ -26,6 +26,8 @@ function load(file) {
   cache.set(file, exports);
   new Function("require", "exports", compiled)(name => {
     if (name.endsWith("package.json")) return { version: "0.0.0-test" };
+    if (name.endsWith("/i18n")) return load("../../i18n/zh.ts");
+    if (name.endsWith("/services/engine")) return { isTauri: false };
     if (name.endsWith("/hubApi")) return fakeApi;
     if (name.endsWith("/stores")) {
       return { useSelectionStore: (select) => select({ activeWorkspace: "hub" }), useUiStore: { getState: () => ({ showToast() {}, dismissToast() {}, toast: null }) } };

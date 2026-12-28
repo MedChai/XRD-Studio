@@ -461,6 +461,11 @@ async fn check_update_mirror(
 
 #[tauri::command]
 async fn engine_command(cmd: String, payload: String) -> Result<tauri::ipc::Response, String> {
+    let (resp, body) = request_engine(cmd, payload)?;
+    Ok(pack_response(&resp, &body))
+}
+
+fn request_engine(cmd: String, payload: String) -> Result<Frame, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位软件目录：{e}"))?;
     let dir = exe.parent().ok_or("无法定位软件目录")?;
     // A binary launched directly from this checkout must use the same library as start.bat.
@@ -504,7 +509,88 @@ async fn engine_command(cmd: String, payload: String) -> Result<tauri::ipc::Resp
         mpsc::RecvTimeoutError::Timeout => "分析引擎无响应(超时)",
         mpsc::RecvTimeoutError::Disconnected => "分析引擎已关闭",
     })?;
-    Ok(pack_response(&resp, &body))
+    Ok((resp, body))
+}
+
+// The caller can select an engine entry, never supply a shell target.
+#[tauri::command]
+async fn hub_locate(
+    app: tauri::AppHandle,
+    target: Value,
+    location_key: String,
+    mode: String,
+) -> Result<&'static str, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let (resp, _) = request_engine("hub.locations".into(), target.to_string())?;
+    let entry = resp["data"]["locations"].as_array().and_then(|rows| {
+        rows.iter().find(|r| {
+            r["locationKey"] == location_key
+                && matches!(r["status"].as_str(), Some("available" | "parent_only"))
+        })
+    });
+    let Some(entry) = entry else {
+        return Ok("unavailable");
+    };
+    let Some(raw) = entry["displayPath"].as_str() else {
+        return Ok("unavailable");
+    };
+    let file = std::path::Path::new(raw);
+    let Some(dir) = file.parent() else {
+        return Ok("unavailable");
+    };
+    if !dir.is_absolute() || !dir.is_dir() || dir.to_str() != entry["parent"].as_str() {
+        return Ok("unavailable");
+    }
+    if mode == "reveal" {
+        if entry["status"] != "available" || !file.is_file() {
+            return Ok("parentOnly");
+        }
+        return Ok(if app.opener().reveal_item_in_dir(file).is_ok() {
+            "revealed"
+        } else {
+            "parentOnly"
+        });
+    }
+    if mode != "folder" {
+        return Ok("unavailable");
+    }
+    #[cfg(windows)]
+    let opened = explore_directory(dir);
+    #[cfg(not(windows))]
+    let opened = app
+        .opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        .is_ok();
+    Ok(if opened { "opened" } else { "unavailable" })
+}
+
+#[cfg(windows)]
+fn explore_directory(dir: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            verb: *const u16,
+            file: *const u16,
+            args: *const u16,
+            cwd: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let verb: Vec<u16> = "explore\0".encode_utf16().collect();
+    // SAFETY: live NUL-terminated UTF-16 buffers, fixed directory verb, no arguments.
+    unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        ) > 32
+    }
 }
 
 // ------------------------------------------------------------------
@@ -529,6 +615,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             engine_command,
+            hub_locate,
             shutdown_engine,
             resume_engine,
             check_update_mirror

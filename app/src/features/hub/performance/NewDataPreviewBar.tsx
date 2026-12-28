@@ -1,11 +1,11 @@
-import * as Popover from "@radix-ui/react-popover";
+import { LocationMenu, locationContext } from "../LocalLocations";
+import { ReassignFiles } from "../ReassignFiles";
 import { useState, type ReactNode } from "react";
 import { ArrowLeft, Check, ChevronDown, ChevronRight, FolderInput, Sparkles } from "lucide-react";
 import { CapsuleButton, CapsuleIsland, CapsuleSegment } from "../../../components/CapsuleIsland";
 import { FloatingCapsuleDock } from "../../../components/FloatingCapsuleDock";
 import { Button } from "../../../components/controls";
 import { t } from "../../../i18n";
-import type { HubSample, HubScheme } from "../../../types/hub";
 import { isCexSummary, isCvSummary, isEisSummary, type OverviewRow } from "../../echem/overview/model";
 import type { SlimNewDataTab, SlimSampleInfo } from "./slimOverviewModel";
 
@@ -45,63 +45,6 @@ function formatNewDataResult(row: OverviewRow): string {
   return nt.pendingCheck;
 }
 
-function AssignSampleMenu({
-  schemes,
-  samples,
-  onAssign,
-}: {
-  schemes: readonly HubScheme[];
-  samples: readonly HubSample[];
-  onAssign: (sampleId: number) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [q, setQ] = useState("");
-  const needle = q.trim().toLocaleLowerCase();
-  const visible = samples.filter((s) => !needle || s.name.toLocaleLowerCase().includes(needle));
-  const schemeById = new Map(schemes.map((sc) => [sc.id, sc.name]));
-
-  return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
-      <Popover.Trigger asChild>
-        <button type="button" className="hub-action text-[11px] text-[var(--accent)]">
-          <FolderInput size={12} />
-          {nt.assignSample}
-        </button>
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Content align="end" sideOffset={4} className="hub-popup flex w-56 flex-col gap-1.5 p-2">
-          <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder={nt.searchSamplePlaceholder}
-            className="hub-input text-[11.5px]"
-          />
-          <div className="flex max-h-52 flex-col gap-0.5 overflow-y-auto">
-            {visible.length === 0 ? (
-              <span className="hub-muted p-1.5 text-[11px]">{nt.noMatchSample}</span>
-            ) : (
-              visible.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  className="hub-action w-full justify-between text-[11.5px]"
-                  onClick={() => {
-                    setOpen(false);
-                    onAssign(s.id);
-                  }}
-                >
-                  <span className="truncate">{s.name}</span>
-                  <span className="hub-muted truncate text-[11px]">{schemeById.get(s.schemeId) ?? ""}</span>
-                </button>
-              ))
-            )}
-          </div>
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
-  );
-}
-
 export interface NewDataPreviewBarProps {
   navigation?: ReactNode;
   tab: SlimNewDataTab;
@@ -112,14 +55,12 @@ export interface NewDataPreviewBarProps {
   activeRows: readonly OverviewRow[];
   excludedOrIgnoredRows: readonly OverviewRow[];
   sampleMap: ReadonlyMap<number, SlimSampleInfo>;
-  schemes: readonly HubScheme[];
-  samples: readonly HubSample[];
+  rootId: number;
   loading: boolean;
   pendingNewCount?: number;
   onBack: () => void;
   onGoInbox?: () => void;
   onViewCurve: (row: OverviewRow) => void;
-  onAssignRow: (row: OverviewRow, sampleId: number) => void;
   onMarkSeenRows: (rows: readonly OverviewRow[]) => void;
 }
 
@@ -133,14 +74,12 @@ export function NewDataPreviewBar({
   activeRows,
   excludedOrIgnoredRows,
   sampleMap,
-  schemes,
-  samples,
+  rootId,
   loading,
   pendingNewCount = 0,
   onBack,
   onGoInbox,
   onViewCurve,
-  onAssignRow,
   onMarkSeenRows,
 }: NewDataPreviewBarProps) {
   const onlyFolded = activeRows.length === 0 && excludedOrIgnoredRows.length > 0;
@@ -157,7 +96,7 @@ export function NewDataPreviewBar({
     const info = sampleMap.get(row.fileId);
     const isNew = row.changeKind === "new";
     return (
-      <tr key={row.fileId} className="border-b border-[var(--divider)] hover:bg-[var(--hover)]" data-newdata-row={row.fileId}>
+      <tr key={row.fileId} className="border-b border-[var(--divider)] hover:bg-[var(--hover)]" onContextMenu={locationContext} data-newdata-row={row.fileId}>
         <td className="w-[82px] px-3 py-2">
           <span
             className={
@@ -196,13 +135,8 @@ export function NewDataPreviewBar({
             <button type="button" className="hub-action text-[11px] text-[var(--accent)]" onClick={() => onViewCurve(row)}>
               {nt.viewCurve}
             </button>
-            {!info && (
-              <AssignSampleMenu
-                schemes={schemes}
-                samples={samples}
-                onAssign={(sampleId) => onAssignRow(row, sampleId)}
-              />
-            )}
+            <LocationMenu target={{ rootId, fileId: row.fileId, expectedDigest: row.digest }} fallback={row.path}/>
+            {!info && <ReassignFiles rootId={rootId} files={[row]} label={nt.assignSample}/>}
             <button type="button" className="hub-action ml-auto text-[11px]" onClick={() => onMarkSeenRows([row])}>
               <Check size={12} />
               {nt.markRead}

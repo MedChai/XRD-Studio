@@ -15,11 +15,9 @@ import { clearGlobalToastSuppression, suppressGlobalToast } from "../../../compo
 import { ecOverviewExport, ecReplicateExport } from "../../../services/engine";
 import { useSelectionStore, useUiStore } from "../../../stores";
 import { useHubStore } from "../../hub/store";
-import { openCexFiles, useCexSession } from "../cex/session";
-import { openChiFiles, useChiSession } from "../chi/session";
 import { ecOverviewFolders, scanInProgress, useEcFolderWatch } from "../folderWatch";
 import { t } from "../../../i18n";
-import { jumpToHubInbox } from "../open";
+import { jumpToHubInbox, openComparedFiles } from "../open";
 import { CycleEditor, MenuSection, OverviewMenu, RateSelect } from "./Controls";
 import { overviewItem17Copy as copy } from "./copy";
 import { BULK_EXCLUDE_QUICK_REASONS, ExclusionBinDialog } from "./ExclusionBinDialog";
@@ -1023,16 +1021,7 @@ export function ElectrochemOverviewPanel({ target, onOpenDetail }: {
     }
     setComparingBusy(true);
     try {
-      const paths = picked.map((row) => row.path);
-      if (tab === "cex") {
-        const openedIds = await openCexFiles(paths);
-        if (!openedIds.length) return;
-        useCexSession.getState().compare(openedIds);
-      } else {
-        const openedIds = await openChiFiles(paths);
-        if (!openedIds.length) return;
-        useChiSession.getState().compare(openedIds);
-      }
+      await openComparedFiles(picked);
     } finally {
       setComparingBusy(false);
     }

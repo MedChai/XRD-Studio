@@ -9,15 +9,16 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
+import { FloatingCapsuleDock } from "../../components/FloatingCapsuleDock";
 import { CapsuleButton, CapsuleIsland } from "../../components/CapsuleIsland";
 import { t as i18n } from "../../i18n";
 import { ecOverviewList } from "../../services/engine";
 import { useUiStore } from "../../stores";
 import type { HubEcLink, HubEcRole, HubSample, HubXrdLink } from "../../types/hub";
 import { useEcFolderWatchStore } from "../echem/folderWatch";
-import { jumpToEcFile, jumpToXrdDataset } from "../echem/open";
-import { ExclusionBinDialog } from "../echem/overview/ExclusionBinDialog";
-import { resolveCellHealth, type OverviewRow } from "../echem/overview/model";
+import { jumpToEcFile, jumpToXrdDataset, openComparedFiles } from "../echem/open";
+import { BULK_EXCLUDE_QUICK_REASONS, ExclusionBinDialog } from "../echem/overview/ExclusionBinDialog";
+import { DEFAULT_OVERVIEW_OPTIONS, resolveCellHealth, type OverviewRow } from "../echem/overview/model";
 import {
   buildCustomOverviewTarget,
   encodeScopeKey,
@@ -25,6 +26,7 @@ import {
 } from "../echem/overview/scopeTree";
 import { useOverviewStore } from "../echem/overview/store";
 import { ArchiveRecordCard, XrdArchiveCard } from "./ArchiveRecordCard";
+import { LocalLocations } from "./LocalLocations";
 import { effectiveEcRole, HUB_COPY, type HubEcGroup } from "./copy";
 import { useArchiveUndo } from "./inbox/archiveUndo";
 import {
@@ -87,13 +89,6 @@ function tabLabel(key: ArchiveTabKey): string {
   return HUB_COPY.ec.groups[key];
 }
 
-function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    return navigator.clipboard.writeText(text).then(() => true, () => false);
-  }
-  return Promise.resolve(false);
-}
-
 export function SampleDetailPane() {
   const sample = useHubStore((s) => s.samples.find((x) => x.id === s.selectedSampleId));
   const any = useHubStore((s) => s.samples.length > 0);
@@ -126,10 +121,9 @@ function Archive({ sample }: { sample: HubSample }) {
   const replicateMeta = useOverviewStore((s) => s.replicateMeta);
   const replicateMetaStatus = useOverviewStore((s) => s.replicateMetaStatus);
   const replicateMetaRootId = useOverviewStore((s) => s.replicateMetaRootId);
-  const overviewOptions = useOverviewStore((s) => s.options);
+  const overviewOptions = DEFAULT_OVERVIEW_OPTIONS;
   const overviewRows = useOverviewStore((s) => s.rows);
   const overviewTarget = useOverviewStore((s) => s.target);
-  const overviewSnapshotVersion = useOverviewStore((s) => s.snapshotVersion);
   const ensureSampleRowsLoaded = useOverviewStore((s) => s.ensureSampleRowsLoaded);
   const loadReplicateMeta = useOverviewStore((s) => s.loadReplicateMeta);
   const annotateCells = useOverviewStore((s) => s.annotateCells);
@@ -237,6 +231,7 @@ function Archive({ sample }: { sample: HubSample }) {
       expectedDigests,
       effectiveSeenRevision,
       controller.signal,
+      overviewOptions,
     )
       .then((rows) => {
         if (controller.signal.aborted) return;
@@ -254,14 +249,8 @@ function Archive({ sample }: { sample: HubSample }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveRootId, effectiveVersion, effectiveSeenRevision, targetFileIdsKey, overviewOptions, retryTick, ensureSampleRowsLoaded]);
 
-  const combinedRows = useMemo(() => {
-    const byId = new Map<number, OverviewRow>();
-    if (effectiveRootId != null && overviewTarget?.rootId === effectiveRootId && overviewSnapshotVersion === effectiveVersion) {
-      for (const r of overviewRows) byId.set(r.fileId, r);
-    }
-    for (const r of loadedRows) byId.set(r.fileId, r);
-    return [...byId.values()];
-  }, [effectiveRootId, overviewTarget?.rootId, overviewSnapshotVersion, effectiveVersion, overviewRows, loadedRows]);
+  // Archive metrics always use default options, even when the overview is aligned to C100.
+  const combinedRows = loadedRows;
 
   const rowByFileId = useMemo(
     () => new Map(combinedRows.map((r) => [r.fileId, r])),
@@ -325,17 +314,15 @@ function Archive({ sample }: { sample: HubSample }) {
 
   const sampleDigests = useMemo(() => {
     const set = new Set<string>();
-    for (const l of sampleEcLinks) {
-      if (l.digest) set.add(l.digest);
-      if (l.currentDigest) set.add(l.currentDigest);
+    for (const l of perf.excluded) {
+      if (l.currentDigest || l.digest) set.add(l.currentDigest || l.digest);
       if (l.currentFileId != null) {
         const res = effectiveMeta?.resolvedByFileId?.[l.currentFileId];
         if (res?.matchedDigest) set.add(res.matchedDigest);
-        for (const h of res?.historyDigests ?? []) set.add(h);
       }
     }
     return [...set];
-  }, [sampleEcLinks, effectiveMeta]);
+  }, [perf.excluded, effectiveMeta]);
 
   const sampleNameByFileId = useMemo(() => {
     const map = new Map<number, string>();
@@ -408,52 +395,38 @@ function Archive({ sample }: { sample: HubSample }) {
     }
   }, [fullRootTarget, loadReplicateMeta, overviewTarget, overviewRows, combinedRows]);
 
-  const [excludeUndo, setExcludeUndo] = useState<{ digest: string; fileName: string; relativePath: string } | null>(null);
-
-  const handleExclude = useCallback(async (link: HubEcLink) => {
-    if (effectiveRootId == null) {
-      showToast("error", p.needWatchFolder);
-      return;
-    }
-    const digest = link.currentDigest || link.digest;
-    const relativePath = link.currentRelPath || link.lastRelPath || "";
-    const res = await annotateCells(
-      [{
-        digest,
-        relativePath: relativePath || undefined,
-        fileName: link.lastFileName,
-        excluded: true,
-        excludeReason: "",
-      }],
-      effectiveRootId,
-    );
-    if (!res.ok) {
-      showToast("error", res.error || p.excludeFailed);
-      return;
-    }
-    setExcludeUndo({ digest, fileName: link.lastFileName, relativePath });
-    showToast("success", p.excludedToast(link.lastFileName));
-    if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
-    void refreshUnreadSummary();
-  }, [effectiveRootId, annotateCells, showToast, fullRootTarget, loadReplicateMeta, refreshUnreadSummary]);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [excludeUndo, setExcludeUndo] = useState<{
+    rootId: number; fileName: string; items: { digest: string; fileName: string; relativePath?: string }[];
+  } | null>(null);
+  const [excluding, setExcluding] = useState(false);
+  const handleExclude = useCallback(async (links: HubEcLink[], reason = "") => {
+    if (effectiveRootId == null) return showToast("error", p.needWatchFolder);
+    if (!links.length || excluding) return;
+    const unique = new Map(links.map(l => [l.currentDigest || l.digest, l]));
+    const items = [...unique].map(([digest, l]) => ({ digest, fileName: l.lastFileName,
+      relativePath: l.currentRelPath || l.lastRelPath || undefined }));
+    setExcluding(true);
+    try {
+      const res = await annotateCells(items.map(item => ({ ...item, excluded: true, excludeReason: reason })), effectiveRootId);
+      if (!res.ok) return showToast("error", res.error || p.excludeFailed);
+      const fileName = items.length === 1 ? items[0].fileName : i18n.hubActions.bulk(items.length);
+      setExcludeUndo({ items, fileName, rootId: effectiveRootId });
+      setSelected(new Set());
+      if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
+      void refreshUnreadSummary();
+    } finally { setExcluding(false); }
+  }, [excluding, effectiveRootId, annotateCells, showToast, fullRootTarget, loadReplicateMeta, refreshUnreadSummary]);
 
   const handleUndoExclude = useCallback(async () => {
     if (!excludeUndo || effectiveRootId == null) return;
     const target = excludeUndo;
-    setExcludeUndo(null);
-    const res = await annotateCells(
-      [{
-        digest: target.digest,
-        relativePath: target.relativePath || undefined,
-        fileName: target.fileName,
-        excluded: false,
-      }],
-      effectiveRootId,
-    );
+    const res = await annotateCells(target.items.map(item => ({ ...item, excluded: false })), target.rootId);
     if (!res.ok) {
       showToast("error", res.error || p.undoExcludeFailed);
       return;
     }
+    setExcludeUndo(null);
     showToast("success", p.restoredToast(target.fileName));
     if (fullRootTarget) void loadReplicateMeta(fullRootTarget);
     void refreshUnreadSummary();
@@ -633,6 +606,9 @@ function Archive({ sample }: { sample: HubSample }) {
       });
   }, [activeTab, groupedRecords, changeFilter, linkChange, rowByFileId, repInfo.manualRepFileIds, repInfo.validCyclingFileIds, metaReady, rowsFailed]);
 
+  useEffect(() => { setSelected(new Set()); }, [sample.id, activeTab, changeFilter, effectiveRootId]);
+  const selectedLinks = activeTab === "cycling" ? activeEcCards.map(c => c.link).filter(l =>
+    l.online && l.currentPath && !l.excluded && selected.has(l.currentDigest || l.digest)) : [];
   const activeDeadCount = useMemo(
     () => activeEcCards.filter((c) => c.isDead).length,
     [activeEcCards],
@@ -711,13 +687,6 @@ function Archive({ sample }: { sample: HubSample }) {
     void updateEcLink({ digest: link.digest, role });
   }, [updateEcLink]);
 
-  const handleCopyEcPath = useCallback((link: HubEcLink) => {
-    const text = link.currentPath || link.currentRelPath || link.lastRelPath || link.lastFileName;
-    void copyTextToClipboard(text).then((ok) => {
-      showToast(ok ? "success" : "error", ok ? p.copiedPath : p.copyFailed);
-    });
-  }, [showToast]);
-
   const handleToggleXrdPin = useCallback((link: HubXrdLink) => {
     void updateXrdLink({ id: link.id, isPrimary: !link.isPrimary });
   }, [updateXrdLink]);
@@ -749,6 +718,7 @@ function Archive({ sample }: { sample: HubSample }) {
               {scheme.name}
             </span>
           )}
+          <LocalLocations compact target={{ sampleId: sample.id }} />
           <Popover.Root open={infoOpen} onOpenChange={setInfoOpen}>
             <Popover.Trigger asChild>
               <button
@@ -807,7 +777,7 @@ function Archive({ sample }: { sample: HubSample }) {
             <Pencil size={12} />
             <span>{p.sampleEditShort}</span>
           </CapsuleButton>
-          <CapsuleButton onClick={() => openInbox("ec")} title={HUB_COPY.ec.goAssign}>
+          <CapsuleButton onClick={() => openInbox("ec", "pending", { targetSampleId: sample.id })} title={HUB_COPY.ec.goAssign}>
             <FolderInput size={12} />
             <span>{p.goInboxShort}</span>
           </CapsuleButton>
@@ -912,7 +882,7 @@ function Archive({ sample }: { sample: HubSample }) {
             <button
               type="button"
               className="hub-action h-[22px] px-1.5 text-[11px] text-[var(--accent)]"
-              onClick={() => openInbox("xrd")}
+              onClick={() => openInbox("xrd", "pending", { targetSampleId: sample.id })}
             >
               <Plus size={12} />
               {p.linkXrdShort}
@@ -983,7 +953,7 @@ function Archive({ sample }: { sample: HubSample }) {
             <button
               type="button"
               className="hub-action mt-2 text-[12px] text-[var(--accent)]"
-              onClick={() => openInbox("xrd")}
+              onClick={() => openInbox("xrd", "pending", { targetSampleId: sample.id })}
             >
               <Plus size={13} />
               {HUB_COPY.xrd.goAssign}
@@ -1015,10 +985,17 @@ function Archive({ sample }: { sample: HubSample }) {
                 onOpenCurve={handleOpenEcLink}
                 onTogglePin={handleToggleEcPin}
                 onToggleRep={(l) => void handleToggleRep(l)}
-                onExclude={(l) => void handleExclude(l)}
+                onExclude={(l) => void handleExclude([l])}
+                selected={selected.has(item.link.currentDigest || item.link.digest)}
+                selecting={selectedLinks.length > 0}
+                onSelect={activeTab === "cycling" && item.link.online && !!item.link.currentPath ? () => setSelected(prev => {
+                  const next = new Set(prev);
+                  const digest = item.link.currentDigest || item.link.digest;
+                  if (!next.delete(digest)) next.add(digest);
+                  return next;
+                }) : undefined}
                 onUnlink={(l) => void unlink(l)}
                 onMoveRole={handleMoveEcRole}
-                onCopyPath={handleCopyEcPath}
                 onRetry={handleRetryRows}
               />
             ))}
@@ -1046,7 +1023,7 @@ function Archive({ sample }: { sample: HubSample }) {
             <button
               type="button"
               className="hub-action mt-2 text-[12px] text-[var(--accent)]"
-              onClick={() => openInbox("ec")}
+              onClick={() => openInbox("ec", "pending", { targetSampleId: sample.id })}
             >
               <FolderInput size={13} />
               {HUB_COPY.ec.goAssign}
@@ -1089,7 +1066,6 @@ function Archive({ sample }: { sample: HubSample }) {
                   onTogglePin={handleToggleEcPin}
                   onUnlink={(l) => void unlink(l)}
                   onMoveRole={handleMoveEcRole}
-                  onCopyPath={handleCopyEcPath}
                 />
               );
             })}
@@ -1099,6 +1075,23 @@ function Archive({ sample }: { sample: HubSample }) {
 
       <SampleEditorDialog open={edit} editing={sample} defaultSchemeId={sample.schemeId} onOpenChange={setEdit} />
 
+      {selectedLinks.length > 0 && <FloatingCapsuleDock position="bottom" align="center" offsetPx={12}>
+        <CapsuleIsland size="md" tone="dark" className="hub-island" data-archive-selection-dock="true">
+          <span className="px-2 tabular-nums">{i18n.slimOverview.selectedCount(selectedLinks.length)}</span>
+          <CapsuleButton tone="dark" disabled={excluding} onClick={() => void openComparedFiles(selectedLinks.map(l => ({
+            path: l.currentPath!, kind: l.kind, digest: l.currentDigest || l.digest,
+          })), origin)}>{selectedLinks.length > 1 ? i18n.slimOverview.compareCurves : p.curveShort}</CapsuleButton>
+          <Popover.Root>
+            <Popover.Trigger asChild><CapsuleButton tone="dark" disabled={excluding}>{i18n.slimOverview.moveToTrash}</CapsuleButton></Popover.Trigger>
+            <Popover.Portal><Popover.Content side="top" sideOffset={8} className="hub-popup flex max-w-xs flex-wrap gap-1">
+              <strong className="w-full">{i18n.slimOverview.chooseExcludeReason}</strong>
+              {BULK_EXCLUDE_QUICK_REASONS.map(reason => <Popover.Close key={reason} className="hub-chip"
+                onClick={() => void handleExclude(selectedLinks, reason)}>{reason}</Popover.Close>)}
+            </Popover.Content></Popover.Portal>
+          </Popover.Root>
+          <CapsuleButton tone="dark" onClick={() => setSelected(new Set())}>{HUB_COPY.sample.cancel}</CapsuleButton>
+        </CapsuleIsland>
+      </FloatingCapsuleDock>}
       <ExclusionBinDialog
         open={binOpen}
         onOpenChange={setBinOpen}

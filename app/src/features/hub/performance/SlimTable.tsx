@@ -9,15 +9,16 @@ import {
   RotateCcw,
   Star,
 } from "lucide-react";
+import { locationContext, LocationMenu } from "../LocalLocations";
 import { t } from "../../../i18n";
 import {
-  isCexSummary,
   isCvSummary,
   isEisSummary,
   type OverviewRow,
 } from "../../echem/overview/model";
 import { formatMeanSd } from "../../echem/overview/replicates";
 import {
+  cycleAtTarget, slimSummary,
   extractRowConditionKey,
   readRateStageSq,
   SLIM_TEST_LABELS,
@@ -112,6 +113,7 @@ function CutoffPopover({
 }
 
 export interface SlimTableProps {
+  rootId: number;
   mode: SlimViewMode;
   onModeChange: (mode: SlimViewMode) => void;
   modeReason?: string;
@@ -145,13 +147,13 @@ export interface SlimTableProps {
 
   onOpenCurve: (row: OverviewRow) => void;
   onSetRep: (groupKey: string, repDigest: string | null, fileName?: string) => void;
-  onOpenSampleBin: (sampleName: string, digests: string[]) => void;
+  onOpenSampleBin: (sampleName: string, digests: string[], ids: number[]) => void;
   onJumpSampleArchive?: (sampleId: number) => void;
 }
 
 export function SlimTable(props: SlimTableProps) {
   const {
-    mode,
+    rootId, mode,
     onModeChange,
     modeReason,
     testFilter,
@@ -283,7 +285,7 @@ export function SlimTable(props: SlimTableProps) {
                 </th>
                 {renderTh("name", tt.colSampleFile)}
                 <th className="px-2.5 py-2 font-medium whitespace-nowrap">{tt.colRateVoltage}</th>
-                {renderTh("endCycle", tt.colValidCycles, undefined, "right")}
+                {renderTh("endCycle", cutoffCycle ? t.hubActions.cycle(cutoffCycle) : tt.colValidCycles, undefined, "right")}
                 {renderTh("firstSqDischarge", tt.colFirstDis, undefined, "right")}
                 {renderTh("ice", tt.colIce, undefined, "right")}
                 {renderTh("retention", tt.colRetention, <CutoffPopover cutoffCycle={cutoffCycle} onCutoffChange={onCutoffChange} />, "right")}
@@ -359,7 +361,7 @@ export function SlimTable(props: SlimTableProps) {
                 <Fragment key={b.bucketId}>
                   <tr
                     className={`border-b border-[var(--divider)] hover:bg-[var(--hover)] ${isFocused ? "bg-[var(--selected)]" : ""}`}
-                    data-slim-bucket-id={b.bucketId}
+                    onContextMenu={locationContext} data-slim-bucket-id={b.bucketId}
                   >
                     <td className="px-2 py-2">
                       <button type="button" aria-expanded={isOpen} className="hub-action h-5 w-5 p-0" onClick={() => toggleBucket(b.bucketId)}>
@@ -375,13 +377,14 @@ export function SlimTable(props: SlimTableProps) {
                         >
                           {b.groupName}
                         </button>
+                        {b.hubSampleId != null && <LocationMenu target={{ sampleId: b.hubSampleId, rootId }}/> }
                         {b.isRefSample && <span className="hub-inline-chip">{b.refLabel || "对照"}</span>}
                         {item.excludedCount > 0 && (
                           <button
                             type="button"
                             className="hub-inline-chip text-[var(--danger)] hover:opacity-80"
-                            title={tt.excludedChipTitle}
-                            onClick={() => onOpenSampleBin(b.groupName, b.excludedDigests)}
+                            title={t.hubActions.sampleExcluded}
+                            onClick={() => onOpenSampleBin(b.groupName, b.excludedDigests, b.excludedFileIds)}
                           >
                             {tt.excludedChip(item.excludedCount)}
                           </button>
@@ -410,27 +413,28 @@ export function SlimTable(props: SlimTableProps) {
                   </tr>
 
                   {isOpen && b.members.map((m) => {
-                    const s = isCexSummary(m.row) ? m.row.summary : null;
+                    const s = cycleAtTarget(m.row, cutoffCycle);
                     const checked = selectedIds.has(m.row.fileId);
                     const isManual = b.manualRepDigest === m.digest || b.manualRepDigest === m.matchedDigest;
                     return (
                       <tr
                         key={`${b.bucketId}:${m.row.fileId}`}
                         className="border-b border-[var(--divider)] bg-[var(--bg-app)]/55 text-[11.5px] hover:bg-[var(--hover)]"
-                        data-slim-file-id={m.row.fileId}
-                        onDoubleClick={() => onOpenCurve(m.row)}
+                        onContextMenu={locationContext} data-slim-file-id={m.row.fileId}
+                        onDoubleClick={e => { if (!(e.target as Element).closest("button,input")) onOpenCurve(m.row); }}
                       >
                         <td className="px-2 py-1.5 text-center">
                           <input
                             className="hub-checkbox"
                             type="checkbox"
-                            checked={checked}
+                            disabled={m.status !== "valid"} checked={checked}
                             aria-label={`选择 ${m.row.fileName}`}
                             onChange={() => onToggleSelectId(m.row.fileId)}
                           />
                         </td>
                         <td className="px-2.5 py-1.5 pl-6">
                           <div className="flex items-center gap-1.5">
+                            <LocationMenu target={{ rootId, fileId: m.row.fileId, expectedDigest: m.row.digest }} fallback={m.row.path}/>
                             <button type="button" className="truncate hover:text-[var(--accent)]" onClick={() => onOpenCurve(m.row)}>
                               {m.row.fileName}
                             </button>
@@ -455,7 +459,7 @@ export function SlimTable(props: SlimTableProps) {
                           )}
                         </td>
                         <td className="px-2.5 py-1.5 text-right tabular-nums hub-muted">
-                          {s?.endCycle != null ? tt.cycleAt(s.endCycle) : "—"}
+                          {s?.endCycle != null ? tt.cycleAt(s.endCycle) : s?.cutoffNote || "—"}
                         </td>
                         <td className="px-2.5 py-1.5 text-right tabular-nums">{s?.massMg ? fmt(s.firstSqDischarge) : tt.missingMass}</td>
                         <td className="px-2.5 py-1.5 text-right tabular-nums">{fmt(s?.ice)}</td>
@@ -472,7 +476,7 @@ export function SlimTable(props: SlimTableProps) {
               const info = sampleMap.get(row.fileId);
               const checked = selectedIds.has(row.fileId);
               const isFocused = focusFileId === row.fileId;
-              const sCex = isCexSummary(row) ? row.summary : null;
+              const sCex = cycleAtTarget(row, cutoffCycle);
               const sCv = isCvSummary(row) ? row.summary : null;
               const sEis = isEisSummary(row) ? row.summary : null;
               const hasMass = Boolean(sCex && sCex.massMg && sCex.massMg > 0);
@@ -480,9 +484,9 @@ export function SlimTable(props: SlimTableProps) {
               return (
                 <tr
                   key={row.fileId}
-                  data-slim-file-id={row.fileId}
+                  onContextMenu={locationContext} data-slim-file-id={row.fileId}
                   className={`border-b border-[var(--divider)] hover:bg-[var(--hover)] ${isFocused ? "bg-[var(--selected)]" : ""}`}
-                  onDoubleClick={() => onOpenCurve(row)}
+                  onDoubleClick={e => { if (!(e.target as Element).closest("button,input")) onOpenCurve(row); }}
                 >
                   <td className="px-2 py-2">
                     <input
@@ -494,6 +498,7 @@ export function SlimTable(props: SlimTableProps) {
                     />
                   </td>
                   <td className="min-w-[180px] max-w-[300px] px-2.5 py-2">
+                    <span className="float-right"><LocationMenu target={{ rootId, fileId: row.fileId, expectedDigest: row.digest }} fallback={row.path}/></span>
                     <button
                       type="button"
                       className="block max-w-full truncate text-left font-medium hover:text-[var(--accent)]"
@@ -511,7 +516,7 @@ export function SlimTable(props: SlimTableProps) {
                     <>
                       <td className="px-2.5 py-2 text-[11.5px] whitespace-nowrap">{condLabel}</td>
                       <td className="px-2.5 py-2 text-right tabular-nums whitespace-nowrap">
-                        {sCex?.endCycle != null ? tt.cycleAt(sCex.endCycle) : "—"}
+                        {sCex?.endCycle != null ? tt.cycleAt(sCex.endCycle) : sCex?.cutoffNote || "—"}
                       </td>
                       <td className="px-2.5 py-2 text-right tabular-nums whitespace-nowrap">
                         {hasMass ? fmt(sCex?.firstSqDischarge) : tt.missingMass}
@@ -558,17 +563,7 @@ export function SlimTable(props: SlimTableProps) {
                       </td>
                       <td className="px-2.5 py-2 whitespace-nowrap text-[11.5px] hub-muted">{condLabel}</td>
                       <td className="px-2.5 py-2 text-[11.5px] tabular-nums">
-                        {sCex?.programType === "gitt"
-                          ? (sCex.gittFirstPulseCycle != null ? tt.gittFirstPulse(sCex.gittFirstPulseCycle) : tt.pendingCheck)
-                          : sCex?.programType === "standalone_activation" || sCex?.programType === "special_activation"
-                            ? tt.activationCycles(sCex.activationCount)
-                            : sCex?.endCycle != null
-                              ? tt.cycleAt(sCex.endCycle)
-                              : sCv
-                                ? tt.segmentsCount(sCv.measuredSegments)
-                                : sEis
-                                  ? `${sEis.freqMinHz}–${sEis.freqMaxHz} Hz`
-                                  : "—"}
+                        {slimSummary(row, cutoffCycle)}
                       </td>
                       <td className="px-2.5 py-2 text-[11px]">
                         {row.state === "error" ? (

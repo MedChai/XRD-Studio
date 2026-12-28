@@ -3,7 +3,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   Check,
   Download,
-  FolderInput,
   GitCompare,
   MoreHorizontal,
   RotateCcw,
@@ -14,14 +13,13 @@ import { CapsuleButton, CapsuleIsland } from "../../../components/CapsuleIsland"
 import { Button } from "../../../components/controls";
 import { FloatingCapsuleDock } from "../../../components/FloatingCapsuleDock";
 import { t } from "../../../i18n";
-import { ecOverviewExport, ecOverviewList } from "../../../services/engine";
-import { hubEcLink } from "../../../services/hubApi";
+import { ecOverviewExport, ecOverviewList, isTauri, revealPath } from "../../../services/engine";
+import { ReassignFiles } from "../ReassignFiles";
 import { useSelectionStore, useUiStore } from "../../../stores";
-import type { HubEcRole } from "../../../types/hub";
 import { useEcFolderWatchStore } from "../../echem/folderWatch";
-import { openEcFiles } from "../../echem/open";
+import { openEcFiles, openComparedFiles } from "../../echem/open";
 import { BULK_EXCLUDE_QUICK_REASONS, ExclusionBinDialog } from "../../echem/overview/ExclusionBinDialog";
-import { validateBatchSize, type HubSchemeFilter, type OverviewRow } from "../../echem/overview/model";
+import { DEFAULT_OVERVIEW_OPTIONS, validateBatchSize, type HubSchemeFilter, type OverviewRow } from "../../echem/overview/model";
 import { isRowExcluded, type ReplicateMetricKey } from "../../echem/overview/replicates";
 import {
   buildCustomOverviewTarget,
@@ -72,7 +70,7 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
   const clearInboxScope = useHubStore((s) => s.clearInboxScope);
   const refreshUnreadSummary = useHubStore((s) => s.refreshUnreadSummary);
   const markFilesSeen = useHubStore((s) => s.markFilesSeen);
-  const syncAfterMutation = useHubStore((s) => s.syncAfterMutation);
+  const recomputing = useOverviewStore(s => s.batchPhase === "recomputing");
   const openSample = useHubStore((s) => s.openSample);
   const setViewTab = useHubStore((s) => s.setViewTab);
 
@@ -140,12 +138,14 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
   // 剔除站与撤销提示
   const [binOpen, setBinOpen] = useState(false);
   const [binFilterDigests, setBinFilterDigests] = useState<string[] | undefined>(undefined);
+  const [binFileIds, setBinFileIds] = useState<number[]>();
   const [binFilterLabel, setBinFilterLabel] = useState("");
   const [excludePopoverOpen, setExcludePopoverOpen] = useState(false);
   const [excludeCustomReason, setExcludeCustomReason] = useState("");
   const [undoExclude, setUndoExclude] = useState<{ items: { digest: string; relativePath?: string; fileName?: string }[]; count: number } | null>(null);
+  useEffect(() => { setSelectedIds(new Set()); setUndoExclude(null); }, [effectiveRootId]);
   const [assignOpen, setAssignOpen] = useState(false);
-  const [assignSearch, setAssignSearch] = useState("");
+  const [exportPath, setExportPath] = useState("");
 
   // 自动加载当前共享文件夹范围数据（仅在范围变化时触发，不丢弃筛选或切走用户）
   const lastScopeKeyRef = useRef("");
@@ -194,7 +194,10 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
       setSortKey(snap.sortKey);
       setSortDir(snap.sortDir);
       setSelectedIds(new Set(snap.selectedIds));
-      setOptions({ cutoffCycle: snap.cutoffCycle });
+      if (snap.cutoffCycle !== useOverviewStore.getState().options.cutoffCycle) {
+        setOptions({ cutoffCycle: snap.cutoffCycle });
+        void useOverviewStore.getState().recompute();
+      }
       setFocusFileId(snap.focusFileId);
       if (snap.returnTab && snap.returnTab !== "overview") {
         setViewTab(snap.returnTab);
@@ -303,7 +306,7 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
           ver,
           ids,
           expected,
-          unreadSummary?.seenRevision ?? 0,
+          unreadSummary?.seenRevision ?? 0, undefined, DEFAULT_OVERVIEW_OPTIONS,
         );
         const byId = new Map(loaded.map((r) => [r.fileId, r]));
         setNewDataRows((prev) => prev.map((r) => {
@@ -390,8 +393,8 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
     [bucketRes.buckets, sortKey, sortDir],
   );
   const sortedRows = useMemo(
-    () => sortSlimCellRows(filtered.activeRows, sortKey, sortDir, rateStageKey, sampleMap),
-    [filtered.activeRows, sortKey, sortDir, rateStageKey, sampleMap],
+    () => sortSlimCellRows(filtered.activeRows, sortKey, sortDir, rateStageKey, sampleMap, options.cutoffCycle),
+    [filtered.activeRows, sortKey, sortDir, rateStageKey, sampleMap, options.cutoffCycle],
   );
 
   const newDataParts = useMemo(
@@ -456,13 +459,25 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
     void openEcFiles([row.path]);
   }, [newDataActive, showToast]);
 
-  const selectedRows = useMemo(
-    () => sortedRows.filter((r) => selectedIds.has(r.fileId)),
-    [sortedRows, selectedIds],
-  );
+  const selectedRows = useMemo(() => {
+    const members = viewMode === "sample" && testFilter === "cycling"
+      ? new Set(sortedBuckets.flatMap(b => b.bucket.members.filter(m => m.status === "valid").map(m => m.row.fileId))) : null;
+    return sortedRows.filter(r => selectedIds.has(r.fileId) && (!members || members.has(r.fileId)) && !r.stale && !!r.digest);
+  }, [sortedRows, sortedBuckets, selectedIds, viewMode, testFilter]);
+  const visibleIds = useMemo(() => new Set(selectedRows.map(r => r.fileId)), [selectedRows]);
+  useEffect(() => {
+    if (loadingList || loadingBatch || newDataActive || visibleIds.size === selectedIds.size) return;
+    showToast("success", t.hubActions.removed(selectedIds.size - visibleIds.size));
+    setSelectedIds(visibleIds);
+  }, [loadingList, loadingBatch, newDataActive, visibleIds, selectedIds, showToast]);
+  const selectedBuckets = useMemo(() => !selectedRows.length ? [] : sortSlimBuckets(buildSlimCyclingBuckets({
+    rows: selectedRows, meta: replicateMeta, hub: hubContext, options,
+  }).buckets, sortKey, sortDir), [selectedRows, replicateMeta, hubContext, options, sortKey, sortDir]);
+  const exportDisabled = loadingList || loadingBatch || overviewRows.some(r => r.stale || r.state === "pending" || r.state === "loading");
 
   const handleCompareSelected = useCallback(() => {
     const valid = selectedRows.filter((r) => r.state === "ok" && Boolean(r.path) && !isRowExcluded(r, replicateMeta));
+    if (valid.length !== selectedRows.length) showToast("error", t.hubActions.partial(selectedRows.length - valid.length));
     const kinds = new Set(valid.map((r) => r.kind));
     if (kinds.size > 1) {
       showToast("error", "选同一种测试再对比（请勿混选蓝电、CV 与 EIS）");
@@ -479,14 +494,13 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
       focusFileId: valid[0]?.fileId ?? null,
       label: "返回性能总览",
     });
-    void openEcFiles(valid.map((r) => r.path));
+    void openComparedFiles(valid);
   }, [selectedRows, replicateMeta, showToast]);
 
   const handleExport = useCallback(async (onlySelected: boolean) => {
     const rowsToExport = onlySelected ? selectedRows : sortedRows;
-    const bucketsToExport = onlySelected
-      ? sortedBuckets.filter((b) => b.bucket.members.some((m) => selectedIds.has(m.row.fileId)))
-      : sortedBuckets;
+    if (exportDisabled) return;
+    const bucketsToExport = onlySelected ? selectedBuckets : sortedBuckets;
     const payload = buildSlimExportPayload({
       mode: viewMode,
       testFilter,
@@ -497,14 +511,20 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
       rateStageKey,
       cutoffCycle: options.cutoffCycle ?? null,
     });
-    const res = await ecOverviewExport({
-      format: "xlsx",
-      columns: payload.columns,
-      rows: payload.rows,
-    });
-    if (!res.ok) showToast("error", res.error || "导出失败");
-    else showToast("success", `已导出 ${payload.rows.length} 行（已移出全部剔除记录）`);
-  }, [selectedRows, sortedRows, sortedBuckets, selectedIds, viewMode, testFilter, replicateMeta, sampleMap, rateStageKey, options.cutoffCycle, showToast]);
+    if (!payload.rows.length) return showToast("error", t.hubActions.noRows);
+    try {
+      let path: string | undefined;
+      if (isTauri) {
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const chosen = await save({ defaultPath: t.hubActions.exportName, filters: [{ name: "XLSX", extensions: ["xlsx"] }] });
+        if (!chosen) return;
+        path = chosen;
+      }
+      const res = await ecOverviewExport({ format: "xlsx", path, overwrite: Boolean(path), ...payload });
+      if (!res.ok) return showToast("error", res.error || t.hubActions.failure);
+      setExportPath(res.data.path);
+    } catch { showToast("error", t.hubActions.failure); }
+  }, [exportDisabled, selectedRows, sortedRows, sortedBuckets, selectedBuckets, viewMode, testFilter, replicateMeta, sampleMap, rateStageKey, options.cutoffCycle, showToast]);
 
   const handleBulkExclude = useCallback(async (reason: string) => {
     if (effectiveRootId == null || selectedRows.length === 0) return;
@@ -538,30 +558,6 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
     if (res.ok) showToast("success", `已恢复 ${payload.count} 份文件`);
     else showToast("error", res.error || "撤销失败");
   }, [undoExclude, effectiveRootId, annotateCells, showToast]);
-
-  const handleAssignRowToSample = useCallback(async (row: OverviewRow, sampleId: number) => {
-    const role: HubEcRole = row.kind === "CV" ? "cv" : row.kind === "EIS" ? "eis" : "auto";
-    const res = await hubEcLink({
-      rootId: effectiveRootId,
-      sampleId,
-      items: [{
-        digest: row.digest,
-        kind: row.kind,
-        role,
-        relativePath: row.relativePath,
-        fileName: row.fileName,
-        size: row.size,
-        mtimeNs: row.mtimeNs,
-      }],
-    });
-    if (!res.ok) {
-      showToast("error", res.error || "归入样品失败");
-      return;
-    }
-    const name = samples.find((s) => s.id === sampleId)?.name ?? "";
-    showToast("success", `已归入「${name}」`);
-    await syncAfterMutation();
-  }, [effectiveRootId, samples, showToast, syncAfterMutation]);
 
   const handleMarkSeenRows = useCallback(async (rows: readonly OverviewRow[]) => {
     const items = rows.map((r) => ({ fileId: r.fileId, digest: r.digest }));
@@ -641,6 +637,7 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
           excludedTotal={excludedTotal}
           onOpenBin={() => {
             setBinFilterDigests(undefined);
+            setBinFileIds(undefined);
             setBinFilterLabel("");
             setBinOpen(true);
           }}
@@ -648,6 +645,7 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
           batchDone={batchDone}
           batchTotal={batchTotal}
           onCancelLoading={cancelLoading}
+          exportDisabled={exportDisabled}
           onExportCurrent={() => void handleExport(false)}
           onRefresh={handleRefresh}
         />
@@ -664,8 +662,7 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
           activeRows={newDataParts.active}
           excludedOrIgnoredRows={newDataParts.excludedOrIgnored}
           sampleMap={sampleMap}
-          schemes={schemes}
-          samples={samples}
+          rootId={effectiveRootId!}
           loading={newDataLoading}
           pendingNewCount={unreadSummary?.pendingNewCount ?? 0}
           onBack={exitNewDataPreview}
@@ -673,7 +670,6 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
             useHubStore.getState().openInbox("ec", "pending", { onlyNew: true });
           }}
           onViewCurve={handleOpenCurve}
-          onAssignRow={(row, sampleId) => void handleAssignRowToSample(row, sampleId)}
           onMarkSeenRows={(rows) => void handleMarkSeenRows(rows)}
         />
       ) : (
@@ -689,7 +685,9 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
             </div>
           )}
 
+          {recomputing && <span role="status" className="hub-muted px-3">{t.hubActions.recomputing}</span>}
           <SlimTable
+            rootId={effectiveRootId!}
             mode={viewMode}
             onModeChange={(next) => { setModeManuallyPicked(true); setViewMode(next); }}
             modeReason={!modeManuallyPicked ? defaultModeInfo.reason : undefined}
@@ -703,11 +701,14 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
             sortKey={sortKey}
             sortDir={sortDir}
             onSort={handleSort}
-            selectedIds={selectedIds}
+            selectedIds={visibleIds}
             onToggleSelectId={handleToggleSelectId}
             onToggleSelectAll={handleToggleSelectAll}
             cutoffCycle={options.cutoffCycle ?? null}
-            onCutoffChange={(c) => setOptions({ cutoffCycle: c })}
+            onCutoffChange={c => {
+              setOptions({ cutoffCycle: c });
+              void useOverviewStore.getState().recompute();
+            }}
             rateStageOptions={rateStageOptions}
             rateStageKey={rateStageKey}
             onRateStageChange={setRateStageKey}
@@ -716,7 +717,8 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
             scrollContainerRef={tableScrollRef}
             onOpenCurve={handleOpenCurve}
             onSetRep={(groupKey, repDigest, fileName) => void handleSetRep(groupKey, repDigest, fileName)}
-            onOpenSampleBin={(sampleName, digests) => {
+            onOpenSampleBin={(sampleName, digests, ids) => {
+              setBinFileIds(ids);
               setBinFilterLabel(sampleName);
               setBinFilterDigests(digests);
               setBinOpen(true);
@@ -730,13 +732,13 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
               testFilter={testFilter}
               metric={chartMetric}
               onMetricChange={setChartMetric}
-              buckets={sortedBuckets}
+              buckets={visibleIds.size ? selectedBuckets : sortedBuckets}
               rows={sortedRows}
               sampleMap={sampleMap}
-              selectedIds={selectedIds}
+              selectedIds={visibleIds}
               rateStageKey={rateStageKey}
               cutoffCycle={options.cutoffCycle ?? null}
-              bottomInset={selectedIds.size > 0}
+              bottomInset={visibleIds.size > 0}
               onLocateFile={(fileId) => setFocusFileId(fileId)}
               onLocateSample={(bucketId) => setFocusedBucketId(bucketId)}
             />
@@ -745,15 +747,15 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
       )}
 
       {/* 底部浮空操作岛：仅在有勾选时弹出（与收件箱一致走 dark tone） */}
-      {!newDataActive && selectedIds.size > 0 && (
+      {!newDataActive && visibleIds.size > 0 && (
         <FloatingCapsuleDock position="bottom" align="center" offsetPx={12}>
           <CapsuleIsland size="md" tone="dark" className="hub-island" data-slim-selection-dock="true">
-            <span className="px-2 text-[12px] font-medium tabular-nums">{st.selectedCount(selectedIds.size)}</span>
+            <span className="px-2 text-[12px] font-medium tabular-nums">{st.selectedCount(visibleIds.size)}</span>
             <CapsuleButton tone="dark" onClick={handleCompareSelected}>
               <GitCompare size={13} />
               {st.compareCurves}
             </CapsuleButton>
-            <CapsuleButton tone="dark" onClick={() => void handleExport(true)}>
+            <CapsuleButton tone="dark" disabled={exportDisabled} onClick={() => void handleExport(true)}>
               <Download size={13} />
               {st.exportSelected}
             </CapsuleButton>
@@ -808,37 +810,7 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
                     <Check size={12} />
                     {t.slimOverview.newData.markRead}
                   </button>
-                  <div className="border-t border-[var(--divider)] pt-1.5">
-                    <div className="hub-muted mb-1 flex items-center gap-1 text-[11px]">
-                      <FolderInput size={11} />
-                      {t.slimOverview.newData.assignSample}
-                    </div>
-                    <input
-                      value={assignSearch}
-                      onChange={(e) => setAssignSearch(e.target.value)}
-                      placeholder={t.slimOverview.newData.searchSamplePlaceholder}
-                      className="hub-input mb-1 w-full text-[11px]"
-                    />
-                    <div className="max-h-36 overflow-y-auto flex flex-col gap-0.5">
-                      {samples
-                        .filter((s) => !assignSearch.trim() || s.name.toLocaleLowerCase().includes(assignSearch.trim().toLocaleLowerCase()))
-                        .map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            className="hub-action w-full justify-start text-[11px]"
-                            onClick={async () => {
-                              setAssignOpen(false);
-                              for (const r of selectedRows) {
-                                await handleAssignRowToSample(r, s.id);
-                              }
-                            }}
-                          >
-                            {s.name}
-                          </button>
-                        ))}
-                    </div>
-                  </div>
+                  <ReassignFiles files={selectedRows} rootId={effectiveRootId} onDone={() => { setAssignOpen(false); setSelectedIds(new Set()); }}/>
                 </Popover.Content>
               </Popover.Portal>
             </Popover.Root>
@@ -848,9 +820,18 @@ export function SlimOverviewPage({ navigation }: { navigation: ReactNode }) {
         </FloatingCapsuleDock>
       )}
 
+      {exportPath && <div role="status" className="hub-popup hub-line absolute bottom-20 left-1/2 max-w-lg -translate-x-1/2">
+        <span className="select-text break-all">{isTauri ? t.hubActions.saved : t.hubActions.preview} {exportPath}</span>
+        {isTauri && <button className="hub-action shrink-0" onClick={async () => {
+          const result = await revealPath(exportPath);
+          if (!result.ok) showToast("error", result.error);
+        }}>{t.hubActions.showFile}</button>}
+        <button className="hub-action" aria-label={t.locations.close} onClick={() => setExportPath("")}><X size={12}/></button>
+      </div>}
       <ExclusionBinDialog
         open={binOpen}
         onOpenChange={setBinOpen}
+        filterFileIds={binFileIds}
         filterDigests={binFilterDigests}
         filterLabel={binFilterLabel}
         rows={overviewRows}

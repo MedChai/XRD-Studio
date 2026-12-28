@@ -374,6 +374,14 @@ Inspector 参数预设区、峰表双击左界/右界。
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
   v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
   `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **0.8.0 总样品库本地定位与体验修复、电化学科研作图与出版导出升级（`SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1` 不变）**：
+  - **总样品库定位本地文件夹 + 6 项核心体验修复**：`app/src-tauri/src/lib.rs` 新增安全本地目录打开，后端 `engine/xrd_engine/electrochem/hub_locations.py` 提供 `hub.locations` 路径校验与候选目录汇总；前端 `LocalLocations.tsx` / `locationGroups.ts` 接入档案悬浮头、方案侧栏、档案记录卡（离线与 XRD 菜单）、收件箱包裹/明细与性能总览/新数据预览 5 处入口；`ReassignFiles.tsx` / `reassignment.ts` 与 `SlimOverviewPage.tsx` / `SampleDetailPane.tsx` / `InboxWorkspace.tsx` 同步完成 6 项修复（统一圈重算并隔离档案默认口径、当前可见已选子集只看/原生保存导出/定位、改归弹窗方案样品展示及跨样品冲突跳过/覆盖确认与撤销、档案常规循环多选深色浮岛与总览对比直进叠图、档案进收件箱预填目标样品及看曲线返回精准还原包裹、性能总览某样品「剔除 N」去重精准过滤）。
+  - **电化学科研作图与出版导出升级**：
+    - dQ/dV（`CexDqdvView.tsx` / `DqdvPeaks.tsx` / `dqdv.ts`）：有质量默认质量归一化并统一 `mAh/g/V`、默认 `10 mV` 平滑与 `0/6/10/20 mV` 快捷胶囊、同圈充放电同色合并图例、`y=0` 零线与 `±Y` 对称锁定、高镍三元（`H1→M` / `M→H2` / `H2→H3`）及 LFP/自定义特征峰垂直标线与 ΔV 表、Origin 3 行表头宽表 CSV 导出。
+    - 循环对比（`CexComparisonView.tsx` / `comparisonState.ts` / `ChiWorkspace.tsx`）：由黑名单改为显式白名单（顶部切换进入空画布引导、新开文件不自动勾入、`ChiCompareView` 同步）、自动复用总样品库短名称与内联别名/色点改色、快捷指标胶囊与右轴 CE 开关、隐藏活化圈同时保持真实循环圈号、Origin 宽表导出。
+    - 文献级跳圈 V-Q 曲线（`CexPlotView.tsx` / `CycleSelector.tsx` / `cycleSelection.ts` / `palettes.ts` / `vqMetrics.ts` / `cex_viewer.py`）：通用圈选择器（论文预设/跳圈步长器/逐圈微调/圈芯片）、单电池与多文件 V-Q 默认第 1 圈、连续科学渐变色带、取消后端放电虚线硬编码（默认同色实线+合并图例，可选放电虚线）、折叠式容量加权平均电压与极化压差 ΔV 摘要表、全分辨率成对 `(Q, V)` Origin 宽表导出。
+    - 统一样式与出版导出（`EcPlotStylePopover.tsx` / `plotStyle.ts` / `EcExportDialog.tsx` / `PublicationDialog.tsx` / `publicationLabels.ts`）：轻量作图样式胶囊无损同步至 300/600 dpi PNG & SVG 出版导出，修复中英文出版轴标题与自定义别名保留。
+  - **回归测试增量**：`engine/tests/test_item34_hub_locations.py`、`engine/tests/test_item35_cex_plotting.py`、`app/tests/item34-locate-and-p0-fixes.test.cjs`、`app/tests/item35-cex-plotting.test.cjs`。
 - **0.7.8 档案页紧凑布局与自定义散点（`SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1` 不变）**：
   - `SampleDetailPane.tsx` / `inbox/hub.css`：36px 样品头下是 32px 吸顶栏（`top: 52px`），卡片 `scroll-margin-top: 96px`，显示剔除撤销条时为 136px。档案容器宽度达 580 / 860px 时切换为两列 / 三列。
   - `ArchiveRecordCard.tsx`：徽标内联、循环六指标合并为 2×3 网格，卡高约 103px；其他六类典型高度约 75–82px，不固定高度裁掉倍率档位。缺质量改用 `mAh`，不与 `mAh/g` 混算。

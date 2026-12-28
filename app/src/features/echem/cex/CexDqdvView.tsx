@@ -1,23 +1,56 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Crosshair, X } from "lucide-react";
+import { Crosshair, Download, FileSpreadsheet, Pencil, Sparkles, X } from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
-import { COMPARE_COLORS } from "../../../services/engine";
-import { exportCexDqdvCurves, exportDqdvTable } from "../../../services/exports";
+import { exportCexDqdvCurves, exportCexOriginCsv, exportDqdvTable } from "../../../services/exports";
 import { useUiStore } from "../../../stores";
+import { useHubStore } from "../../hub/store";
 import { beginLoadingToast, withLoadingToast } from "../../../stores/loadingToast";
+import { t } from "../../../i18n";
+import { ecPublicationAxis } from "../../plot/publicationLabels";
 import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
-import { keepOpen, refreshSources } from "../tabs";
+import { EcPlotStylePopover } from "../EcPlotStylePopover";
+import {
+  createDefaultPlotStyle,
+  resolvePlotAxisRanges,
+  type EcMarkLine,
+  type EcPlotStyle,
+} from "../plotStyle";
+import { keepOpen, refreshSources, samePath } from "../tabs";
+import { CexMassDialog } from "./CexDialogs";
+import { CycleSelector } from "./CycleSelector";
+import { estimateSelectedCycleCount, formatOrdinalCycle } from "./cycleSelection";
 import { DqdvHeatmap } from "./DqdvHeatmap";
 import { displayNumber, DqdvPeaks, peakRows } from "./DqdvPeaks";
 import {
-  calculateDqdv, traceName, traceRefs, voltageAt,
-  type Direction, type DqdvRun, type DqdvSettings, type TraceRef,
+  calculateDqdv,
+  detectPresetPhasePeaks,
+  MATERIAL_PEAK_PRESETS,
+  traceName,
+  traceRefs,
+  voltageAt,
+  type Direction,
+  type DqdvRun,
+  type DqdvSettings,
+  type MaterialPeakWindow,
+  type PeakPresetId,
+  type TraceRef,
 } from "./dqdv";
 import { cexCommand, errorText, type CexDocument, type CexLocation } from "./model";
+import { sampleCategoricalStyle, sampleSequentialColor } from "./palettes";
+import { buildOriginWideCsv, suggestShortSampleName, type OriginColumnSpec } from "./vqMetrics";
 
 type View = "curves" | "evolution" | "peaks";
 type SourceDetail = CexLocation & { points: [number, number | null, number][] };
-const defaults = { gridMv: 2, smoothingMv: 0 };
+
+export const DQDV_DEFAULT_SETTINGS: DqdvSettings = { gridMv: 2, smoothingMv: 10 };
+const AUTO_RECOMPUTE_CYCLE_LIMIT = 8;
+const SMOOTHING_PRESETS = [
+  { key: "raw", mv: 0 },
+  { key: "light", mv: 6 },
+  { key: "standard", mv: 10 },
+  { key: "strong", mv: 20 },
+] as const;
+
 const seriesPerPage = 24;
 const traceColumns = [
   "sample", "filename", "source_sha256", "channel", "cycle", "direction", "step", "segment",
@@ -33,30 +66,47 @@ function capacityBasis(doc: CexDocument, draft: string | undefined) {
     : { massMg: null, massSource: "missing" };
 }
 
-function traceMetadata({ source, trace, cycle }: TraceRef, settings: DqdvSettings, unit: string,
-  basis: ReturnType<typeof capacityBasis>) {
-  return [source.doc.name, source.doc.filename, source.sha256, source.doc.channel, cycle.cycle,
+function traceMetadata(
+  { source, trace, cycle }: TraceRef,
+  settings: DqdvSettings,
+  unit: string,
+  basis: ReturnType<typeof capacityBasis>,
+  displayName?: string,
+) {
+  return [
+    displayName || source.doc.name, source.doc.filename, source.sha256, source.doc.channel, cycle.cycle,
     trace.direction, trace.step, trace.part, trace.firstRecord, trace.lastRecord, trace.currentMa,
     trace.sampleMv, cycle.cvCapacityMah, trace.capacitySource, basis.massMg, basis.massSource,
-    Number(cycle.paired), source.algorithm, settings.gridMv, settings.smoothingMv, unit];
+    Number(cycle.paired), source.algorithm, settings.gridMv, settings.smoothingMv, unit,
+  ];
 }
 
 export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: CexDocument[] }) {
   const [checked, setChecked] = useState<string[]>([primary.id]);
   const [expressions, setExpressions] = useState<Record<string, string>>({});
-  const [grid, setGrid] = useState(String(defaults.gridMv));
-  const [smooth, setSmooth] = useState(String(defaults.smoothingMv));
+  const [unifiedExpr, setUnifiedExpr] = useState("");
+  const [aliases, setAliases] = useState<Record<string, string>>({});
+  const [editingAliasId, setEditingAliasId] = useState<string | null>(null);
+  const [grid, setGrid] = useState(String(DQDV_DEFAULT_SETTINGS.gridMv));
+  const [smooth, setSmooth] = useState(String(DQDV_DEFAULT_SETTINGS.smoothingMv));
   const [view, setView] = useState<View>("curves");
   const [mode, setMode] = useState<EcChartMode>("line");
   const [direction, setDirection] = useState<Direction | "both">("both");
-  const [normalized, setNormalized] = useState(false);
+  const [normalized, setNormalized] = useState<boolean>(() => primary.massMg != null);
   const [masses, setMasses] = useState<Record<string, string>>({});
+  const [massDialogDoc, setMassDialogDoc] = useState<CexDocument | null>(null);
   const [absolute, setAbsolute] = useState(false);
   const [rawOverlay, setRawOverlay] = useState(false);
+  const [plotStyle, setPlotStyle] = useState<EcPlotStyle>(() =>
+    createDefaultPlotStyle({ zeroLine: true, mergeCycleLegend: true }),
+  );
+  const [peakPreset, setPeakPreset] = useState<PeakPresetId>("highNi");
+  const [annotatePeaks, setAnnotatePeaks] = useState(false);
   const [run, setRun] = useState<DqdvRun>();
   const [progress, setProgress] = useState("");
   const task = useRef<AbortController | null>(null);
   const runningIds = useRef<string[]>([]);
+  const exportTriggerRef = useRef<(() => void) | null>(null);
   const [sourceId, setSourceId] = useState(primary.id);
   const [heatDirection, setHeatDirection] = useState<Direction>("charge");
   const [page, setPage] = useState(0);
@@ -70,8 +120,31 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
   const sourceRequest = useRef(0);
   const [exporting, setExporting] = useState(false);
   const notify = useUiStore((s) => s.showToast);
+  const hubSamples = useHubStore((s) => s.samples);
+  const hubEcLinks = useHubStore((s) => s.ecLinks);
 
   const byId = useMemo(() => new Map(docs.map((doc) => [doc.id, doc])), [docs]);
+  const hubSampleNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const doc of docs) {
+      const link = hubEcLinks.find(
+        (l) =>
+          (doc.sha256 && (l.digest === doc.sha256 || l.currentDigest === doc.sha256))
+          || (l.currentPath && samePath(l.currentPath, doc.path)),
+      );
+      if (link) {
+        const sample = hubSamples.find((s) => s.id === link.sampleId);
+        if (sample?.name) map.set(doc.id, sample.name);
+      }
+    }
+    return map;
+  }, [docs, hubEcLinks, hubSamples]);
+
+  const displayNameOf = useCallback(
+    (doc: CexDocument) => aliases[doc.id]?.trim() || suggestShortSampleName(doc, hubSampleNameById.get(doc.id)),
+    [aliases, hubSampleNameById],
+  );
+
   useEffect(() => {
     const open = new Set(byId.keys());
     if (runningIds.current.some((id) => !open.has(id))) {
@@ -83,6 +156,7 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     sourceRequest.current++;
     setChecked((prev) => prev.every((id) => open.has(id)) ? prev : prev.filter((id) => open.has(id)));
     setExpressions((prev) => keepOpen(prev, open));
+    setAliases((prev) => keepOpen(prev, open));
     setMasses((prev) => keepOpen(prev, open));
     setFocus((prev) => prev && open.has(prev.id) ? prev : null);
     setSourceId((prev) => open.has(prev) ? prev : primary.id);
@@ -92,17 +166,19 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
   if (run) {
     const sources = refreshSources(run.sources, byId);
     if (sources !== run.sources) {
-      // 写回质量只改变文件头，原始 dQ/dV 仍有效，导出需引用最新摘要。
       setRun({ ...run, sources: sources.map((item) => ({ ...item, sha256: item.doc.sha256 ?? item.sha256 })) });
     }
   }
 
-  const selected = docs.filter((doc) => checked.includes(doc.id) && doc.counts.cycles > 0);
-  const proposed = { gridMv: Number(grid), smoothingMv: Number(smooth) };
+  const selected = useMemo(
+    () => docs.filter((doc) => checked.includes(doc.id) && doc.counts.cycles > 0),
+    [docs, checked],
+  );
+  const proposed = useMemo(() => ({ gridMv: Number(grid), smoothingMv: Number(smooth) }), [grid, smooth]);
   const canRun = selected.length > 0 && proposed.gridMv >= 0.5 && proposed.gridMv <= 50
     && proposed.smoothingMv >= 0 && proposed.smoothingMv <= 100;
-  const settings = run?.settings ?? defaults;
-  const unit = normalized ? "mAh/(g·V)" : "mAh/V";
+  const settings = run?.settings ?? DQDV_DEFAULT_SETTINGS;
+  const unit = normalized ? "mAh/g/V" : "mAh/V";
   const areaUnit = normalized ? "mAh/g" : "mAh";
   const stale = settings.gridMv !== proposed.gridMv || settings.smoothingMv !== proposed.smoothingMv;
   const massOf = useCallback((doc: CexDocument) => capacityBasis(doc, masses[doc.id]), [masses]);
@@ -128,38 +204,111 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
   const metadata = useMemo(() => ({
     settings, unit, dischargeSign: absolute ? "absolute" : "signed", windowV: window, peakLabel, baselineCycle: baseline || null,
     sources: run?.sources.map((item) => ({
-      name: item.doc.name, filename: item.doc.filename, sha256: item.sha256, algorithm: item.algorithm,
+      name: displayNameOf(item.doc), filename: item.doc.filename, sha256: item.sha256, algorithm: item.algorithm,
       ...massOf(item.doc), cycles: item.cycles.map((cycle) => cycle.cycle),
     })),
-  }), [run, settings, unit, absolute, window, peakLabel, baseline, massOf]);
+  }), [run, settings, unit, absolute, window, peakLabel, baseline, massOf, displayNameOf]);
   const heatSources = run?.sources.filter(({ doc }) => !normalized || massOf(doc).massMg) ?? [];
   const heatSource = heatSources.find(({ doc }) => doc.id === sourceId) ?? heatSources[0];
   const heatMass = heatSource ? massOf(heatSource.doc).massMg : null;
-  const { series, sourceBySeries } = useMemo(() => {
-    const byName = new Map<string, TraceRef>();
-    const names = new Set<string>();
+
+  const isMultiFile = (run?.sources.length ?? 0) > 1;
+  const { series, sourceByIndex } = useMemo(() => {
     const traces: EcSeries[] = [];
-    visible.forEach((ref, index) => {
-      const { trace } = ref;
-      const title = traceName(ref);
-      const name = names.has(title) ? `${title} (${index + 1})` : title;
-      names.add(name);
-      byName.set(name, ref);
+    const byIdx: (TraceRef | null)[] = [];
+    const docOrder = new Map<string, number>();
+    const cycleOrder = new Map<number, number>();
+    for (const ref of visible) {
+      if (!docOrder.has(ref.source.doc.id)) docOrder.set(ref.source.doc.id, docOrder.size);
+      if (!cycleOrder.has(ref.cycle.cycle)) cycleOrder.set(ref.cycle.cycle, cycleOrder.size);
+    }
+    const sortedCycles = [...cycleOrder.keys()].sort((a, b) => a - b);
+    const cycleRank = new Map(sortedCycles.map((c, i) => [c, i]));
+    const totalCycles = Math.max(1, sortedCycles.length);
+    const dischargeDashed = plotStyle.chargeDischargeStyle === "dischargeDashed";
+
+    visible.forEach((ref) => {
+      const { trace, cycle, source: src } = ref;
       const factor = scale(ref) * (absolute && trace.direction === "discharge" ? -1 : 1);
-      const color = COMPARE_COLORS[index % COMPARE_COLORS.length];
-      const points = (values: number[]): EcSeries["data"] => values.map((y, i) => [voltageAt(trace, i, settings.gridMv), y * factor]);
-      traces.push({ name, color, data: points(trace.values), recordNumbers: trace.records });
-      if (rawOverlay && trace.rawValues) traces.push({ name: `${name} · 未平滑`, color, dashed: true, data: points(trace.rawValues) });
+      const cycleTag = formatOrdinalCycle(cycle.cycle, plotStyle.language);
+      const sampleLabel = displayNameOf(src.doc);
+      const dirText = plotStyle.language === "en"
+        ? (trace.direction === "charge" ? "Charge" : "Discharge")
+        : (trace.direction === "charge" ? "充电" : "放电");
+      const baseLabel = isMultiFile ? `${sampleLabel} (${cycleTag})` : cycleTag;
+      const name = plotStyle.mergeCycleLegend ? baseLabel : `${baseLabel} · ${dirText}`;
+
+      let color: string;
+      let lineType: EcSeries["lineType"] = "solid";
+      let symbol: EcSeries["symbol"] = "circle";
+      if (isMultiFile) {
+        const style = sampleCategoricalStyle(plotStyle.categoricalPalette, docOrder.get(src.doc.id) ?? 0);
+        color = style.color;
+        lineType = style.lineType;
+        symbol = style.symbol;
+      } else {
+        color = sampleSequentialColor(
+          plotStyle.sequentialPalette,
+          cycleRank.get(cycle.cycle) ?? 0,
+          totalCycles,
+        );
+      }
+      const isDischargeDashed = dischargeDashed && trace.direction === "discharge";
+      const points = (values: number[]): EcSeries["data"] =>
+        values.map((y, i) => [voltageAt(trace, i, settings.gridMv), y * factor]);
+      traces.push({
+        key: ref.key,
+        name,
+        color,
+        lineType: isDischargeDashed ? "dashed" : lineType,
+        dashed: isDischargeDashed,
+        symbol,
+        data: points(trace.values),
+        recordNumbers: trace.records,
+      });
+      byIdx.push(ref);
+      if (rawOverlay && trace.rawValues) {
+        const rawSuffix = plotStyle.language === "en" ? "Unsmoothed" : "未平滑";
+        traces.push({
+          key: `${ref.key}:raw`,
+          name: `${name} · ${rawSuffix}`,
+          color,
+          dashed: true,
+          lineType: "dashed",
+          data: points(trace.rawValues),
+        });
+        byIdx.push(null);
+      }
     });
-    return { series: traces, sourceBySeries: byName };
-  }, [visible, rawOverlay, absolute, scale, settings.gridMv]);
+    return { series: traces, sourceByIndex: byIdx };
+  }, [visible, rawOverlay, absolute, scale, settings.gridMv, plotStyle, isMultiFile, displayNameOf]);
+
+  const activePeakWindows = useMemo<readonly MaterialPeakWindow[]>(() => {
+    if (peakPreset === "none") return [];
+    if (peakPreset === "custom") {
+      return window ? [{ key: "CUSTOM", label: peakLabel.trim() || "Peak", from: window[0], to: window[1] }] : [];
+    }
+    return MATERIAL_PEAK_PRESETS[peakPreset];
+  }, [peakPreset, window, peakLabel]);
+
+  const peakMarkLines = useMemo<EcMarkLine[]>(() => {
+    if (!annotatePeaks || !activePeakWindows.length || !visible.length) return [];
+    const detected = detectPresetPhasePeaks(visible, settings.gridMv, activePeakWindows);
+    return detected.map((pk) => ({
+      x: pk.voltage,
+      label: `${pk.label} ${pk.voltage.toFixed(2)}V`,
+      dashed: true,
+    }));
+  }, [annotatePeaks, activePeakWindows, visible, settings.gridMv]);
+
   const diagnostics = useMemo(() => run?.sources.flatMap((item) => item.cycles.flatMap((cycle) => {
     const examples = [...cycle.issues];
     if (!cycle.paired) examples.push("该圈只有单向恒流工步或记录未齐");
     if (!item.doc.endTime && cycle.cycle === item.doc.counts.cycles) examples.push("末圈结束状态待确认");
     if (cycle.cvCapacityMah == null) examples.push("恒压段容量缺失");
-    return examples.map((issue) => `${item.doc.name} · 圈 ${cycle.cycle} · ${issue}`);
-  })) ?? [], [run]);
+    return examples.map((issue) => `${displayNameOf(item.doc)} · 圈 ${cycle.cycle} · ${issue}`);
+  })) ?? [], [run, displayNameOf]);
+
   const comparisonWarnings = useMemo(() => {
     const warnings: string[] = [];
     for (const dir of ["charge", "discharge"] as const) {
@@ -212,10 +361,42 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     }
   }, []);
 
+  // 初次进入 dQ/dV 自动计算一次（默认 2 mV 步长 + 10 mV 平滑）
+  const initializedRef = useRef(false);
   useEffect(() => {
-    if (primary.counts.cycles) void start([{ doc: primary, expression: "" }], defaults);
+    initializedRef.current = false;
+    if (primary.counts.cycles) {
+      void start([{ doc: primary, expression: "" }], DQDV_DEFAULT_SETTINGS);
+      initializedRef.current = true;
+    }
     return () => { task.current?.abort(); task.current = null; sourceRequest.current++; };
   }, [primary.id, primary.counts.cycles, start]);
+
+  // 小圈数（<= 8）参数或选圈变更时短防抖自动重算；大圈数高亮「计算」按钮提示手动点击。
+  const estimatedCycleCount = useMemo(
+    () => estimateSelectedCycleCount(selected.map((doc) => ({ total: doc.counts.cycles, expression: expressions[doc.id] ?? "" }))),
+    [selected, expressions],
+  );
+  const autoRecomputeKey = useMemo(
+    () => `${proposed.gridMv}:${proposed.smoothingMv}:${selected.map((d) => `${d.id}=${expressions[d.id] ?? ""}`).join("|")}`,
+    [proposed.gridMv, proposed.smoothingMv, selected, expressions],
+  );
+  const lastAutoKeyRef = useRef(autoRecomputeKey);
+  const needsManualRun = canRun && autoRecomputeKey !== lastAutoKeyRef.current && estimatedCycleCount > AUTO_RECOMPUTE_CYCLE_LIMIT;
+
+  useEffect(() => {
+    if (!initializedRef.current || !canRun) return;
+    if (autoRecomputeKey === lastAutoKeyRef.current) return;
+    if (estimatedCycleCount > AUTO_RECOMPUTE_CYCLE_LIMIT) return;
+    const timer = globalThis.setTimeout(() => {
+      lastAutoKeyRef.current = autoRecomputeKey;
+      void start(
+        selected.map((doc) => ({ doc, expression: expressions[doc.id] ?? "" })),
+        proposed,
+      );
+    }, 360);
+    return () => globalThis.clearTimeout(timer);
+  }, [autoRecomputeKey, canRun, estimatedCycleCount, selected, expressions, proposed, start]);
 
   async function locate(ref: TraceRef, record: number) {
     const request = ++sourceRequest.current;
@@ -241,23 +422,101 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     }
   }
 
-  async function saveTable(kind: "peaks" | "curves") {
+  async function saveTable(kind: "peaks" | "curves" | "origin") {
     setExporting(true);
     try {
+      if (kind === "origin") {
+        const originPayload = {
+          settings,
+          direction,
+          normalized,
+          absolute,
+          sources: run?.sources
+            .filter(({ doc }) => !normalized || massOf(doc).massMg)
+            .map((item) => {
+              const basis = massOf(item.doc);
+              return {
+                id: item.doc.id,
+                sha256: item.sha256,
+                displayName: displayNameOf(item.doc),
+                cycles: item.cycles.map((cycle) => cycle.cycle),
+                massOverrideMg: basis.massSource === "manual" ? basis.massMg : null,
+              };
+            }),
+        };
+        const buildClientOriginCsv = () => {
+          const validRefs = eligible;
+          if (!validRefs.length) return "";
+          let minBin = Infinity;
+          let maxBin = -Infinity;
+          for (const ref of validRefs) {
+            minBin = Math.min(minBin, ref.trace.startBin);
+            maxBin = Math.max(maxBin, ref.trace.startBin + ref.trace.values.length);
+          }
+          const len = Math.max(0, maxBin - minBin);
+          const voltages = Array.from({ length: len }, (_, i) =>
+            Number((((minBin + i + 0.5) * settings.gridMv) / 1000).toFixed(5)),
+          );
+          const cols: OriginColumnSpec[] = [
+            {
+              longName: "Voltage",
+              unit: "V",
+              comment: `grid=${settings.gridMv}mV smooth=${settings.smoothingMv}mV`,
+              values: voltages,
+            },
+          ];
+          for (const ref of validRefs) {
+            const factor = scale(ref) * (absolute && ref.trace.direction === "discharge" ? -1 : 1);
+            const arr: (number | null)[] = new Array(len).fill(null);
+            ref.trace.values.forEach((v, idx) => {
+              const pos = ref.trace.startBin + idx - minBin;
+              if (pos >= 0 && pos < len) arr[pos] = Number((v * factor).toPrecision(6));
+            });
+            const dirShort = ref.trace.direction === "charge" ? "Chg" : "Dis";
+            cols.push({
+              longName: `${displayNameOf(ref.source.doc)}_C${ref.cycle.cycle}_${dirShort}`,
+              unit,
+              comment: `${ref.source.doc.filename} · Cycle ${ref.cycle.cycle} · ${ref.trace.direction}`,
+              values: arr,
+            });
+          }
+          return buildOriginWideCsv(cols);
+        };
+        const result = await exportCexOriginCsv(
+          "cex.dqdv_export_origin",
+          `${displayNameOf(primary)}-dQdV-Origin.csv`,
+          originPayload,
+          buildClientOriginCsv,
+        );
+        if (!result.cancelled) {
+          notify(result.ok ? "success" : "error", result.ok ? t.ecPlot.dqdv.originExported : (result.error ?? "导出失败"));
+        }
+        return;
+      }
+
       const columns = [...traceColumns, "peak_name", "window_min_V", "window_max_V", "baseline_cycle",
-        "peak_V", "height_above_baseline", "FWHM_mV", "window_integral", "integral_unit", "coverage", "shift_mV"];
-      const result = kind === "peaks" ? await exportDqdvTable("CEX-dQdV-峰表", columns,
-        peaks.map((row) => [...traceMetadata(row.ref, settings, unit, massOf(row.ref.source.doc)),
-        peakLabel, window?.[0] ?? null, window?.[1] ?? null, baseline || null, row.voltage, row.height,
-        row.width == null ? null : 1000 * row.width, row.area, areaUnit, row.coverage, row.shift]))
-        : await exportCexDqdvCurves({ settings, direction, normalized, absolute,
-          sources: run?.sources.filter(({ doc }) => !normalized || massOf(doc).massMg).map((item) => {
-            const basis = massOf(item.doc);
-            return { id: item.doc.id, sha256: item.sha256, displayName: item.doc.name,
-              cycles: item.cycles.map((cycle) => cycle.cycle),
-              massOverrideMg: basis.massSource === "manual" ? basis.massMg : null };
-          }),
-        });
+        "peak_V", "height_above_baseline", "FWHM_mV", "window_integral", "integral_unit", "coverage", "shift_mV", "delta_V_mV"];
+      const result = kind === "peaks"
+        ? await exportDqdvTable(
+            "CEX-dQdV-峰表",
+            columns,
+            peaks.map((row) => [
+              ...traceMetadata(row.ref, settings, unit, massOf(row.ref.source.doc), displayNameOf(row.ref.source.doc)),
+              peakLabel, window?.[0] ?? null, window?.[1] ?? null, baseline || null, row.voltage, row.height,
+              row.width == null ? null : 1000 * row.width, row.area, areaUnit, row.coverage, row.shift, row.polarizationMv,
+            ]),
+          )
+        : await exportCexDqdvCurves({
+            settings, direction, normalized, absolute,
+            sources: run?.sources.filter(({ doc }) => !normalized || massOf(doc).massMg).map((item) => {
+              const basis = massOf(item.doc);
+              return {
+                id: item.doc.id, sha256: item.sha256, displayName: displayNameOf(item.doc),
+                cycles: item.cycles.map((cycle) => cycle.cycle),
+                massOverrideMg: basis.massSource === "manual" ? basis.massMg : null,
+              };
+            }),
+          });
       if (!result.cancelled) notify(result.ok ? "success" : "error", result.ok ? "已导出 CSV" : (result.error ?? "导出失败"));
     } catch (error) {
       notify("error", errorText(error));
@@ -273,80 +532,354 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     setView("curves");
   }, [heatSource, heatDirection]);
 
+  const axisResolved = useMemo(() => resolvePlotAxisRanges(plotStyle), [plotStyle]);
+  const xAxisTitle = ecPublicationAxis("电压 (V)", plotStyle.language);
+  const yAxisTitle = ecPublicationAxis(`dQ/dV (${unit})`, plotStyle.language, plotStyle.dqdvUnitStyle);
+  const primaryCycles = run?.sources.find((s) => s.doc.id === primary.id)?.cycles;
+  const autoCycleNumber = !(expressions[primary.id] ?? "").trim() && primaryCycles?.length === 1
+    ? primaryCycles[0].cycle
+    : null;
+  const dq = t.ecPlot.dqdv;
+  const ep = t.ecPlot;
+  const cycleCapableDocs = docs.filter((d) => d.counts.cycles > 0);
+  const selectedMaxTotal = selected.reduce((m, d) => Math.max(m, d.counts.cycles), primary.counts.cycles || 1);
+
+  function syncUnifiedCycles(expr: string) {
+    setUnifiedExpr(expr);
+    setExpressions((prev) => {
+      const next = { ...prev };
+      for (const doc of selected) next[doc.id] = expr;
+      return next;
+    });
+  }
+
   return (
-    <div className="grid min-h-0 flex-1 grid-rows-[auto_minmax(0,1fr)] min-[1010px]:grid-cols-[244px_minmax(0,1fr)] min-[1010px]:grid-rows-1">
-      <aside aria-label="dQ/dV 数据选择" className="max-h-44 overflow-auto border-b border-[var(--divider)] p-3 min-[1010px]:max-h-none min-[1010px]:border-r min-[1010px]:border-b-0">
+    <div className="grid min-h-0 flex-1 grid-rows-[auto_minmax(0,1fr)] min-[1010px]:grid-cols-[276px_minmax(0,1fr)] min-[1010px]:grid-rows-1">
+      <aside aria-label="dQ/dV 数据选择" className="max-h-56 overflow-auto border-b border-[var(--divider)] p-3 min-[1010px]:max-h-none min-[1010px]:border-r min-[1010px]:border-b-0">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold">选择文件和圈号</h2>
-          {progress ? <Button kind="secondary" onClick={() => {
-            task.current?.abort(); setProgress("正在结束当前批次…");
-          }}>取消</Button> : <Button kind="primary" disabled={!canRun} onClick={() => void start(selected.map((doc) => ({
-            doc, expression: expressions[doc.id] ?? "",
-          })), proposed)}>计算</Button>}
+          <h2 className="text-[13px] font-semibold">选择文件和圈号</h2>
+          {progress ? (
+            <Button kind="secondary" onClick={() => {
+              task.current?.abort(); setProgress("正在结束当前批次…");
+            }}>取消</Button>
+          ) : (
+            <Button
+              kind="primary"
+              disabled={!canRun}
+              onClick={() => {
+                lastAutoKeyRef.current = autoRecomputeKey;
+                void start(selected.map((doc) => ({ doc, expression: expressions[doc.id] ?? "" })), proposed);
+              }}
+            >
+              计算
+            </Button>
+          )}
         </div>
-        <div className="mt-2 space-y-2">
-          {docs.map((doc) => <div key={doc.id} className="rounded-[var(--radius-input)] border border-[var(--divider)] p-2">
-            <label className="flex min-w-0 items-center gap-2 text-[12px]" title={doc.path}>
-              <input type="checkbox" disabled={!doc.counts.cycles} checked={checked.includes(doc.id) && !!doc.counts.cycles}
-                onChange={(event) => setChecked(event.target.checked ? [...checked, doc.id] : checked.filter((id) => id !== doc.id))} />
-              <span className="min-w-0 flex-1 truncate">{doc.name}</span>
-              <span className="shrink-0 text-[var(--text-secondary)]">{doc.counts.cycles} 圈</span>
-            </label>
-            <input className="cex-input mt-1.5 w-full" aria-label={`${doc.name} 的循环范围`} value={expressions[doc.id] ?? ""}
-              placeholder="自动首圈 · 如 1,10,20-50s5,r1" disabled={!checked.includes(doc.id) || !doc.counts.cycles}
-              onChange={(event) => setExpressions({ ...expressions, [doc.id]: event.target.value })} />
-            <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
-              {doc.channel && `通道 ${doc.channel} · `}{doc.massMg ? `${displayNumber(doc.massMg)} mg` : "质量未记录"}
+
+        {/* 全选 / 清空 + 统一圈号总控 */}
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--text-secondary)]">
+          <span>已选 {selected.length} / {cycleCapableDocs.length}</span>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              className="text-[var(--accent)] hover:underline"
+              onClick={() => setChecked(cycleCapableDocs.map((d) => d.id))}
+            >
+              {dq.selectAll}
+            </button>
+            <button
+              type="button"
+              className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+              onClick={() => setChecked([])}
+            >
+              {dq.clearAll}
+            </button>
+          </div>
+        </div>
+
+        {selected.length > 1 && (
+          <div className="mt-2 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-sidebar)]/60 p-2">
+            <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
+              <span>{dq.unifiedCycles}</span>
+              <button
+                type="button"
+                className="text-[var(--accent)] hover:underline"
+                onClick={() => syncUnifiedCycles(unifiedExpr)}
+              >
+                {dq.applyUnified}
+              </button>
             </div>
-            {normalized && checked.includes(doc.id) && <label className="mt-1.5 flex items-center justify-between gap-1 text-[11px]">
-              归一化质量 (mg)
-              <input type="number" step="any" min="0" className="cex-input w-20" value={masses[doc.id] ?? ""}
-                placeholder={doc.massMg ? displayNumber(doc.massMg) : "输入质量"}
-                aria-label={`${doc.name} 的归一化质量 (mg)`}
-                onChange={(event) => setMasses({ ...masses, [doc.id]: event.target.value })} />
-            </label>}
-          </div>)}
+            <CycleSelector
+              total={selectedMaxTotal}
+              value={unifiedExpr}
+              onChange={syncUnifiedCycles}
+              compact
+              allowEmpty
+              placeholder="同步圈号如 1,50"
+              ariaLabel="dQ/dV 统一圈号"
+            />
+          </div>
+        )}
+
+        <div className="mt-2 space-y-2">
+          {docs.map((doc) => {
+            const isChecked = checked.includes(doc.id) && doc.counts.cycles > 0;
+            const aliasText = displayNameOf(doc);
+            const isEditing = editingAliasId === doc.id;
+            return (
+              <div key={doc.id} className="rounded-[var(--radius-input)] border border-[var(--divider)] p-2">
+                <div className="flex min-w-0 items-center gap-1.5 text-[12px]" title={doc.path}>
+                  <input
+                    type="checkbox"
+                    disabled={!doc.counts.cycles}
+                    checked={isChecked}
+                    onChange={(event) =>
+                      setChecked(event.target.checked ? [...checked, doc.id] : checked.filter((id) => id !== doc.id))
+                    }
+                  />
+                  {isEditing ? (
+                    <input
+                      autoFocus
+                      className="cex-input h-6 min-w-0 flex-1 text-[11px]"
+                      aria-label={`编辑 ${doc.filename} 简称`}
+                      value={aliases[doc.id] ?? aliasText}
+                      onChange={(e) => setAliases((prev) => ({ ...prev, [doc.id]: e.target.value }))}
+                      onBlur={() => setEditingAliasId(null)}
+                      onKeyDown={(e) => { if (e.key === "Enter" || e.key === "Escape") setEditingAliasId(null); }}
+                    />
+                  ) : (
+                    <span
+                      className="min-w-0 flex-1 cursor-text truncate font-medium"
+                      onDoubleClick={() => setEditingAliasId(doc.id)}
+                    >
+                      {aliasText}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    title={ep.compare.editAlias}
+                    aria-label={ep.compare.editAlias}
+                    className="shrink-0 rounded p-0.5 text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
+                    onClick={() => setEditingAliasId(isEditing ? null : doc.id)}
+                  >
+                    <Pencil size={11} />
+                  </button>
+                  <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-secondary)]">
+                    {doc.counts.cycles} 圈
+                  </span>
+                </div>
+                <div className="mt-0.5 truncate text-[11px] text-[var(--text-tertiary)]">
+                  {doc.filename}{doc.channel ? ` · 通道 ${doc.channel}` : ""}
+                </div>
+                <input
+                  className="cex-input mt-1.5 w-full text-[11px]"
+                  aria-label={`${doc.name} 的循环范围`}
+                  value={expressions[doc.id] ?? ""}
+                  placeholder="自动首圈 · 如 1,10,50 或 1-50s10"
+                  disabled={!isChecked}
+                  onChange={(event) => setExpressions({ ...expressions, [doc.id]: event.target.value })}
+                />
+                <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                  <span>{doc.massMg ? `${displayNumber(doc.massMg)} mg` : "质量未记录"}</span>
+                  {doc.massMg == null && (
+                    <button
+                      type="button"
+                      className="rounded bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--warning-text)] hover:opacity-85"
+                      onClick={() => setMassDialogDoc(doc)}
+                    >
+                      {dq.fillMass}
+                    </button>
+                  )}
+                </div>
+                {normalized && isChecked && (
+                  <label className="mt-1.5 flex items-center justify-between gap-1 text-[11px]">
+                    临时质量 (mg)
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      className="cex-input h-6 w-20 text-[11px] tabular-nums"
+                      value={masses[doc.id] ?? ""}
+                      placeholder={doc.massMg ? displayNumber(doc.massMg) : "输入质量"}
+                      aria-label={`${doc.name} 的归一化质量 (mg)`}
+                      onChange={(event) => setMasses({ ...masses, [doc.id]: event.target.value })}
+                    />
+                  </label>
+                )}
+              </div>
+            );
+          })}
         </div>
-        <div className="mt-3 grid grid-cols-2 gap-2 text-[12px]">
-          <label className="grid gap-1">步长 (mV)
-            <input className="cex-input min-w-0" type="number" min="0.5" max="50" step="0.5" value={grid} onChange={(event) => setGrid(event.target.value)} />
-          </label>
-          <label className="grid gap-1" title="差分前对电压网格上的累计容量进行高斯平滑，0 表示关闭">平滑宽度 (mV)
-            <input className="cex-input min-w-0" type="number" min="0" max="100" step="1" value={smooth} onChange={(event) => setSmooth(event.target.value)} />
-          </label>
+
+        {/* 平滑档位胶囊 + 步长/平滑微调 */}
+        <div className="mt-3 space-y-1.5 border-t border-[var(--divider)] pt-2.5 text-[11px]">
+          <div className="font-medium text-[var(--text-secondary)]">高斯平滑档位</div>
+          <div className="grid grid-cols-2 gap-1">
+            {SMOOTHING_PRESETS.map((preset) => {
+              const active = Number(smooth) === preset.mv;
+              return (
+                <button
+                  key={preset.key}
+                  type="button"
+                  onClick={() => setSmooth(String(preset.mv))}
+                  className={
+                    active
+                      ? "h-6 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-1.5 text-[11px] font-medium text-[var(--accent)]"
+                      : "h-6 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-panel)] px-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                  }
+                >
+                  {dq.smoothPresets[preset.key]}
+                </button>
+              );
+            })}
+          </div>
+          <div className="grid grid-cols-2 gap-2 pt-1 text-[12px]">
+            <label className="grid gap-1 text-[11px] text-[var(--text-secondary)]">步长 (mV)
+              <input className="cex-input h-7 min-w-0 text-[11px] tabular-nums" type="number" min="0.5" max="50" step="0.5" value={grid} onChange={(event) => setGrid(event.target.value)} />
+            </label>
+            <label className="grid gap-1 text-[11px] text-[var(--text-secondary)]" title="差分前对电压网格上的累计容量进行高斯平滑，0 表示关闭">平滑宽度 (mV)
+              <input className="cex-input h-7 min-w-0 text-[11px] tabular-nums" type="number" min="0" max="100" step="1" value={smooth} onChange={(event) => setSmooth(event.target.value)} />
+            </label>
+          </div>
+          {!progress && run && (
+            <div className="text-[11px] text-[var(--text-secondary)]">
+              当前 {settings.gridMv} mV 步长 · {settings.smoothingMv} mV 平滑
+              {(stale || needsManualRun) && (
+                <span className="ml-1 font-medium text-[var(--warning-text)]">· {dq.pendingRecompute}</span>
+              )}
+            </div>
+          )}
         </div>
-        {!progress && run && <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
-          当前结果 {settings.gridMv} mV 步长 · {settings.smoothingMv} mV 平滑{stale ? " · 参数有待应用" : ""}
-        </div>}
+
         <label className="mt-3 flex items-center justify-between gap-2 text-[12px]">容量单位
-          <select className="cex-input" value={normalized ? "specific" : "absolute"}
-            onChange={(event) => setNormalized(event.target.value === "specific")}>
-            <option value="absolute">mAh/V</option><option value="specific">mAh/(g·V)</option>
+          <select
+            className="cex-input h-7 text-[11px]"
+            aria-label="容量单位"
+            value={normalized ? "specific" : "absolute"}
+            onChange={(event) => setNormalized(event.target.value === "specific")}
+          >
+            <option value="specific">mAh/g/V</option>
+            <option value="absolute">mAh/V</option>
           </select>
         </label>
-        <label className="mt-2 flex items-center gap-2 text-[12px]"><input type="checkbox" checked={absolute}
-          onChange={(event) => setAbsolute(event.target.checked)} />放电显示绝对值</label>
+        <label className="mt-2 flex items-center gap-2 text-[12px]">
+          <input type="checkbox" checked={absolute} onChange={(event) => setAbsolute(event.target.checked)} />
+          放电显示绝对值
+        </label>
         {normalized && (run?.sources ?? []).some((item) => !massOf(item.doc).massMg) && (
-          <div className="mt-1 text-[11px] text-[var(--text-secondary)]">此单位下省略质量缺失的文件。</div>
+          <div className="mt-1.5 text-[11px] text-[var(--warning-text)]">
+            部分文件未设质量，已暂不显示；点击上方「{dq.fillMass}」可立即补填。
+          </div>
         )}
       </aside>
+
       <section aria-label="dQ/dV 结果" className="flex min-h-0 min-w-0 flex-col">
         <div className="flex flex-wrap items-center gap-2 border-b border-[var(--divider)] px-3 py-2 text-[12px]">
           <Segmented value={view} onChange={(value) => { setView(value as View); setPicking(false); }} options={[
             { value: "curves", label: "曲线" }, { value: "evolution", label: "演变" }, { value: "peaks", label: "峰分析" },
           ]} />
-          {view !== "evolution" && <select className="cex-input" aria-label="充放电方向" value={direction}
-            onChange={(event) => { setDirection(event.target.value as typeof direction); setFocus(null); setPage(0); }}>
-            <option value="both">充放电</option><option value="charge">充电</option><option value="discharge">放电</option>
-          </select>}
-          {view === "curves" && <EcChartModeSelect value={mode} onChange={setMode} />}
-          <span className="flex-1" />
-          {view === "curves" && !!settings.smoothingMv && (
-            <label className="flex items-center gap-1"><input type="checkbox" checked={rawOverlay}
-              onChange={(event) => setRawOverlay(event.target.checked)} />叠加未平滑</label>
+          {view !== "evolution" && (
+            <select className="cex-input h-7 text-[11px]" aria-label="充放电方向" value={direction}
+              onChange={(event) => { setDirection(event.target.value as typeof direction); setFocus(null); setPage(0); }}>
+              <option value="both">充放电</option><option value="charge">充电</option><option value="discharge">放电</option>
+            </select>
           )}
-          <Button kind="secondary" onClick={() => void saveTable("curves")} disabled={!eligible.length || exporting}>曲线 CSV</Button>
+          {view === "curves" && <EcChartModeSelect value={mode} onChange={setMode} />}
+          {view === "curves" && (
+            <>
+              <button
+                type="button"
+                aria-pressed={plotStyle.symmetricY}
+                onClick={() => setPlotStyle((s) => ({ ...s, symmetricY: !s.symmetricY }))}
+                className={
+                  plotStyle.symmetricY
+                    ? "h-7 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                    : "h-7 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                }
+              >
+                {ep.symmetricY}
+              </button>
+              <button
+                type="button"
+                aria-pressed={annotatePeaks}
+                onClick={() => setAnnotatePeaks((v) => !v)}
+                className={
+                  annotatePeaks
+                    ? "inline-flex h-7 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                    : "inline-flex h-7 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                }
+              >
+                <Sparkles size={12} />
+                {dq.annotatePeaks}
+              </button>
+              {annotatePeaks && (
+                <select
+                  aria-label={dq.peakPreset}
+                  className="cex-input h-7 text-[11px]"
+                  value={peakPreset}
+                  onChange={(e) => setPeakPreset(e.target.value as PeakPresetId)}
+                >
+                  <option value="highNi">{dq.peakPresets.highNi}</option>
+                  <option value="lfp">{dq.peakPresets.lfp}</option>
+                  <option value="custom">{dq.peakPresets.custom}</option>
+                </select>
+              )}
+              {!!settings.smoothingMv && (
+                <label className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+                  <input type="checkbox" checked={rawOverlay} onChange={(event) => setRawOverlay(event.target.checked)} />
+                  叠加未平滑
+                </label>
+              )}
+            </>
+          )}
+          <span className="flex-1" />
+          {view === "curves" && (
+            <>
+              <EcPlotStylePopover
+                style={plotStyle}
+                onChange={setPlotStyle}
+                paletteMode={isMultiFile ? "categorical" : "sequential"}
+                showChargeDischarge
+                showDqdvOptions
+              />
+              <Button
+                kind="secondary"
+                onClick={() => void saveTable("origin")}
+                disabled={!eligible.length || exporting}
+                title="导出公共电压轴对齐的 Origin 3 行表头宽表 CSV"
+              >
+                <FileSpreadsheet size={13} />
+                {ep.originCsvBtn}
+              </Button>
+              <Button
+                kind="secondary"
+                onClick={() => exportTriggerRef.current?.()}
+                disabled={!series.length}
+              >
+                <Download size={13} />
+                {ep.exportPaperBtn}
+              </Button>
+            </>
+          )}
+          <Button kind="ghost" onClick={() => void saveTable("curves")} disabled={!eligible.length || exporting}>
+            {ep.fullTraceCsvBtn}
+          </Button>
         </div>
+
+        {/* 单文件快捷科研选圈器（无需手敲表达式） */}
+        {selected.length === 1 && (
+          <div className="border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/40 px-3 py-1.5">
+            <CycleSelector
+              total={selected[0].counts.cycles}
+              value={expressions[selected[0].id] ?? ""}
+              onChange={(expr) => setExpressions((prev) => ({ ...prev, [selected[0].id]: expr }))}
+              allowEmpty
+              autoHint={autoCycleNumber != null ? dq.autoCycleBadge(autoCycleNumber) : null}
+              ariaLabel="dQ/dV 选圈器"
+            />
+          </div>
+        )}
+
         {progress && <div role="status" className="border-b border-[var(--divider)] px-3 py-2 text-[12px]">{progress}</div>}
         {run && (run.cancelled || run.errors.length > 0) && (
           <div role="status" className="max-h-24 overflow-auto whitespace-pre-wrap border-b border-[var(--divider)] px-3 py-2 text-[12px]">
@@ -370,16 +903,42 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
               <Button kind="ghost" onClick={() => setPicking(false)}>取消选窗</Button></>}
           </div>}
           <div className="min-h-32 flex-1 px-2 py-1">
-            {series.length ? <EcLineChart series={series} xName="电压 (V)" y1Name={`dQ/dV (${unit})`}
-              mode={mode} height="100%" onRecord={(record, name) => {
-                const ref = sourceBySeries.get(name);
-                if (ref) void locate(ref, record);
-              }}
-              onX={picking !== false ? pickVoltage : undefined} selectedRange={window}
-              exportName="CEX-dQdV-曲线" figureMetadata={{ ...metadata, visibleTraces: visible.map((ref) => traceMetadata(ref, settings, unit, massOf(ref.source.doc))) }} />
-              : <div className="grid h-full place-items-center text-sm text-[var(--text-secondary)]" role="status">
+            {series.length ? (
+              <EcLineChart
+                series={series}
+                xName={xAxisTitle}
+                y1Name={yAxisTitle}
+                mode={mode}
+                height="100%"
+                xRange={axisResolved.xRange}
+                y1Range={axisResolved.y1Range}
+                xInterval={axisResolved.xInterval}
+                y1Interval={axisResolved.y1Interval}
+                zeroLine={plotStyle.zeroLine}
+                symmetricY={plotStyle.symmetricY}
+                markLines={peakMarkLines}
+                plotStyle={plotStyle}
+                hideFloatingExport
+                exportTriggerRef={exportTriggerRef}
+                onRecord={(record, _name, seriesIndex) => {
+                  const ref = sourceByIndex[seriesIndex];
+                  if (ref) void locate(ref, record);
+                }}
+                onX={picking !== false ? pickVoltage : undefined}
+                selectedRange={window}
+                exportName={`${displayNameOf(primary)}-dQdV`}
+                figureMetadata={{
+                  ...metadata,
+                  visibleTraces: visible.map((ref) =>
+                    traceMetadata(ref, settings, unit, massOf(ref.source.doc), displayNameOf(ref.source.doc)),
+                  ),
+                }}
+              />
+            ) : (
+              <div className="grid h-full place-items-center text-sm text-[var(--text-secondary)]" role="status">
                 {progress ? "正在计算 dQ/dV…" : run ? "所选方向和圈段没有可绘制的曲线" : "选择 CEX 文件和圈号开始计算"}
-              </div>}
+              </div>
+            )}
           </div>
           {source && <div className="flex h-42 shrink-0 flex-col border-t border-[var(--divider)]">
             <div className="flex min-w-0 items-center gap-2 px-3 py-1 text-[11px] tabular-nums">
@@ -397,7 +956,7 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
         {view === "evolution" && (heatSource ? <>
           <div className="flex flex-wrap gap-2 px-3 py-2 text-[12px]">
             <select className="cex-input" aria-label="热图文件" value={heatSource.doc.id} onChange={(event) => setSourceId(event.target.value)}>
-              {heatSources.map(({ doc }) => <option key={doc.id} value={doc.id}>{doc.name}</option>)}
+              {heatSources.map(({ doc }) => <option key={doc.id} value={doc.id}>{displayNameOf(doc)}</option>)}
             </select>
             <select className="cex-input" aria-label="热图方向" value={heatDirection}
               onChange={(event) => setHeatDirection(event.target.value as Direction)}>
@@ -425,6 +984,7 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
           {diagnostics.map((issue, i) => <div className="mt-1" key={i}>{issue}</div>)}
         </details>}
       </section>
+      {massDialogDoc && <CexMassDialog doc={massDialogDoc} onClose={() => setMassDialogDoc(null)} />}
     </div>
   );
 }

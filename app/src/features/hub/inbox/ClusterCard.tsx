@@ -1,11 +1,12 @@
 import { memo, useRef, type DragEvent } from "react";
-import { Folder } from "lucide-react";
+import { LocalLocations } from "../LocalLocations";
 import { HUB_COPY, hubText as t } from "../copy";
 import { HUB_DRAG_MIME, serializeHubDrag, useHubStore } from "../store";
 import { dragKeys, fullPath, type Pack } from "./model";
 
 export interface CardProps {
   pack: Pack;
+  rootId?: number | null;
   selected?: Set<string>;
   selectedCount?: number;
   isPending?: boolean;
@@ -15,7 +16,7 @@ export interface CardProps {
 }
 
 export const ClusterCard = memo(function ClusterCard({
-  pack: p,
+  pack: p, rootId,
   selected,
   selectedCount,
   isPending = false,
@@ -48,12 +49,12 @@ export const ClusterCard = memo(function ClusterCard({
     requestAnimationFrame(() => ghost.remove());
   }
 
-  return <div className="hub-card" ref={control} data-card={index} data-pending={isPending || undefined} role="checkbox" tabIndex={0}
+  return <div className="hub-card-wrap"><div className="hub-card" ref={control} data-card={index} data-pending={isPending || undefined} role="checkbox" tabIndex={0}
     title={title} aria-label={p.label} aria-description={paths} aria-checked={mixed ? "mixed" : n > 0} aria-busy={isPending || undefined} draggable={pending && !isPending} onDragStart={drag}
     onClick={e => { control.current?.focus(); onToggle(p, e.shiftKey); }}>
     <div className="hub-line">
       <input className="hub-checkbox" type="checkbox" aria-hidden tabIndex={-1} readOnly checked={n > 0 && !mixed} ref={el => { if (el) el.indeterminate = mixed; }} />
-      {!xrd && <Folder size={12} className="shrink-0 text-[var(--text-tertiary)]" aria-hidden />}
+      {!xrd && <span className="w-5 shrink-0" aria-hidden />}
       <strong className="flex min-w-0 flex-1 text-[13px]"><span className="truncate">{label.join("")}</span>
         {suffix && <span className="shrink-0">{suffix}</span>}
       </strong>
@@ -74,5 +75,8 @@ export const ClusterCard = memo(function ClusterCard({
       <span className="hub-warn truncate" title={p.conflict || warnings.join(" · ")}>{warnings.slice(0, 2).join(" · ")}</span>
       <button className="hub-action ml-auto" onClick={e => { e.stopPropagation(); control.current?.focus(); onDetails(p); }}>{t.details}</button>
     </div>
+  </div>
+    {rootId && p.items[0] && "fileId" in p.items[0] && !isPending && <LocalLocations compact action="folder" fallback={p.items[0].path}
+      target={{ rootId, fileId: p.items[0].fileId, expectedDigest: p.items[0].digest }}/>}
   </div>;
 });

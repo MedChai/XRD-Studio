@@ -173,7 +173,7 @@ export interface OverviewStoreState {
   snapshotVersion: number | null;
   annotationRevision: number;
   ensureSampleRowsLoaded: (rootId: number, version: number, fileIds: number[],
-    expected?: ReadonlyMap<number, string>, seenRevision?: number, signal?: AbortSignal) => Promise<OverviewRow[]>;
+    expected?: ReadonlyMap<number, string>, seenRevision?: number, signal?: AbortSignal, override?: OverviewOptions) => Promise<OverviewRow[]>;
   refreshSeenRows: (rootId: number, version: number, revision: number) => Promise<void>;
   rows: OverviewRow[];
   tab: OverviewKind;
@@ -661,18 +661,18 @@ export const useOverviewStore = create<OverviewStoreState>((set, get) => {
       set(state => ({ rows: state.rows.map(row => ({ ...row,
         changeKind: changes.get(row.fileId)?.changeKind ?? "seen", seenRevision: revision })) }));
     },
-    ensureSampleRowsLoaded: async (rootId, version, fileIds, expected, seenRevision = 0, signal) => {
+    ensureSampleRowsLoaded: async (rootId, version, fileIds, expected, seenRevision = 0, signal, override) => {
       const id = ++sampleRequest;
       const state = get();
-      const options = state.options;
+      const options = override ?? state.options;
       const revision = observe(rootId, seenRevision);
       const key = JSON.stringify([rootId, version, revision, options]);
       if (cacheKey !== key) { sampleCache.clear(); cacheKey = key; }
-      const expired = () => signal?.aborted || id !== sampleRequest || revision < observe(rootId) || get().options !== options;
+      const expired = () => signal?.aborted || id !== sampleRequest || revision < observe(rootId) || (!override && get().options !== options);
       const requested = new Set(fileIds);
       const matches = (row: OverviewRow) => !row.stale && row.state === "ok" &&
         (!expected?.has(row.fileId) || expected.get(row.fileId) === row.digest);
-      if (state.target?.rootId === rootId && state.snapshotVersion === version) {
+      if (state.target?.rootId === rootId && state.snapshotVersion === version && JSON.stringify(state.options) === JSON.stringify(options)) {
         for (const row of state.rows) if (requested.has(row.fileId) && matches(row) &&
           (row.seenRevision ?? 0) >= revision) sampleCache.set(row.fileId, row);
       }

@@ -7,6 +7,7 @@ import type {
   HubBatchCreateGroupInput,
   HubCreateAndLinkInput,
   HubCreateAndLinkResult,
+  HubLocation,
   HubLinkByFilesInput,
   HubLinkByFilesResult,
   HubUndoBatchResult,
@@ -1196,11 +1197,15 @@ function linkFiles(state: StoredHubState, p: Omit<HubLinkByFilesInput, "fileIds"
   let moved = 0;
   const changes: HubEcLinkInput[] = [];
   for (const item of items) {
+    if (p.expectedDigests && item.fileId && p.expectedDigests[item.fileId] !== item.digest) {
+      missingFileIds.push(item.fileId);
+      continue;
+    }
     const prev = state.ecLinks.find((l) => l.digest === item.digest);
     if (prev?.sampleId === p.sampleId) { result.skipped++; continue; }
     if (prev) {
       moved++;
-      if (p.overwriteExisting !== true) result.conflicts.push({ fileId: item.fileId ?? null, digest: item.digest,
+      if (p.overwriteExisting !== true || (p.confirmedOwners && p.confirmedOwners[item.fileId!] !== prev.sampleId)) result.conflicts.push({ fileId: item.fileId ?? null, digest: item.digest,
         fileName: item.fileName ?? "", currentSampleId: prev.sampleId,
         currentSampleName: state.samples.find((s) => s.id === prev.sampleId)?.name ?? "" });
     }
@@ -1272,7 +1277,7 @@ function createAndLink(state: StoredHubState, p: HubCreateAndLinkInput): HubCrea
 
 export function mockHub(cmd: string, payload: Record<string, unknown>): EngineResponse<unknown> | undefined {
   if (!cmd.startsWith("hub.")) return undefined;
-  const readOnly = ["hub.load", "hub.inbox_load", "hub.unlinked_count"].includes(cmd);
+  const readOnly = ["hub.locations", "hub.load", "hub.inbox_load", "hub.unlinked_count"].includes(cmd);
   const state = readOnly ? readState() : structuredClone(readState());
   try {
     if (payload.rootId != null && (!Number.isSafeInteger(payload.rootId) || Number(payload.rootId) <= 0)) {
@@ -1294,6 +1299,8 @@ function dispatch(state: StoredHubState, cmd: string, payload: Record<string, un
     case "hub.ec_link_by_files": {
       const fileIds = checkedBatch(payload.fileIds as number[]);
       return ok(linkFiles(state, {
+        expectedDigests: payload.expectedDigests as HubLinkByFilesInput["expectedDigests"],
+        confirmedOwners: payload.confirmedOwners as HubLinkByFilesInput["confirmedOwners"],
         sampleId: Number(payload.sampleId), fileIds, role: payload.role as HubEcRole | undefined,
         overwriteExisting: payload.overwriteExisting === true, note: payload.note as string | undefined,
       }));
@@ -1327,6 +1334,37 @@ function dispatch(state: StoredHubState, cmd: string, payload: Record<string, un
         catch (err) { failed.push({ index, kind: ops[index]?.kind ?? "", reason: (err as Error).message }); }
       }
       return ok({ ok: !failed.length, succeededCount: ops.length - failed.length, failed });
+    }
+    case "hub.locations": {
+      const locations: HubLocation[] = [];
+      function add(identity: string, kind: HubLocation["kind"], role: string, origin: HubLocation["origin"],
+                   path: string, status: HubLocation["status"], excluded = false) {
+        const displayPath = path.replace(/\//g, "\\");
+        const parent = displayPath.slice(0, Math.max(0, displayPath.lastIndexOf("\\")));
+        locations.push({ identity, kind, role, origin, displayPath, parent, status, excluded,
+          folderKey: parent.toLowerCase(), locationKey: `${identity}/${origin}/${displayPath}`,
+          matchSource: origin === "current" ? "digest" : origin === "last" ? "offline" : null });
+      }
+      for (const d of XRD_CATALOG) {
+        if (d.datasetId !== payload.datasetId && !state.xrdLinks.some(l => l.sampleId === payload.sampleId && l.datasetId === d.datasetId)) continue;
+        const id = `xrd:${d.datasetId}`;
+        add(id, "xrd", "xrd", "source", d.datasetId === 3 ? "" : `D:/DemoData/XRD/${d.originalFilename}`,
+          d.datasetId === 3 ? "unrecorded" : d.datasetId === 4 ? "missing" : "available");
+        add(id, "xrd", "xrd", "stored", `D:/Library/${id.slice(4)}/${d.originalFilename}`, "available");
+      }
+      for (const l of state.ecLinks) {
+        if (l.sampleId !== payload.sampleId && l.digest !== payload.linkDigest) continue;
+        const link = hydrateEcLink(l);
+        const current = rootId == null || rootId === 1 ? link.currentPath : null;
+        const previous = link.lastRootKey === "old-usb" ? "F:/Offline" : "D:/DemoData";
+        add(l.digest, l.kind, l.role === "auto" ? l.summary?.programType ?? "auto" : l.role,
+          current ? "current" : "last", current ?? `${previous}/${l.lastRelPath}`,
+          !l.lastRootKey && !current ? "unavailable" : previous === "F:/Offline" ? "missing" : "available", link.excluded);
+      }
+      const file = catalog.find(c => c.fileId === payload.fileId && (!payload.expectedDigest || payload.expectedDigest === c.digest));
+      if (file && rootId) add(`file:${rootId}:${file.fileId}`, file.kind, "auto", "current",
+        (file as {path?: string}).path ?? `D:/DemoData/${file.relativePath}`, "available", readMockExcludedDigests().has(file.digest));
+      return ok({ locations });
     }
     case "hub.load":
       return ok(buildLoadPayload(state, rootId));
@@ -1570,7 +1608,7 @@ function dispatch(state: StoredHubState, cmd: string, payload: Record<string, un
           role: item.role ?? prev?.role ?? "auto",
           isPrimary: prev?.sampleId === sampleId ? prev.isPrimary : false,
           note: String(payload.note ?? (prev?.sampleId === sampleId ? prev.note : "")),
-          lastRootKey: "demo-root",
+          lastRootKey: item.lastRootKey ?? "demo-root",
           lastRelKey: (item.relativePath ?? cat?.relativePath ?? "").toLowerCase(),
           lastRelPath: item.relativePath ?? cat?.relativePath ?? "",
           lastFileName: item.fileName ?? cat?.fileName ?? digest,

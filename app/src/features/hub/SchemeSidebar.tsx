@@ -27,6 +27,8 @@ export function FirstSampleActions() {
   </div>;
 }
 
+import { LocalLocations } from "./LocalLocations";
+
 function SampleOptions({ sample, edit, open, change }: {
   sample: HubSample; edit: () => void; open: boolean; change: (v: boolean) => void;
 }) {
@@ -38,6 +40,7 @@ function SampleOptions({ sample, edit, open, change }: {
   return <Popover.Root open={open} onOpenChange={v => v ? change(true) : close()}>
     <Popover.Trigger className="hub-action px-1" aria-label={copy.edit}><MoreHorizontal size={13}/></Popover.Trigger>
     <Popover.Portal><Popover.Content side="right" align="start" className="hub-popup flex w-60 flex-col items-stretch" onCloseAutoFocus={e => e.preventDefault()}>
+      <LocalLocations target={{ sampleId: sample.id }}/>
       <button className="hub-action" onClick={() => { close(); edit(); }}>{copy.edit}</button>
       <button className="hub-action" aria-pressed={mode === "move"} onClick={() => setMode("move")}>{t.move}</button>
       <button className="hub-action" aria-pressed={mode === "ref"} onClick={() => setMode("ref")}>{t.compare}</button>
@@ -216,7 +219,10 @@ export function SchemeSidebar() {
               <SampleOptions sample={x} edit={() => setEditor({ schemeId: sc.id, sample: x })} open={menu === x.id} change={v => setMenu(v ? x.id : undefined)}/>
             </div>;})}
             {!own.length && !references.length && <p className="hub-muted p-1 text-[11px]">{copy.emptyInScheme}</p>}
-            {references.map(({ sample, ref }) => <div key={sample.id} className="hub-line hub-muted">
+            {references.map(({ sample, ref }) => <div key={sample.id} className="hub-line hub-muted" onContextMenu={e => {
+              e.preventDefault(); e.currentTarget.querySelector<HTMLButtonElement>("[data-hub-location]")?.click();
+            }}>
+              <LocalLocations compact target={{ sampleId: sample.id }}/>
               <button className="hub-line flex-1" onClick={() => selectSample(sample.id)}>
                 <Link2 size={11}/><span className="truncate">{sample.name}</span><small>{ref.refLabel}</small>
               </button>

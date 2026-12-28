@@ -1,5 +1,5 @@
 import type { SliderPoint } from "../../plot/RangeSlider";
-import type { CexLevel, CexOverlayInfo, CexPlotKind, CexRetentionInfo, CexRows, CexSeries } from "./model";
+import type { CexCycle, CexLevel, CexOverlayInfo, CexPlotKind, CexRetentionInfo, CexRows, CexSeries } from "./model";
 
 /** 键包含文档 id。单独记录归属，避免按字符串前缀清理时误删其他文档。 */
 export class DocumentCache<T> {
@@ -56,6 +56,7 @@ export interface PlotResult {
   series: CexSeries[];
   retention?: CexRetentionInfo;
   overlay?: CexOverlayInfo;
+  cycleRows?: CexCycle[];
   error?: string;
 }
 

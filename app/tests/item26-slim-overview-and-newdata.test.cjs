@@ -404,7 +404,8 @@ test('Item 26 polish M1-M8: scope guard, store snapshot, chart sizing, sidebar h
   const tableSrc = readFileSync(path.join(__dirname, '../src/features/hub/performance/SlimTable.tsx'), 'utf8');
   const zhSrc = readFileSync(path.join(__dirname, '../src/i18n/zh.ts'), 'utf8');
   assert.equal(tableSrc.includes('首脉冲第 ${sCex.gittFirstPulseCycle ?? "?"} 圈'), false);
-  assert.match(tableSrc, /gittFirstPulseCycle\s*!=\s*null\s*\?\s*tt\.gittFirstPulse\(sCex\.gittFirstPulseCycle\)\s*:\s*tt\.pendingCheck/);
+  assert.match(tableSrc, /slimSummary\(row, cutoffCycle\)/);
+  assert.match(readFileSync(path.join(__dirname, '../src/features/hub/performance/slimOverviewModel.ts'), 'utf8'), /gittFirstPulseCycle\s*!=\s*null\s*\?\s*tt\.gittFirstPulse\(sCex\.gittFirstPulseCycle\)\s*:\s*tt\.pendingCheck/);
   assert.match(zhSrc, /gittFirstPulse:\s*\(n:\s*number\)\s*=>\s*`首脉冲第 \$\{n\} 圈`/);
   assert.match(zhSrc, /pendingCheck:\s*"待核对"/);
 });

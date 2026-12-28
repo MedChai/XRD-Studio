@@ -75,6 +75,7 @@ export interface SlimFiltersProps {
   batchTotal: number;
   onCancelLoading: () => void;
 
+  exportDisabled: boolean;
   onExportCurrent: () => void;
   onRefresh: () => void;
   disabled?: boolean;
@@ -299,7 +300,7 @@ export function SlimFilters(props: SlimFiltersProps) {
     batchDone,
     batchTotal,
     onCancelLoading,
-    onExportCurrent,
+    exportDisabled, onExportCurrent,
     onRefresh,
     disabled = false,
   } = props;
@@ -511,7 +512,7 @@ export function SlimFilters(props: SlimFiltersProps) {
           <Popover.Portal>
             <Popover.Content align="end" sideOffset={8} collisionPadding={10} className="capsule-popover hub-choices min-w-[164px]">
               <Popover.Close asChild>
-                <button type="button" className="hub-action w-full justify-start" onClick={onExportCurrent}>
+                <button type="button" className="hub-action w-full justify-start" disabled={exportDisabled} onClick={onExportCurrent}>
                   <Download size={13} />
                   {ft.exportCurrent}
                 </button>

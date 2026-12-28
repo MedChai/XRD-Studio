@@ -28,7 +28,7 @@ export function bucket(i: Item): Bucket {
 export function folder(i: Item) {
   return "datasetId" in i
     ? [i.legacyProjectName, i.legacySampleName, i.legacyBatchName].filter(Boolean).join(" / ")
-    : i.path?.replace(/[^\\/]+$/, "").replace(/[\\/]$/, "") || i.folderPath || t.root;
+    : i.path?.replace(/[^\\/]+$/, "").replace(/(?<!:)[\\/]$/, "") || i.folderPath || t.root;
 }
 export function fullPath(i: Item) {
   return "datasetId" in i ? `${folder(i)} / ${i.originalFilename || i.name}` : i.path || i.relativePath;

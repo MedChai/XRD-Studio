@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef } from "react";
 import { t } from "../../../i18n";
 import { escapeHtml, isCexSummary, isCvSummary, isEisSummary, type OverviewRow } from "../../echem/overview/model";
 import type { ReplicateMetricKey } from "../../echem/overview/replicates";
-import { readRateStageSq, type SlimBucketRow, type SlimSampleInfo, type SlimTestFilter, type SlimViewMode } from "./slimOverviewModel";
+import { cycleAtTarget, readRateStageSq, type SlimBucketRow, type SlimSampleInfo, type SlimTestFilter, type SlimViewMode } from "./slimOverviewModel";
 
 const ct = t.slimOverview.chart;
 
@@ -21,13 +21,15 @@ function readCellValue(
   testFilter: SlimTestFilter,
   metric: ReplicateMetricKey,
   rateStageKey: string,
+  cutoffCycle: number | null,
 ): { value: number | null; unit: string; label: string } {
   if (testFilter === "cycling" && isCexSummary(row)) {
+    const endpoint = cycleAtTarget(row, cutoffCycle)!;
     const hasMass = row.summary.massMg != null && row.summary.massMg > 0;
     if (metric === "firstSqDischarge") return { value: hasMass ? row.summary.firstSqDischarge : null, unit: "mAh/g", label: "首放" };
     if (metric === "ice") return { value: row.summary.ice, unit: "%", label: "首效" };
-    if (metric === "endSqDischarge") return { value: hasMass ? row.summary.endSqDischarge : null, unit: "mAh/g", label: "末放" };
-    if (metric === "retention") return { value: row.summary.retention, unit: "%", label: "保持率" };
+    if (metric === "endSqDischarge") return { value: hasMass ? endpoint.endSqDischarge : null, unit: "mAh/g", label: "末放" };
+    if (metric === "retention") return { value: endpoint.retention, unit: "%", label: "保持率" };
   }
   if (testFilter === "rate_test") {
     return { value: readRateStageSq(row, rateStageKey), unit: "mAh/g", label: rateStageKey || "倍率档" };
@@ -86,15 +88,14 @@ export function SlimChart({
     return base.map((r) => ({
       row: r,
       info: sampleMap.get(r.fileId),
-      val: readCellValue(r, testFilter, metric, rateStageKey),
+      val: readCellValue(r, testFilter, metric, rateStageKey, cutoffCycle),
     })).filter((x) => x.val.value != null && Number.isFinite(x.val.value));
-  }, [rows, hasSelection, selectedIds, sampleMap, testFilter, metric, rateStageKey]);
+  }, [rows, hasSelection, selectedIds, sampleMap, testFilter, metric, rateStageKey, cutoffCycle]);
 
   const visibleBuckets = useMemo(() => {
     return buckets
-      .filter((b) => !hasSelection || b.bucket.members.some((m) => selectedIds.has(m.row.fileId)))
       .filter((b) => (metric === "retention" ? b.retentionAligned && b.retentionStats && b.retentionStats.n > 0 : b.bucket.stats[metric].n > 0));
-  }, [buckets, hasSelection, selectedIds, metric]);
+  }, [buckets, metric]);
 
   const hasData = isSampleMode ? visibleBuckets.length > 0 : visibleRows.length > 0;
 
@@ -120,7 +121,7 @@ export function SlimChart({
         const means = visibleBuckets.map((b) => {
           const st = metric === "retention" ? b.retentionStats! : b.bucket.stats[metric];
           return {
-            value: st.mean ?? 0,
+            value: st.mean,
             n: st.n,
             sd: st.n >= 2 ? st.sd : null,
             bucketId: b.bucket.bucketId,
@@ -132,8 +133,8 @@ export function SlimChart({
         visibleBuckets.forEach((b, idx) => {
           for (const m of b.bucket.members) {
             if (m.status !== "valid") continue;
-            if (metric === "retention" && m.unreachedCutoff) continue;
-            const v = readCellValue(m.row, "cycling", metric, rateStageKey).value;
+            if ((metric === "retention" || metric === "endSqDischarge") && m.unreachedCutoff) continue;
+            const v = readCellValue(m.row, "cycling", metric, rateStageKey, cutoffCycle).value;
             if (v == null || !Number.isFinite(v)) continue;
             memberPoints.push({
               value: [v, idx],
@@ -294,7 +295,7 @@ export function SlimChart({
       observer.disconnect();
       chart?.dispose();
     };
-  }, [hasData, isSampleMode, metric, visibleBuckets, visibleRows, rateStageKey, bottomInset, onLocateFile, onLocateSample]);
+  }, [hasData, isSampleMode, metric, visibleBuckets, visibleRows, rateStageKey, cutoffCycle, bottomInset, onLocateFile, onLocateSample]);
 
   return (
     <div

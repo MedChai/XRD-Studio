@@ -1,3 +1,4 @@
+import { t } from "../../../i18n";
 import type { HubInboxIgnore } from "../../../types/hub";
 import type { CellScalar, HubSchemeFilter } from "../../echem/overview/model";
 import {
@@ -14,6 +15,7 @@ import {
   computeReplicateStats,
   formatMeanSd,
   isRowExcluded,
+  isCutoffReachedForOptions,
   resolveRowAnnotation,
   type ReplicateBucket,
   type ReplicateHubContext,
@@ -232,6 +234,27 @@ export function rowMatchesSlimSearch(
   return haystack.includes(q);
 }
 
+export function cycleAtTarget(row: OverviewRow, target: number | null) {
+  if (!isCexSummary(row)) return null;
+  const s = row.summary;
+  if (target == null || isCutoffReachedForOptions(row, target)) return s;
+  const cutoffNote = s.baseCycle != null && target < s.baseCycle ? t.hubActions.beforeBase(target)
+    : t.hubActions.unreached(target, s.endCycle);
+  return { ...s, endCycle: null, endSqDischarge: null, endQDischarge: null, retention: null, cutoffNote };
+}
+
+export function slimSummary(row: OverviewRow, target: number | null) {
+  const tt = t.slimOverview.table;
+  if (row.error) return row.error;
+  if (isCvSummary(row)) return tt.segmentsCount(row.summary.measuredSegments);
+  if (isEisSummary(row)) return `${row.summary.freqMinHz}–${row.summary.freqMaxHz} Hz`;
+  const sCex = cycleAtTarget(row, target);
+  if (sCex?.programType === "gitt") return sCex.gittFirstPulseCycle != null ? tt.gittFirstPulse(sCex.gittFirstPulseCycle) : tt.pendingCheck;
+  if (sCex?.programType === "standalone_activation" || sCex?.programType === "special_activation") return tt.activationCycles(sCex.activationCount);
+  return sCex?.endCycle != null ? tt.cycleAt(sCex.endCycle) : sCex?.cutoffNote || "—";
+}
+
+export interface SampleExclusion { fileId: number; digest: string; matchedDigest: string }
 export function filterSlimRows(params: {
   rows: readonly OverviewRow[];
   meta: ReplicateMetaPayload | null;
@@ -244,12 +267,12 @@ export function filterSlimRows(params: {
 }): {
   activeRows: OverviewRow[];
   excludedCount: number;
-  excludedBySampleId: Map<number, number>;
+  excludedBySampleId: Map<number, Map<string, SampleExclusion>>;
 } {
   const { rows, meta, sampleMap, testFilter, schemeFilter, sampleFilter, conditionKey = "", search } = params;
   const activeRows: OverviewRow[] = [];
   let excludedCount = 0;
-  const excludedBySampleId = new Map<number, number>();
+  const excludedBySampleId = new Map<number, Map<string, SampleExclusion>>();
 
   for (const row of rows) {
     const info = sampleMap.get(row.fileId);
@@ -263,7 +286,10 @@ export function filterSlimRows(params: {
     if (isRowExcluded(row, meta)) {
       excludedCount += 1;
       if (info) {
-        excludedBySampleId.set(info.sampleId, (excludedBySampleId.get(info.sampleId) ?? 0) + 1);
+        const entries = excludedBySampleId.get(info.sampleId) ?? new Map<string, SampleExclusion>();
+        const matchedDigest = meta?.resolvedByFileId[row.fileId]?.matchedDigest || resolveRowAnnotation(row, meta)?.digest || row.digest;
+        if (!entries.has(row.digest || matchedDigest)) entries.set(row.digest || matchedDigest, { fileId: row.fileId, digest: row.digest, matchedDigest });
+        excludedBySampleId.set(info.sampleId, entries);
       }
       continue;
     }
@@ -288,7 +314,7 @@ export function buildSlimCyclingBuckets(params: {
   meta: ReplicateMetaPayload | null;
   hub: ReplicateHubContext;
   options?: OverviewOptions;
-  excludedBySampleId?: ReadonlyMap<number, number>;
+  excludedBySampleId?: ReadonlyMap<number, Map<string, SampleExclusion>>;
 }): {
   buckets: SlimBucketRow[];
   unlinkedCount: number;
@@ -370,8 +396,11 @@ export function buildSlimCyclingBuckets(params: {
       }
 
       const condLabel = conditionMeta.get(bucket.rateBucket)?.label ?? bucket.rateBucket;
-      const excludedCount =
-        bucket.hubSampleId != null ? (excludedBySampleId?.get(bucket.hubSampleId) ?? bucket.excludedCount) : bucket.excludedCount;
+      const excluded = bucket.hubSampleId == null ? [] : [...(excludedBySampleId?.get(bucket.hubSampleId)?.values() ?? [])];
+      const excludedCount = excluded.length;
+      bucket.excludedCount = excludedCount;
+      bucket.excludedFileIds = excluded.map(r => r.fileId);
+      bucket.excludedDigests = [...new Set(excluded.flatMap(r => [r.digest, r.matchedDigest]).filter(Boolean))];
 
       return {
         bucket,
@@ -471,14 +500,15 @@ export function sortSlimCellRows(
   sortDir: SlimSortDir,
   rateStageKey: string,
   sampleMap: ReadonlyMap<number, SlimSampleInfo>,
+  cutoffCycle: number | null = null,
 ): OverviewRow[] {
   const getVal = (row: OverviewRow): number | string | null => {
     if (sortKey === "name") return `${sampleMap.get(row.fileId)?.sampleName ?? ""} ${row.fileName}`;
     if (sortKey === "rateStage") return readRateStageSq(row, rateStageKey);
     if (isCexSummary(row)) {
-      const s = row.summary;
+      const s = cycleAtTarget(row, cutoffCycle)!;
       const hasMass = s.massMg != null && s.massMg > 0;
-      if (sortKey === "endCycle") return s.endCycle ?? s.totalCycles ?? null;
+      if (sortKey === "endCycle") return s.endCycle;
       if (sortKey === "firstSqDischarge") return hasMass ? s.firstSqDischarge : null;
       if (sortKey === "ice") return s.ice;
       if (sortKey === "endSqDischarge") return hasMass ? s.endSqDischarge : null;
@@ -614,7 +644,7 @@ export function buildSlimExportPayload(params: {
       columns: ["样品", "文件", "倍率/电压", cutoffCycle != null ? `统一第 ${cutoffCycle} 圈` : "有效至第几圈", "首放(mAh/g)", "首效(%)", "末放(mAh/g)", "保持率(%)", "备注"],
       rows: cleanRows.map((row) => {
         const info = sampleMap.get(row.fileId);
-        const s = isCexSummary(row) ? row.summary : null;
+        const s = cycleAtTarget(row, cutoffCycle);
         const hasMass = Boolean(s && s.massMg && s.massMg > 0);
         const ann = resolveRowAnnotation(row, meta);
         const cond = extractRowConditionKey(row)?.label ?? "";
@@ -622,12 +652,12 @@ export function buildSlimExportPayload(params: {
           info?.sampleName ?? "未归类",
           row.fileName,
           cond,
-          s?.endCycle ?? s?.totalCycles ?? null,
+          s?.endCycle ?? null,
           hasMass ? safe(s?.firstSqDischarge) : null,
           safe(s?.ice),
           hasMass ? safe(s?.endSqDischarge) : null,
           safe(s?.retention),
-          ann?.note ?? "",
+          [s?.cutoffNote, ann?.note].filter(Boolean).join(" · "),
         ];
       }),
     };
@@ -691,7 +721,7 @@ export function buildSlimExportPayload(params: {
       const info = sampleMap.get(row.fileId);
       const typeLabel = row.kind === "CV" ? "CV" : row.kind === "EIS" ? "EIS" : (isCexSummary(row) ? row.summary.programTypeLabel || row.summary.programType || "未知" : "未知");
       const cond = extractRowConditionKey(row)?.label ?? "";
-      return [info?.sampleName ?? "未归类", row.fileName, typeLabel, cond, row.error || ""];
+      return [info?.sampleName ?? "未归类", row.fileName, typeLabel, cond, slimSummary(row, cutoffCycle)];
     }),
   };
 }

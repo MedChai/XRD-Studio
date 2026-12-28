@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { t as i18n } from "../../../i18n/zh";
 import { Button } from "../../../components/controls";
 import { useSelectionStore, useUiStore } from "../../../stores";
 import type { HubInboxState } from "../../../types/hub";
@@ -35,6 +36,7 @@ export function InboxWorkspace({ navigation }: { navigation: ReactNode }) {
   const inboxScopeKeys = useHubStore((s) => s.inboxScopeKeys);
   const inboxDirectKeys = useHubStore((s) => s.inboxDirectKeys);
   const selectedItemKeys = useHubStore((s) => s.selectedItemKeys);
+  const inboxReturn = useHubStore(s => s.inboxReturn);
   const drawerClusterKey = useHubStore((s) => s.drawerClusterKey);
   const magnetSampleId = useHubStore((s) => s.magnetSampleId);
   const samples = useHubStore((s) => s.samples);
@@ -106,6 +108,22 @@ export function InboxWorkspace({ navigation }: { navigation: ReactNode }) {
   // Never block cards/shortcuts with global submitting: only block when inbox isn't ready or failed.
   const busy = (!inbox && loading) || failed;
   const filtered = query.trim() || category !== "all" || test !== "all" || onlyNewActive;
+
+  useLayoutEffect(() => {
+    if (!inboxActive || !inboxReturn || loading) return;
+    const saved = inboxReturn;
+    const pack = cards.find(c => c.key === saved.packKey && c.keys.includes(saved.itemKey));
+    if (pack && !failed && pool === saved.pool && state === saved.state) {
+      if (grid.current) grid.current.scrollTop = saved.scrollTop;
+      if (drawerClusterKey !== pack.key) {
+        useHubStore.getState().setDrawerClusterKey(pack.key);
+        return;
+      }
+      const body = canvas.current?.querySelector(".hub-drawer-body");
+      if (body) body.scrollTop = saved.drawerTop;
+    }
+    useHubStore.setState({ inboxReturn: undefined });
+  }, [inboxActive, inboxReturn, loading, failed, cards, pool, state, drawerClusterKey]);
 
   function onCategory(next: InboxCategory) {
     const store = useHubStore.getState();
@@ -180,6 +198,7 @@ export function InboxWorkspace({ navigation }: { navigation: ReactNode }) {
   }, []);
 
   function keyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if ((e.target as Element).closest("[data-hub-location],.hub-locations")) return;
     if (e.key === "Escape") return escape(e);
     if (blocked(e) || e.ctrlKey || e.metaKey || e.altKey || !(e.target instanceof HTMLElement)) return;
     const store = useHubStore.getState();
@@ -277,6 +296,7 @@ export function InboxWorkspace({ navigation }: { navigation: ReactNode }) {
           }
           return (
             <ClusterCard
+              rootId={inbox?.rootId ?? rootId}
               key={pack.key}
               pack={pack}
               index={index}
@@ -290,6 +310,9 @@ export function InboxWorkspace({ navigation }: { navigation: ReactNode }) {
       </div>}
       {ready && <SampleTray key={`${pool}:${state}:${rootId}`} active={inboxActive} selected={chosen} visible={visible} busy={busy} onMeasureHeight={measureDock}/>}
     </div>
-    {!failed && drawer && <ClusterDetailDrawer pack={drawer} selected={selected} close={closeDrawer}/>}
+    {!failed && drawer && <ClusterDetailDrawer pack={drawer} selected={selected} close={closeDrawer} origin={itemKey => ({
+      label: i18n.hubActions.backInbox, pool, state, packKey: drawer.key, itemKey, onlyNew: inboxOnlyNew,
+      scrollTop: grid.current?.scrollTop ?? 0, drawerTop: canvas.current?.querySelector(".hub-drawer-body")?.scrollTop ?? 0,
+    })}/>}
   </div>;
 }

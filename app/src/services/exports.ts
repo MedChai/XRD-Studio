@@ -232,6 +232,31 @@ export async function exportCexDqdvCurves(payload: Record<string, unknown>) {
   return result.ok ? { ok: true } : { ok: false, error: result.error };
 }
 
+export async function exportCexOriginCsv(
+  commandName: "cex.dqdv_export_origin" | "cex.export_vq_origin" | "cex.compare_export_origin",
+  defaultFilename: string,
+  payload: Record<string, unknown>,
+  browserCsv?: () => string,
+): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> {
+  const filename = defaultFilename.endsWith(".csv") ? defaultFilename : `${defaultFilename}.csv`;
+  if (!isTauri) {
+    if (browserCsv) {
+      downloadText(filename, browserCsv());
+      return { ok: true };
+    }
+    const result = await engineCommand<{ csv?: string }>(commandName, { ...payload, path: filename });
+    if (result.ok && result.data?.csv) {
+      downloadText(filename, result.data.csv);
+      return { ok: true };
+    }
+    return result.ok ? { ok: true } : { ok: false, error: result.error };
+  }
+  const path = await choosePath(filename, "csv");
+  if (path == null) return { ok: false, cancelled: true };
+  const result = await engineCommand(commandName, { ...payload, path });
+  return result.ok ? { ok: true } : { ok: false, error: result.error };
+}
+
 export async function exportCexGittTable(
   defaultName: string,
   payload: Record<string, unknown>,

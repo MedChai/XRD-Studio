@@ -54,7 +54,7 @@ export function SampleHubWorkspace() {
         <SchemeSidebar/><SampleDetailPane/>
       </div> : tab === "overview" ? <SlimOverviewPage navigation={<HubNavigation/>}/> : <InboxWorkspace navigation={<HubNavigation/>}/>}
     </ArchiveUndoProvider>
-    {tab === "archive" && banner && <div className="hub-popup hub-line absolute bottom-16 left-1/2 max-w-md -translate-x-1/2" role="status">
+    {tab !== "inbox" && banner && <div className="hub-popup hub-line absolute bottom-16 left-1/2 max-w-md -translate-x-1/2" role="status">
       <span className="truncate" title={banner.message}>{banner.message}</span>
       <button className="hub-action text-[var(--accent)]" disabled={busy} onClick={() => void undoEntry(banner.id)}>{HUB_COPY.inbox.undo}</button>
       <button className="hub-action" title={t.close} onClick={dismissUndo}><X size={12}/></button>

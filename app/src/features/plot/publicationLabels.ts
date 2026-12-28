@@ -1,4 +1,10 @@
-/** 出版图固定使用英文学术用语。界面和数据文件仍保留原来的名称。 */
+/** 出版图坐标轴与图例标签映射：
+ *  - 英文模式（SCI 论文）：转换标准学术轴名与序数（1st/2nd/50th），并保留用户样品别名（不再抹为 Sample 1）。
+ *  - 中文模式（中文论文/汇报）：完整保留中文轴名与样品名。
+ */
+
+import type { DqdvUnitStyle, PlotLanguage } from "../echem/plotStyle";
+
 const AXES: Readonly<Record<string, string>> = {
   测试时间: "Time",
   电压: "Voltage",
@@ -32,6 +38,7 @@ const AXES: Readonly<Record<string, string>> = {
   相对时间: "Relative Time",
   时间平方根: "t^0.5",
   荷电状态: "SOC",
+  "dQ/dV": "dQ/dV",
 };
 const SERIES: Readonly<Record<string, string>> = {
   电压: "Voltage",
@@ -65,8 +72,33 @@ function lookup(labels: Readonly<Record<string, string>>, key: string): string |
   return Object.prototype.hasOwnProperty.call(labels, key) ? labels[key] : undefined;
 }
 
-export function ecPublicationAxis(name: string): string {
-  const [quantity, ...units] = name.split(" (");
+function toEnglishOrdinal(num: number): string {
+  const mod100 = num % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${num}th`;
+  switch (num % 10) {
+    case 1: return `${num}st`;
+    case 2: return `${num}nd`;
+    case 3: return `${num}rd`;
+    default: return `${num}th`;
+  }
+}
+
+export function normalizeDqdvUnit(text: string, dqdvUnitStyle: DqdvUnitStyle = "slash"): string {
+  const normalized = text.replace(/mAh\/\(g[·.]V\)/g, "mAh/g/V");
+  if (dqdvUnitStyle === "superscript") {
+    return normalized.replace(/mAh\/g\/V/g, "mAh g⁻¹ V⁻¹");
+  }
+  return normalized;
+}
+
+export function ecPublicationAxis(
+  name: string,
+  language: PlotLanguage = "en",
+  dqdvUnitStyle: DqdvUnitStyle = "slash",
+): string {
+  const unitFixed = normalizeDqdvUnit(name, language === "en" ? dqdvUnitStyle : "slash");
+  if (language === "zh") return unitFixed;
+  const [quantity, ...units] = unitFixed.split(" (");
   const label = lookup(AXES, quantity) ?? (HAS_HAN.test(quantity) ? "Value" : quantity);
   return [label, ...units].join(" (");
 }
@@ -75,31 +107,32 @@ export function xrdPublicationName(name: string, fallback: string): string {
   return !name.trim() || HAS_HAN.test(name) ? fallback : name;
 }
 
-export function ecPublicationNames(names: string[]): string[] {
-  const aliases = new Map<string, string>();
-  const used = new Set<string>();
+export function ecPublicationNames(names: string[], language: PlotLanguage = "en"): string[] {
+  if (language === "zh") {
+    return names.map((name) => name.trim() || "曲线");
+  }
   return names.map((name) => {
-    // 蓝电和 dQ/dV 的序列用 · 分隔文件名、圈号、方向、工步；同一文件复用同一别名。
-    const parts = name.split(" · ").map((part, index, all) => {
+    const trimmed = name.trim();
+    if (!trimmed) return "Curve";
+    // 蓝电和 dQ/dV 的序列用 · 分隔样品名、圈号、方向、工步；保留用户样品别名，仅翻译学术关键字与圈号。
+    const parts = trimmed.split(" · ").map((part, index, all) => {
       const duplicate = (index === all.length - 1 || all[index + 1] === "未平滑")
         ? part.match(/ \(\d+\)$/)?.[0] ?? "" : "";
       const text = duplicate ? part.slice(0, -duplicate.length) : part;
-      let translated = lookup(SERIES, text)
-        ?? text.replace(/^(?:第 )?(\d+) 圈$/, "Cycle $1")
-          .replace(/^工步 (\d+(?:\/\d+)?)$/, "Step $1")
-          .replace(/^第 (\d+) 段$/, "Segment $1")
-          .replace(/^GITT 充电 #(\d+)$/, "GITT Charge #$1")
-          .replace(/^GITT 放电 #(\d+)$/, "GITT Discharge #$1");
-      if (!translated.trim() || HAS_HAN.test(translated)) {
-        translated = aliases.get(text) ?? `Sample ${aliases.size + 1}`;
-        aliases.set(text, translated);
+      const direct = lookup(SERIES, text);
+      if (direct) return direct + duplicate;
+      const cycleMatch = /^(?:第\s*)?(\d+)\s*圈$/.exec(text);
+      if (cycleMatch) {
+        return toEnglishOrdinal(Number(cycleMatch[1])) + duplicate;
       }
+      const translated = text
+        .replace(/\(第\s*(\d+)\s*圈\)/g, (_, n) => `(${toEnglishOrdinal(Number(n))})`)
+        .replace(/^工步 (\d+(?:\/\d+)?)$/, "Step $1")
+        .replace(/^第 (\d+) 段$/, "Segment $1")
+        .replace(/^GITT 充电 #(\d+)$/, "GITT Charge #$1")
+        .replace(/^GITT 放电 #(\d+)$/, "GITT Discharge #$1");
       return translated + duplicate;
     });
-    const base = parts.join(" · ");
-    let unique = base;
-    for (let n = 2; used.has(unique); n += 1) unique = `${base} (${n})`;
-    used.add(unique);
-    return unique;
+    return parts.join(" · ");
   });
 }

@@ -65,7 +65,7 @@ export const COMPARE_COLORS = [
   "#e8833a", "#3aa76d", "#a855c7", "#c74b6a", "#4a90d9", "#8a8f3a",
 ];
 
-const isTauri = "__TAURI_INTERNALS__" in window;
+export const isTauri = "__TAURI_INTERNALS__" in window;
 
 /** 拆 Rust 返回的字节包,并把曲线信封还原成 Float32Array。
  *
@@ -487,6 +487,24 @@ const mockTrash: TrashItem[] = [];
  *  domain.high_ni.get 读回,行为与引擎的 domain_results 表一致。 */
 const mockDomainCache = new Map<number, HighNiResult>();
 const mockRenamed = new Map<string, string>();
+const mockCexDocs = new Map<string, {
+  id: string;
+  sha256: string;
+  filename: string;
+  path: string;
+  name: string;
+  cellId: number | null;
+  sampleId: number | null;
+  counts: { cycles: number; steps: number; records: number };
+  channel: string;
+  barcode: string;
+  batch: string;
+  note: string;
+  massMg: number | null;
+  startTime: string;
+  endTime: string;
+  programs: { name: string; startTime: string }[];
+}>();
 
 const mockProfiles: MaterialProfile[] = [
   {
@@ -911,6 +929,261 @@ async function mockCommand(
         logFile: "D:\\XRD Studio\\XRDStudio\\logs\\engine.log",
         logExists: true,
       });
+    case "cex.open": {
+      const filePath = String(payload.path ?? "D:\\demo\\NCM811-Bare_001_1.cex");
+      const filename = filePath.split(/[\\/]/).pop() || "NCM811-Bare_001_1.cex";
+      const stem = filename.replace(/\.cex$/i, "");
+      const id = `mock-cex:${stem}`;
+      const existing = mockCexDocs.get(id);
+      if (existing) return ok(existing);
+      const idx = mockCexDocs.size;
+      const doc = {
+        id,
+        sha256: `mock-sha-${idx + 1}`,
+        filename,
+        path: filePath,
+        name: stem,
+        cellId: null,
+        sampleId: null,
+        counts: { cycles: 100, steps: 300, records: 12000 },
+        channel: `001_${idx + 1}`,
+        barcode: `CELL-${idx + 1}`,
+        batch: "2026-04",
+        note: "",
+        massMg: idx === 2 ? null : Number((1.85 + idx * 0.15).toFixed(2)),
+        startTime: "2026-04-01 10:00:00",
+        endTime: "2026-04-12 18:30:00",
+        programs: [{ name: "0.1C活化3圈 + 1C长循环", startTime: "2026-04-01 10:00:00" }],
+      };
+      mockCexDocs.set(id, doc);
+      return ok(doc);
+    }
+    case "cex.close": {
+      mockCexDocs.delete(String(payload.id ?? ""));
+      return ok({});
+    }
+    case "cex.set_mass": {
+      const id = String(payload.id ?? "");
+      const doc = mockCexDocs.get(id);
+      if (!doc) return fail("文件未打开");
+      const next = { ...doc, massMg: payload.massMg == null ? null : Number(payload.massMg) };
+      mockCexDocs.set(id, next);
+      return ok(next);
+    }
+    case "cex.page": {
+      const level = String(payload.level ?? "cycles");
+      const start = Number(payload.start ?? 0);
+      const count = Number(payload.count ?? 50);
+      const id = String(payload.id ?? "");
+      const doc = mockCexDocs.get(id);
+      const total = level === "cycles" ? (doc?.counts.cycles ?? 100) : level === "steps" ? 300 : 12000;
+      const end = Math.min(total, start + count);
+      const rows = Array.from({ length: Math.max(0, end - start) }, (_, offset) => {
+        const num = start + offset + 1;
+        const decay = 1 - (num - 1) * 0.0012;
+        const sqDis = Number((205 * decay).toFixed(2));
+        const sqChg = Number((sqDis / 0.994).toFixed(2));
+        const mass = doc?.massMg ?? 1.85;
+        const qDis = Number((sqDis * mass / 1000).toFixed(4));
+        const qChg = Number((sqChg * mass / 1000).toFixed(4));
+        return {
+          number: num,
+          firstStep: (num - 1) * 3 + 1,
+          stepCount: 3,
+          firstRecord: (num - 1) * 120 + 1,
+          recordCount: 120,
+          qCharge: qChg,
+          qDischarge: qDis,
+          sqCharge: doc?.massMg == null ? null : sqChg,
+          sqDischarge: doc?.massMg == null ? null : sqDis,
+          efficiency: 99.4,
+          retention: Number((decay * 100).toFixed(2)),
+          eCharge: Number((qChg * (3.86 + (num - 1) * 0.0005)).toFixed(4)),
+          eDischarge: Number((qDis * (3.76 - (num - 1) * 0.0006)).toFixed(4)),
+          chargeTime: 3600,
+          dischargeTime: 3550,
+          chargeEndV: 4.3,
+          dischargeEndV: 2.8,
+        };
+      });
+      return ok({ start, total, rows });
+    }
+    case "cex.plot": {
+      const id = String(payload.id ?? "");
+      const kind = String(payload.kind ?? "time");
+      const doc = mockCexDocs.get(id);
+      const total = doc?.counts.cycles ?? 100;
+      const mass = doc?.massMg ?? 1.85;
+      if (kind === "voltageCapacity") {
+        const expr = String(payload.cycles ?? "1").trim() || "1";
+        const parsed = expr
+          .replace(/，/g, ",")
+          .split(",")
+          .map((tok) => tok.trim())
+          .flatMap((tok) => {
+            const m = /^(r?\d+)(?:-(\d+))?(?:s(\d+))?$/i.exec(tok);
+            if (!m) return [1];
+            const toNum = (s: string) => (s.toLowerCase().startsWith("r") ? Math.max(1, total - Number(s.slice(1)) + 1) : Number(s));
+            const a = toNum(m[1]);
+            const b = m[2] ? toNum(m[2]) : a;
+            const st = m[3] ? Math.max(1, Number(m[3])) : 1;
+            const arr: number[] = [];
+            for (let c = a; c <= b && arr.length < 30; c += st) arr.push(Math.max(1, Math.min(total, c)));
+            return arr;
+          });
+        const cycles = [...new Set(parsed.length ? parsed : [1])];
+        const dir = String(payload.direction ?? "both");
+        const series: unknown[] = [];
+        const cycleRows: unknown[] = [];
+        for (const cyc of cycles) {
+          const decay = 1 - (cyc - 1) * 0.0014;
+          const cap = 206 * decay;
+          const polShift = (cyc - 1) * 0.0008;
+          const chgPts = Array.from({ length: 61 }, (_, i) => {
+            const f = i / 60;
+            const q = Number((cap * f).toFixed(3));
+            const v = Number((3.45 + 0.72 * f + 0.09 * Math.tanh((f - 0.18) * 6) + 0.05 * Math.tanh((f - 0.78) * 8) + polShift).toFixed(4));
+            return [q, v, cyc * 1000 + i];
+          });
+          const disPts = Array.from({ length: 61 }, (_, i) => {
+            const f = i / 60;
+            const q = Number((cap * 0.992 * f).toFixed(3));
+            const v = Number((4.25 - 0.85 * f - 0.08 * Math.tanh((f - 0.22) * 7) - polShift).toFixed(4));
+            return [q, v, cyc * 1000 + 200 + i];
+          });
+          const title = `第 ${cyc} 圈`;
+          if (dir === "both" || dir === "charge") {
+            series.push({ id: `${cyc - 1}:${title} · 充电`, name: `${title} · 充电`, points: chgPts, axis: 0, dashed: false, group: title, direction: "charge", cycle: cyc });
+          }
+          if (dir === "both" || dir === "discharge") {
+            series.push({ id: `${cyc - 1}:${title} · 放电`, name: `${title} · 放电`, points: disPts, axis: 0, dashed: false, group: title, direction: "discharge", cycle: cyc });
+          }
+          const qChg = cap * mass / 1000;
+          const qDis = cap * 0.992 * mass / 1000;
+          cycleRows.push({
+            number: cyc,
+            firstStep: (cyc - 1) * 3 + 1,
+            stepCount: 3,
+            firstRecord: (cyc - 1) * 120 + 1,
+            recordCount: 120,
+            qCharge: qChg,
+            qDischarge: qDis,
+            sqCharge: Number(cap.toFixed(2)),
+            sqDischarge: Number((cap * 0.992).toFixed(2)),
+            efficiency: 99.2,
+            retention: Number((decay * 100).toFixed(2)),
+            eCharge: qChg * (3.86 + polShift),
+            eDischarge: qDis * (3.76 - polShift),
+            chargeTime: 3600,
+            dischargeTime: 3560,
+            chargeEndV: 4.3,
+            dischargeEndV: 2.8,
+          });
+        }
+        return ok({
+          series,
+          cycleRows,
+          overlay: { cycles, totalInRange: cycles.length, sampled: false, custom: true },
+        });
+      }
+      const pts = Array.from({ length: 40 }, (_, i) => [i * 90, 3.2 + Math.sin(i / 6) * 0.55 + 0.5, i + 1]);
+      return ok({
+        series: [{ id: "voltage", name: "电压", points: pts, axis: 0, dashed: false }],
+      });
+    }
+    case "cex.dqdv": {
+      const id = String(payload.id ?? "");
+      const doc = mockCexDocs.get(id);
+      const settings = (payload.settings as { gridMv?: number; smoothingMv?: number } | undefined) ?? { gridMv: 2, smoothingMv: 10 };
+      const gridMv = Number(settings.gridMv ?? 2);
+      const smoothingMv = Number(settings.smoothingMv ?? 10);
+      const rawExpr = String(payload.cycles ?? "").trim();
+      const cycles = rawExpr
+        ? rawExpr.split(",").map((s) => Math.max(1, Number(s.trim()) || 1)).slice(0, 6)
+        : [1];
+      const startBin = Math.round(3200 / gridMv);
+      const count = Math.round(1150 / gridMv);
+      const smoothFactor = 1 / (1 + smoothingMv * 0.015);
+      const results = cycles.map((cyc) => {
+        const shift = (cyc - 1) * 0.0007;
+        const chgVals: number[] = [];
+        const chgRaw: number[] = [];
+        const disVals: number[] = [];
+        const disRaw: number[] = [];
+        const recs: number[] = [];
+        for (let i = 0; i < count; i++) {
+          const v = ((startBin + i + 0.5) * gridMv) / 1000;
+          const p1 = 0.65 * Math.exp(-0.5 * ((v - (3.71 + shift)) / 0.032) ** 2);
+          const p2 = 0.42 * Math.exp(-0.5 * ((v - (4.01 + shift)) / 0.028) ** 2);
+          const p3 = 0.85 * Math.exp(-0.5 * ((v - (4.19 + shift)) / 0.024) ** 2);
+          const d1 = 0.58 * Math.exp(-0.5 * ((v - (3.64 - shift)) / 0.035) ** 2);
+          const d2 = 0.36 * Math.exp(-0.5 * ((v - (3.95 - shift)) / 0.030) ** 2);
+          const d3 = 0.72 * Math.exp(-0.5 * ((v - (4.13 - shift)) / 0.026) ** 2);
+          const jitter = Math.sin(i * 1.9) * 0.02;
+          const cRaw = 0.08 + p1 + p2 + p3 + jitter;
+          const dRaw = -(0.08 + d1 + d2 + d3 + jitter);
+          chgRaw.push(Number(cRaw.toFixed(5)));
+          chgVals.push(Number((0.08 + (p1 + p2 + p3) * smoothFactor).toFixed(5)));
+          disRaw.push(Number(dRaw.toFixed(5)));
+          disVals.push(Number(-(0.08 + (d1 + d2 + d3) * smoothFactor).toFixed(5)));
+          recs.push(cyc * 1000 + i + 1);
+        }
+        return {
+          cycle: cyc,
+          paired: true,
+          cvCapacityMah: 0.032,
+          issues: [],
+          curves: [
+            {
+              direction: "charge",
+              step: cyc * 3 - 2,
+              part: 1,
+              startBin,
+              values: chgVals,
+              rawValues: smoothingMv > 0 ? chgRaw : null,
+              records: recs,
+              firstRecord: recs[0],
+              lastRecord: recs[recs.length - 1],
+              count,
+              currentMa: 0.35,
+              capacityMah: 0.38,
+              capacitySource: "cex",
+              sampleMv: 1.8,
+              warnings: [],
+            },
+            {
+              direction: "discharge",
+              step: cyc * 3,
+              part: 1,
+              startBin,
+              values: disVals,
+              rawValues: smoothingMv > 0 ? disRaw : null,
+              records: recs,
+              firstRecord: recs[0],
+              lastRecord: recs[recs.length - 1],
+              count,
+              currentMa: -0.35,
+              capacityMah: 0.376,
+              capacitySource: "cex",
+              sampleMv: 1.8,
+              warnings: [],
+            },
+          ],
+        };
+      });
+      return ok({
+        algorithm: "cex-ica-1",
+        sha256: doc?.sha256 ?? "mock-sha",
+        total: cycles.length,
+        results,
+      });
+    }
+    case "cex.dqdv_peaks":
+      return ok({ peaks: [] });
+    case "cex.dqdv_export_origin":
+    case "cex.export_vq_origin":
+    case "cex.compare_export_origin":
+      return ok({ path: String(payload.path || "origin.csv"), rows: 100 });
     case "cex.dll_info":
       return ok({
         configuredPath: "",
@@ -1182,10 +1455,11 @@ async function mockCommand(
     case "cex.gitt_export":
       return ok({ path: String(payload.path || "cex_gitt.csv"), rows: 48 });
     case "cex.compare": {
-      const sources = (payload.sources as { id: string }[] | undefined) ?? [];
+      const sources = (payload.sources as { id: string; cycles?: string }[] | undefined) ?? [];
       if (payload.mode === "cycling") {
         const metric = String(payload.metric ?? "specificDischarge");
         const alignFromBase = Boolean(payload.alignFromBase);
+        const hideActivation = Boolean(payload.hideActivation) && !alignFromBase;
         const showEfficiency = Boolean(payload.showEfficiency);
         const unit = metric === "retention" || metric === "efficiency"
           ? "%"
@@ -1199,22 +1473,27 @@ async function mockCommand(
             : metric === "specificCharge"
               ? "充电比容量"
               : "放电比容量";
+        const startIdx = alignFromBase || hideActivation ? 3 : 0;
+        const xOffset = alignFromBase ? 3 : 0;
         const series = sources.flatMap((src, idx) => {
-          const baseVal = 185 - idx * 8;
-          const pts = Array.from({ length: 50 }, (_, i) => {
-            const cyc = i + 1;
+          const doc = mockCexDocs.get(src.id);
+          const name = doc?.name ?? `Mock-${idx + 1}`;
+          const baseVal = 192 - idx * 7;
+          const pts = Array.from({ length: 50 - startIdx }, (_, k) => {
+            const rawIdx = startIdx + k;
+            const cyc = rawIdx - xOffset + 1;
             const y = metric === "retention"
-              ? 100 - i * (0.15 + idx * 0.05)
+              ? 100 - k * (0.15 + idx * 0.05)
               : metric === "efficiency"
                 ? 99.6
-                : baseVal * (1 - i * (0.0015 + idx * 0.0005));
-            return [cyc, y, null];
+                : baseVal * (1 - k * (0.0015 + idx * 0.0005));
+            return [cyc, Number(y.toFixed(2)), null];
           });
-          const main = { id: `${src.id}:${metric}`, name: `Mock-${idx + 1}`, points: pts, axis: 0, dashed: false, group: src.id };
+          const main = { id: `${src.id}:${metric}`, name, points: pts, axis: 0, dashed: false, group: src.id };
           if (!showEfficiency) return [main];
           const ce = {
             id: `${src.id}:ce`,
-            name: `Mock-${idx + 1} · 库仑效率`,
+            name: `${name} · 库仑效率`,
             points: pts.map(([c]) => [c, 99.6, null]),
             axis: 1,
             dashed: true,
@@ -1222,25 +1501,29 @@ async function mockCommand(
           };
           return [main, ce];
         });
-        const summaryRows = sources.map((src, idx) => ({
-          id: src.id,
-          filename: `Mock-${idx + 1}.cex`,
-          name: `Mock-${idx + 1}`,
-          channel: `001_${idx + 1}`,
-          totalCycles: 50,
-          massMg: 1.5,
-          baseCycle: 4,
-          autoBaseCycle: 4,
-          baseReason: "已跳过前 3 圈活化，基准第 4 圈",
-          ice: 86.5 - idx,
-          baseSqDischarge: 185 - idx * 8,
-          baseQDischarge: (185 - idx * 8) * 0.0015,
-          endCycle: 50,
-          endSqDischarge: (185 - idx * 8) * (1 - 0.075 - idx * 0.02),
-          endQDischarge: (185 - idx * 8) * (1 - 0.075 - idx * 0.02) * 0.0015,
-          retention: 92.5 - idx * 2,
-          meanEfficiency: 99.6,
-        }));
+        const summaryRows = sources.map((src, idx) => {
+          const doc = mockCexDocs.get(src.id);
+          const name = doc?.name ?? `Mock-${idx + 1}`;
+          return {
+            id: src.id,
+            filename: doc?.filename ?? `Mock-${idx + 1}.cex`,
+            name,
+            channel: doc?.channel ?? `001_${idx + 1}`,
+            totalCycles: doc?.counts.cycles ?? 50,
+            massMg: doc?.massMg ?? 1.85,
+            baseCycle: 4,
+            autoBaseCycle: 4,
+            baseReason: "已跳过前 3 圈活化，基准第 4 圈",
+            ice: 86.5 - idx,
+            baseSqDischarge: 192 - idx * 7,
+            baseQDischarge: (192 - idx * 7) * 0.00185,
+            endCycle: 50,
+            endSqDischarge: (192 - idx * 7) * (1 - 0.075 - idx * 0.02),
+            endQDischarge: (192 - idx * 7) * (1 - 0.075 - idx * 0.02) * 0.00185,
+            retention: 92.5 - idx * 2,
+            meanEfficiency: 99.6,
+          };
+        });
         return ok({
           mode: "cycling",
           metric,
@@ -1248,11 +1531,63 @@ async function mockCommand(
           metricUnit: unit,
           showEfficiency,
           alignFromBase,
+          hideActivation,
           series,
           summaryRows,
         });
       }
-      return ok({ mode: "voltageCapacity", series: [], rows: [] });
+      const dir = String(payload.direction ?? "both");
+      const vqSeries: unknown[] = [];
+      const vqRows: unknown[] = [];
+      sources.forEach((src, idx) => {
+        const doc = mockCexDocs.get(src.id);
+        const name = doc?.name ?? `Mock-${idx + 1}`;
+        const cyc = src.cycles === "base" ? 4 : Math.max(1, Number(src.cycles) || 1);
+        const cap = 204 - idx * 9;
+        const mass = doc?.massMg ?? 1.85;
+        const chgPts = Array.from({ length: 45 }, (_, i) => {
+          const f = i / 44;
+          return [Number((cap * f).toFixed(3)), Number((3.48 + 0.78 * f + idx * 0.015).toFixed(4)), i + 1];
+        });
+        const disPts = Array.from({ length: 45 }, (_, i) => {
+          const f = i / 44;
+          return [Number((cap * 0.99 * f).toFixed(3)), Number((4.24 - 0.86 * f - idx * 0.018).toFixed(4)), i + 100];
+        });
+        const title = `${name} · 第 ${cyc} 圈`;
+        if (dir === "both" || dir === "charge") {
+          vqSeries.push({ id: `${src.id}:${cyc - 1}:${title} · 充电`, name: `${title} · 充电`, points: chgPts, axis: 0, dashed: false, group: title, direction: "charge", cycle: cyc });
+        }
+        if (dir === "both" || dir === "discharge") {
+          vqSeries.push({ id: `${src.id}:${cyc - 1}:${title} · 放电`, name: `${title} · 放电`, points: disPts, axis: 0, dashed: false, group: title, direction: "discharge", cycle: cyc });
+        }
+        const qChg = cap * mass / 1000;
+        const qDis = cap * 0.99 * mass / 1000;
+        vqRows.push({
+          id: src.id,
+          filename: doc?.filename ?? `${name}.cex`,
+          channel: doc?.channel ?? `001_${idx + 1}`,
+          barcode: "",
+          startTime: "2026-04-01 10:00:00",
+          number: cyc,
+          firstStep: 1,
+          stepCount: 3,
+          firstRecord: 1,
+          recordCount: 90,
+          qCharge: qChg,
+          qDischarge: qDis,
+          sqCharge: cap,
+          sqDischarge: cap * 0.99,
+          efficiency: 99.0,
+          retention: 100,
+          eCharge: qChg * (3.86 + idx * 0.015),
+          eDischarge: qDis * (3.76 - idx * 0.018),
+          chargeTime: 3600,
+          dischargeTime: 3560,
+          chargeEndV: 4.3,
+          dischargeEndV: 2.8,
+        });
+      });
+      return ok({ mode: "voltageCapacity", series: vqSeries, rows: vqRows });
     }
     case "meta.soft_delete": {
       const table = String(payload.table) as TrashItem["kind"];
@@ -1398,7 +1733,7 @@ async function mockCommand(
         path: String(payload.path ?? "mock_backup.xrdpkg"),
         manifest: {
           formatVersion: 1,
-          appVersion: "0.7.8",
+          appVersion: "0.8.0",
           scope: "library",
           exportedAt: new Date().toISOString(),
           includeTrash: false,
@@ -1512,6 +1847,12 @@ function fail(error: string): EngineResponse<never> {
  *  路径取不到(原文件与库内副本都不在)时返回 ok:false + 引擎的人话错误。
  */
 /** 把任意磁盘路径在资源管理器中显示(Settings 数据页/文件定位共用)。 */
+export async function locateHub(target: import("../types/hub").LocationTarget, locationKey: string, mode: "folder" | "reveal") {
+  if (!isTauri) return "browser";
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<"opened" | "revealed" | "parentOnly" | "unavailable">("hub_locate", { target, locationKey, mode });
+}
+
 export async function revealPath(
   path: string,
 ): Promise<

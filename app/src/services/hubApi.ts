@@ -3,6 +3,7 @@
 import { engineCommand } from "./engine";
 import type { EngineResponse } from "../types/engine";
 import type {
+  HubLocation, LocationTarget,
   HubLinkByFilesInput,
   HubLinkByFilesResult,
   HubIgnoreByFilesInput,
@@ -28,6 +29,10 @@ import type {
   HubXrdLink,
   HubXrdRole,
 } from "../types/hub";
+
+export function hubLocations(target: LocationTarget) {
+  return engineCommand<{ locations: HubLocation[] }>("hub.locations", { ...target });
+}
 
 export function hubLoad(params: { rootId?: number | null } = {}): Promise<EngineResponse<HubLoadPayload>> {
   return engineCommand<HubLoadPayload>("hub.load", params);

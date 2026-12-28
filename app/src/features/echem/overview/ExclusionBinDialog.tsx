@@ -1,7 +1,7 @@
 /** 性能总览「剔除站」宽浮窗：统一管理已剔除的蓝电(.cex) / CV / EIS 文件，支持搜索、改理由、批量恢复与看曲线。 */
 
 import * as Dialog from "@radix-ui/react-dialog";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   Activity,
   Check,
@@ -120,6 +120,7 @@ export function buildExclusionBinEntries(params: {
     if (ann?.excluded !== true) continue;
     const resolved = meta.resolvedByFileId?.[row.fileId];
     const matchedDigest = resolved?.matchedDigest || ann.digest || row.digest;
+    if (row.digest && coveredRowDigests.has(row.digest)) continue;
     if (matchedDigest) coveredMatchedDigests.add(matchedDigest);
     if (row.digest) coveredRowDigests.add(row.digest);
     const sampleName = sampleNameByFileId.get(row.fileId) ?? "";
@@ -207,7 +208,7 @@ export function ExclusionBinDialog({
   open,
   onOpenChange,
   initialSearch = "",
-  filterDigests,
+  filterDigests, filterFileIds,
   filterLabel = "",
   rows,
   meta,
@@ -218,6 +219,7 @@ export function ExclusionBinDialog({
   onOpenChange: (open: boolean) => void;
   initialSearch?: string;
   filterDigests?: readonly string[];
+  filterFileIds?: readonly number[];
   filterLabel?: string;
   rows: readonly OverviewRow[];
   meta: ReplicateMetaPayload;
@@ -230,18 +232,18 @@ export function ExclusionBinDialog({
   const [scope, setScope] = useState<ExclusionBinScope>("current");
   const [kindFilter, setKindFilter] = useState<ExclusionBinKindFilter>("all");
   const [search, setSearch] = useState(initialSearch);
-  const [activeDigests, setActiveDigests] = useState<readonly string[] | null>(null);
+  const [activeDigests, setActiveDigests] = useState<readonly string[] | null>(filterDigests ?? null);
   const [activeFilterLabel, setActiveFilterLabel] = useState("");
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editingReason, setEditingReason] = useState("");
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     setSearch(initialSearch);
-    setActiveDigests(filterDigests && filterDigests.length > 0 ? filterDigests : null);
-    setActiveFilterLabel(filterDigests && filterDigests.length > 0 ? filterLabel : "");
+    setActiveDigests(filterDigests ?? null);
+    setActiveFilterLabel(filterDigests ? filterLabel : "");
     setKindFilter("all");
     setSelectedKeys(new Set());
     setEditingKey(null);
@@ -249,25 +251,29 @@ export function ExclusionBinDialog({
   }, [open, initialSearch, filterDigests, filterLabel]);
 
   const built = useMemo(
-    () => buildExclusionBinEntries({ rows, meta, sampleNameByFileId, scope }),
-    [rows, meta, sampleNameByFileId, scope],
+    () => {
+      const ids = activeDigests && filterFileIds ? new Set(filterFileIds) : null;
+      return buildExclusionBinEntries({ rows: ids ? rows.filter(r => ids.has(r.fileId)) : rows, meta, sampleNameByFileId, scope });
+    },
+    [rows, meta, sampleNameByFileId, scope, activeDigests, filterFileIds],
   );
 
   // 当前范围为空但全部历史有记录时，打开时自动切到全部历史，避免扑空
   useEffect(() => {
-    if (open && !initialSearch && !activeDigests?.length && built.currentCount === 0 && built.allCount > 0 && scope === "current") {
+    if (open && !initialSearch && activeDigests == null && built.currentCount === 0 && built.allCount > 0 && scope === "current") {
       setScope("all");
     }
   }, [open, initialSearch, activeDigests, built.currentCount, built.allCount, scope]);
 
   const activeDigestSet = useMemo(
-    () => (activeDigests && activeDigests.length > 0 ? new Set(activeDigests) : null),
+    () => (activeDigests ? new Set(activeDigests) : null),
     [activeDigests],
   );
 
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLocaleLowerCase();
     return built.entries.filter((entry) => {
+      if (activeDigestSet && filterFileIds && !entry.row) return false;
       if (activeDigestSet && !activeDigestSet.has(entry.digest) && !activeDigestSet.has(entry.matchedDigest)) {
         return false;
       }
@@ -282,7 +288,7 @@ export function ExclusionBinDialog({
         entry.note,
       ].some((s) => s && s.toLocaleLowerCase().includes(q));
     });
-  }, [built.entries, activeDigestSet, kindFilter, search]);
+  }, [built.entries, activeDigestSet, filterFileIds, kindFilter, search]);
 
   const visibleKeys = useMemo(() => filteredEntries.map((e) => e.key), [filteredEntries]);
   const selectedEntries = useMemo(
@@ -362,6 +368,7 @@ export function ExclusionBinDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/30 backdrop-blur-[3px]" />
         <Dialog.Content
+          aria-describedby={undefined}
           data-exclusion-bin-dialog="true"
           className="fixed left-1/2 top-1/2 z-50 flex max-h-[82vh] w-[92vw] max-w-[960px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--divider)] bg-[var(--bg-elevated)] text-[12px] text-[var(--text-primary)] shadow-[var(--shadow-dialog)] backdrop-blur-2xl"
         >
@@ -371,7 +378,7 @@ export function ExclusionBinDialog({
               <Trash2 size={16} className="text-[var(--danger)]" />
               <span>剔除站</span>
               <span className="rounded-full bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--danger)]">
-                {built.currentCount}
+                {filteredEntries.length}
               </span>
             </Dialog.Title>
             <Dialog.Close asChild>
@@ -447,7 +454,7 @@ export function ExclusionBinDialog({
                   }}
                   className="inline-flex items-center gap-1 rounded-full border border-[color-mix(in_srgb,var(--accent)_38%,var(--divider))] bg-[var(--selected)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:opacity-85"
                 >
-                  <span>仅看{activeFilterLabel ? `「${activeFilterLabel}」` : "该组"}被剔除的 {activeDigestSet.size} 份 · 查看全部</span>
+                  <span>仅看{activeFilterLabel ? `「${activeFilterLabel}」` : "该组"}被剔除的 {filteredEntries.length} 份 · 查看全部</span>
                   <X size={11} />
                 </button>
               )}

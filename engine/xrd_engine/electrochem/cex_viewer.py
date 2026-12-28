@@ -18,6 +18,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain, pairwise
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -655,7 +656,7 @@ class CexViewer:
                 if normalized and not mass:
                     continue
                 scale = 1000 / mass if normalized else 1
-                unit = "mAh/(g·V)" if normalized else "mAh/V"
+                unit = "mAh/g/V" if normalized else "mAh/V"
                 for cycle in cycles:
                     result = self._dqdv_cycle(doc, cycle - 1, settings)
                     for curve in result["curves"]:
@@ -680,6 +681,271 @@ class CexViewer:
         except OSError as exc:
             raise CexError(f"无法保存 dQ/dV 曲线：{exc}") from exc
         return {"path": str(target), "rows": written}
+
+    def export_dqdv_origin(self, p: dict, target: Path) -> dict:
+        """导出公共电压轴对齐的 dQ/dV Origin 3 行表头宽表 CSV（Long Name / Units / Comments）。"""
+        if target.suffix.lower() != ".csv":
+            raise CexError("Origin 宽表须保存为 CSV 文件")
+        settings = DqdvSettings.read(p.get("settings"))
+        absolute = p.get("absolute") is True
+        normalized = p.get("normalized") is True
+        allowed = p.get("direction", "both")
+        if allowed not in {"both", "charge", "discharge"}:
+            raise CexError("请选择充电、放电或充放电")
+        unit = "mAh/g/V" if normalized else "mAh/V"
+
+        columns_data: list[tuple[str, str, int, list[float]]] = []
+        min_bin: int | None = None
+        max_bin: int | None = None
+
+        for source in p.get("sources") or []:
+            doc = self._document(source.get("id"))
+            if source.get("sha256") and source.get("sha256") != doc.digest:
+                raise CexError("CEX 快照已变更，请重新计算后再导出")
+            cycles = source.get("cycles")
+            if not isinstance(cycles, list) or any(
+                type(cycle) is not int or not 1 <= cycle <= doc.info["counts"]["cycles"] for cycle in cycles
+            ):
+                raise CexError("选择的 dQ/dV 导出循环无效")
+            override = source.get("massOverrideMg")
+            if override is not None and (type(override) not in {float, int} or not math.isfinite(override) or override <= 0):
+                raise CexError("归一化质量必须是大于零的有限数值")
+            mass = override if override is not None else doc.info.get("massMg")
+            if normalized and not mass:
+                continue
+            scale = 1000 / mass if normalized else 1
+            label = str(source.get("displayName") or doc.info["name"])
+            for cycle in dict.fromkeys(cycles):
+                result = self._dqdv_cycle(doc, cycle - 1, settings)
+                for curve in result["curves"]:
+                    if allowed not in {"both", curve["direction"]}:
+                        continue
+                    factor = -scale if absolute and curve["direction"] == "discharge" else scale
+                    start_bin = int(curve["startBin"])
+                    vals = [factor * y for y in curve["values"]]
+                    if not vals:
+                        continue
+                    end_bin = start_bin + len(vals)
+                    min_bin = start_bin if min_bin is None else min(min_bin, start_bin)
+                    max_bin = end_bin if max_bin is None else max(max_bin, end_bin)
+                    dir_short = "Chg" if curve["direction"] == "charge" else "Dis"
+                    col_name = f"{label}_C{cycle}_{dir_short}"
+                    comment = f"{doc.info['filename']} · Cycle {cycle} · {curve['direction']}"
+                    columns_data.append((col_name, comment, start_bin, vals))
+
+        if not columns_data or min_bin is None or max_bin is None:
+            raise CexError("没有可导出的 dQ/dV 曲线")
+
+        n_rows = max_bin - min_bin
+        long_names = ["Voltage", *[c[0] for c in columns_data]]
+        units = ["V", *([unit] * len(columns_data))]
+        comments = [
+            f"grid={settings.grid_mv}mV smooth={settings.smoothing_mv}mV",
+            *[c[1] for c in columns_data],
+        ]
+
+        def row_iter():
+            for i in range(n_rows):
+                bin_idx = min_bin + i
+                v = round((bin_idx + 0.5) * settings.grid_mv / 1000, 6)
+                row: list[Any] = [v]
+                for _, _, start_bin, vals in columns_data:
+                    offset = bin_idx - start_bin
+                    row.append(vals[offset] if 0 <= offset < len(vals) else "")
+                yield row
+
+        try:
+            written = _write_origin_csv(target, long_names, units, comments, row_iter())
+        except OSError as exc:
+            raise CexError(f"无法保存 dQ/dV Origin 宽表：{exc}") from exc
+        return {"path": str(target), "rows": written, "unit": unit, "columns": len(long_names)}
+
+    def dqdv_peaks(self, p: dict) -> dict:
+        """复用 electrochem/peaks.py 在给定电压窗口集合上检出相变峰。"""
+        from .dqdv import DQDVResult
+        from .peaks import PeakParams, PeakWindow, detect_window_peaks
+
+        doc = self._document(p.get("id"))
+        settings = DqdvSettings.read(p.get("settings"))
+        cycle = int(p.get("cycle", 1))
+        total = doc.info["counts"]["cycles"]
+        if not 1 <= cycle <= total:
+            raise CexError("循环序号超出文件范围")
+        raw_windows = p.get("windows") or []
+        windows = [
+            PeakWindow(
+                key=str(w.get("key") or f"W{i + 1}"),
+                label=str(w.get("label") or f"Peak {i + 1}"),
+                v_lo=float(w["from"]),
+                v_hi=float(w["to"]),
+            )
+            for i, w in enumerate(raw_windows)
+            if isinstance(w, dict) and float(w.get("to", 0)) > float(w.get("from", 0))
+        ]
+        if not windows:
+            return {"peaks": []}
+        result = self._dqdv_cycle(doc, cycle - 1, settings)
+        params = PeakParams(windows=windows)
+        peaks_out: list[dict] = []
+        for curve in result["curves"]:
+            vals = np.asarray(curve["values"], dtype=np.float64)
+            if vals.size < 10:
+                continue
+            v = (int(curve["startBin"]) + np.arange(vals.size, dtype=np.float64) + 0.5) * settings.grid_mv / 1000.0
+            dqdv_arr = np.abs(vals)
+            dqdv_res = DQDVResult(
+                direction=str(curve["direction"]),
+                v=v,
+                dqdv=dqdv_arr,
+                q_grid=np.zeros_like(v),
+                per_gram=False,
+                q_total=float(curve.get("capacityMah") or 0.0),
+                n_records=int(curve["count"]),
+                n_monotonic=int(vals.size),
+            )
+            for win in windows:
+                found = detect_window_peaks(dqdv_res, win, params=params, cycle=cycle)
+                if found:
+                    best = found[0]
+                    peaks_out.append({
+                        **best.to_dict(),
+                        "label": win.label,
+                        "step": curve["step"],
+                    })
+        return {"peaks": peaks_out}
+
+    def export_vq_origin(self, p: dict, target: Path) -> dict:
+        """导出原始全分辨率（不降采样）成对 (Q, V) Origin 3 行表头宽表 CSV。"""
+        if target.suffix.lower() != ".csv":
+            raise CexError("Origin 宽表须保存为 CSV 文件")
+        sources = p.get("sources") or []
+        if not sources:
+            raise CexError("请选择需要导出的蓝电文件")
+        direction_filter = str(p.get("direction") or "both")
+        if direction_filter not in {"both", "charge", "discharge"}:
+            raise CexError("请选择充电、放电或充放电")
+        directions = ("charge", "discharge") if direction_filter == "both" else (direction_filter,)
+        ignore_rest = bool(p.get("ignoreRest", True))
+
+        pairs: list[tuple[str, str, list[float], list[float | None]]] = []
+        for source in sources:
+            doc = self._document(source["id"])
+            file = self._file(doc)
+            total = file.counts["cycles"]
+            if total <= 0:
+                continue
+            raw_expr = str(source.get("cycles") or p.get("cycles") or "1").strip()
+            if raw_expr.lower() == "base":
+                auto_base, _ = self._activation_base(doc, file)
+                indices = [(auto_base - 1) if auto_base and 1 <= auto_base <= total else 0]
+            else:
+                indices = cycle_indices(raw_expr, total)
+            label = str(source.get("label") or doc.info["name"])
+            for idx in indices:
+                for direction in directions:
+                    first, end = file.cycle_span(idx, direction)
+                    if ignore_rest:
+                        while end > first and file.step_mode(end - 1) == REST_MODE:
+                            end -= 1
+                    spans = [span for step in range(first, end) if (span := file.step_span(step))[0] < span[1]]
+                    if not spans:
+                        continue
+                    start, stop = spans[0][0], spans[-1][1]
+                    q_col = RECORD_COLUMNS["specificCapacity"]
+                    v_col = RECORD_COLUMNS["voltage"]
+                    qs: list[float] = []
+                    vs: list[float | None] = []
+                    for rec_idx in range(start, stop):
+                        qv = file.value(q_col, rec_idx)
+                        if qv is None:
+                            continue
+                        qs.append(qv)
+                        vs.append(file.value(v_col, rec_idx))
+                    if not qs:
+                        continue
+                    dir_short = "Chg" if direction == "charge" else "Dis"
+                    tag = f"{label}_C{idx + 1}_{dir_short}"
+                    comment = f"{doc.info['filename']} · Cycle {idx + 1} · {direction}"
+                    pairs.append((tag, comment, qs, vs))
+
+        if not pairs:
+            raise CexError("所选文件没有可导出的全分辨率比容量–电压数据（请确认已设置活性物质质量）")
+
+        max_rows = max(len(item[2]) for item in pairs)
+        long_names: list[str] = []
+        units: list[str] = []
+        comments: list[str] = []
+        for tag, comment, _, _ in pairs:
+            long_names.extend([f"Q_{tag}", f"V_{tag}"])
+            units.extend(["mAh/g", "V"])
+            comments.extend([comment, comment])
+
+        def row_iter():
+            for i in range(max_rows):
+                row: list[Any] = []
+                for _, _, qs, vs in pairs:
+                    if i < len(qs):
+                        row.append(qs[i])
+                        row.append("" if vs[i] is None else vs[i])
+                    else:
+                        row.extend(["", ""])
+                yield row
+
+        try:
+            written = _write_origin_csv(target, long_names, units, comments, row_iter())
+        except OSError as exc:
+            raise CexError(f"无法保存 V-Q Origin 宽表：{exc}") from exc
+        return {"path": str(target), "rows": written, "columns": len(long_names)}
+
+    def export_compare_origin(self, p: dict, target: Path) -> dict:
+        """导出循环性能对比逐圈宽表 Origin CSV（Cycle, SampleA_DisCap, SampleA_CE, ...）。"""
+        if target.suffix.lower() != ".csv":
+            raise CexError("Origin 宽表须保存为 CSV 文件")
+        sources = p.get("sources") or []
+        if not sources:
+            raise CexError("请选择需要导出的对比文件")
+        rendered = self._compare_cycling(sources, p)
+        labels = {str(s["id"]): str(s.get("label") or "") for s in sources if isinstance(s, dict) and s.get("id")}
+        cycle_set: set[int] = set()
+        for s in rendered["series"]:
+            for pt in s["points"]:
+                cycle_set.add(int(pt[0]))
+        cycles = sorted(cycle_set)
+        if not cycles:
+            raise CexError("没有可导出的循环对比数据")
+
+        align = bool(rendered.get("alignFromBase"))
+        hide_act = bool(rendered.get("hideActivation"))
+        long_names = ["Formal Cycle" if align else "Cycle"]
+        units = [""]
+        comments = ["Aligned formal cycle" if align else ("Activation hidden" if hide_act else "Cycle number")]
+        series_maps: list[dict[int, Any]] = []
+        for s in rendered["series"]:
+            doc_id = str(s.get("group") or str(s["id"]).split(":")[0])
+            base_label = labels.get(doc_id) or str(s["name"]).split(" · ")[0]
+            if s["axis"] == 1:
+                long_names.append(f"{base_label}_CE")
+                units.append("%")
+                comments.append(f"{base_label} · Coulombic Efficiency")
+            else:
+                long_names.append(f"{base_label}_{rendered['metric']}")
+                units.append(str(rendered["metricUnit"]))
+                comments.append(f"{base_label} · {rendered['metricLabel']}")
+            series_maps.append({int(pt[0]): pt[1] for pt in s["points"]})
+
+        def row_iter():
+            for cyc in cycles:
+                row: list[Any] = [cyc]
+                for mp in series_maps:
+                    val = mp.get(cyc)
+                    row.append("" if val is None else val)
+                yield row
+
+        try:
+            written = _write_origin_csv(target, long_names, units, comments, row_iter())
+        except OSError as exc:
+            raise CexError(f"无法保存循环对比 Origin 宽表：{exc}") from exc
+        return {"path": str(target), "rows": written, "columns": len(long_names)}
 
     def _linked_cell_id(self, doc: Document) -> int | None:
         cell_id = doc.info.get("cellId")
@@ -1198,14 +1464,17 @@ class CexViewer:
                 else min(DISPLAY_POINTS, max(80, 24000 // count))
             )
             series = []
+            cycle_rows = []
             for idx in render_indices:
                 title = f"第 {idx + 1} 圈"
-                curves, _ = _cycle_series(
+                curves, row = _cycle_series(
                     file, idx, title, ignore_rest, point_limit, preview=preview, directions=directions,
                 )
                 series.extend({**s, "id": f"{idx}:{s['name']}"} for s in curves)
+                cycle_rows.append(row)
             return {
                 "series": series,
+                "cycleRows": cycle_rows,
                 "overlay": {
                     "cycles": [idx + 1 for idx in render_indices],
                     "totalInRange": total_in_range,
@@ -1290,9 +1559,14 @@ class CexViewer:
         selected = []
         for source in sources:
             doc = self._document(source["id"])
-            indices = cycle_indices(
-                source.get("cycles") or p.get("cycles") or "r1", doc.info["counts"]["cycles"],
-            )
+            total = doc.info["counts"]["cycles"]
+            raw_expr = str(source.get("cycles") or p.get("cycles") or "1").strip()
+            if raw_expr.lower() == "base":
+                file = self._file(doc)
+                auto_base, _ = self._activation_base(doc, file)
+                indices = [(auto_base - 1) if auto_base and 1 <= auto_base <= total else 0] if total > 0 else []
+            else:
+                indices = cycle_indices(raw_expr, total)
             selected.extend((doc, index) for index in indices)
         if not selected:
             raise CexError("选中的文件没有可对比的循环")
@@ -1326,6 +1600,7 @@ class CexViewer:
         col_key, metric_label, metric_unit = metric_map[metric]
         show_efficiency = bool(p.get("showEfficiency")) and metric not in {"retention", "efficiency"}
         align_from_base = bool(p.get("alignFromBase"))
+        hide_activation = bool(p.get("hideActivation")) and not align_from_base
         global_expr = str(p.get("cycles") or "").strip()
 
         series: list[dict] = []
@@ -1348,9 +1623,10 @@ class CexViewer:
 
             base_idx = base_cycle - 1 if base_cycle is not None else None
             x_offset = base_idx if align_from_base and base_idx is not None else 0
-            filtered_indices = [idx for idx in indices if idx >= x_offset]
+            min_idx = base_idx if (align_from_base or hide_activation) and base_idx is not None else 0
+            filtered_indices = [idx for idx in indices if idx >= min_idx]
             if not filtered_indices:
-                base_reason = f"所选圈均早于正式基准 C{base_cycle}，对齐后无可绘制的循环。{base_reason}"
+                base_reason = f"所选圈均早于正式基准 C{base_cycle}，跳过活化后无可绘制的循环。{base_reason}"
 
             summary = summarize_cycling_metrics(
                 file,
@@ -1435,6 +1711,7 @@ class CexViewer:
             "metricUnit": metric_unit,
             "showEfficiency": show_efficiency,
             "alignFromBase": align_from_base,
+            "hideActivation": hide_activation,
             "series": series,
             "summaryRows": summary_rows,
         }
@@ -1953,8 +2230,12 @@ def _cycle_series(
             row[f"sq{suffix}"] = file.value(RECORD_COLUMNS["specificCapacity"], stop - 1)
         points = _record_points(file, start, stop, "specificCapacity", "voltage", limit, preview=preview)
         if points:
-            curves.append({**_series(f"{title} · {name}", points, 0, dashed=direction == "discharge"),
-                           "group": title})
+            curves.append({
+                **_series(f"{title} · {name}", points, 0, dashed=False),
+                "group": title,
+                "direction": direction,
+                "cycle": index + 1,
+            })
     if ignore_rest and row["qCharge"] and row["qDischarge"] is not None:
         row["efficiency"] = row["qDischarge"] / row["qCharge"] * 100
     return curves, row
@@ -1967,6 +2248,32 @@ def _export_indices(file: CexFile, level: str, expression: str):
     if level == "cycles":
         return indices
     return chain.from_iterable(range(*file.cycle_span(index, level)) for index in indices)
+
+
+def _write_origin_csv(
+    target: Path,
+    long_names: list[str],
+    units: list[str],
+    comments: list[str],
+    rows,
+) -> int:
+    """原子写出标准 Origin 3 行表头 CSV（Long Name / Units / Comments，UTF-8 BOM）。"""
+    staging = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    written = 0
+    try:
+        with staging.open("x", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream, delimiter=",")
+            writer.writerow(long_names)
+            writer.writerow(units)
+            writer.writerow(comments)
+            for row in rows:
+                writer.writerow(row)
+                written += 1
+        staging.replace(target)
+        return written
+    finally:
+        with suppress(OSError):
+            staging.unlink(missing_ok=True)
 
 
 def _write_table(target: Path, suffix: str, header: list[str], rows) -> int:

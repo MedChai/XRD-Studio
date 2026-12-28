@@ -2,7 +2,6 @@ import * as Popover from "@radix-ui/react-popover";
 import { memo, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  Copy,
   ExternalLink,
   MoreHorizontal,
   Pin,
@@ -11,6 +10,7 @@ import {
   Trash2,
   Unlink,
 } from "lucide-react";
+import { LocalLocations, LocationMenu, locationContext } from "./LocalLocations";
 import { t } from "../../i18n";
 import type { HubEcLink, HubEcRole, HubXrdLink } from "../../types/hub";
 import {
@@ -148,7 +148,9 @@ export interface ArchiveRecordCardProps {
   onExclude?: (link: HubEcLink) => void;
   onUnlink: (link: HubEcLink) => void;
   onMoveRole: (link: HubEcLink, role: HubEcRole) => void;
-  onCopyPath: (link: HubEcLink) => void;
+  selected?: boolean;
+  selecting?: boolean;
+  onSelect?: () => void;
   onRetry?: () => void;
 }
 
@@ -302,7 +304,7 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
   onExclude,
   onUnlink,
   onMoveRole,
-  onCopyPath,
+  selected, selecting, onSelect,
   onRetry,
 }: ArchiveRecordCardProps) {
   const fid = link.currentFileId;
@@ -318,6 +320,8 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
         focused ? "hub-archive-card-focused" : "",
         offline ? "hub-archive-card-offline" : "",
       ].filter(Boolean).join(" ")}
+      onContextMenu={e => { if (e.currentTarget.contains(e.target as Node)) { e.preventDefault(); setMenuOpen(true); } }}
+      onDoubleClick={e => { if (!offline && e.currentTarget.contains(e.target as Node) && !(e.target as Element).closest("button,input,select,label")) onOpenCurve(link); }}
       data-archive-record-row={link.digest}
       data-archive-file-id={fid ?? undefined}
       data-archive-change-kind={changeKind}
@@ -328,6 +332,8 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
     >
       <div className="hub-archive-card-head">
         <div className="flex min-w-0 flex-1 items-center gap-0.5">
+          {onSelect && <input className="hub-checkbox hub-archive-check" type="checkbox" aria-label={link.lastFileName}
+            data-active={selecting || undefined} checked={!!selected} onChange={onSelect}/>}
           <button
             type="button"
             className={`hub-action h-[22px] w-[22px] shrink-0 p-0 ${link.isPrimary ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"}`}
@@ -340,10 +346,10 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
           <button
             type="button"
             className="min-w-0 truncate text-left text-[12px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent)]"
-            title={link.lastRelPath || link.lastFileName}
+            title={link.currentPath || link.lastRelPath || link.lastFileName}
             onClick={() => onOpenCurve(link)}
           >
-            {link.lastFileName}
+            {link.currentPath?.split(/[\\/]/).pop() || link.lastFileName}
           </button>
           {isRep && <span className="hub-inline-chip hub-inline-chip-rep" title={ap.representative} data-archive-rep-badge="true">★</span>}
           {changeKind === "new" && (
@@ -432,14 +438,8 @@ export const ArchiveRecordCard = memo(function ArchiveRecordCard({
                     ))}
                   </select>
                 </div>
-                <button
-                  type="button"
-                  className="flex items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--hover)]"
-                  onClick={() => { setMenuOpen(false); onCopyPath(link); }}
-                >
-                  <Copy size={12} />
-                  {ap.copyPath}
-                </button>
+                <LocalLocations action="reveal" target={{ linkDigest: link.digest }} />
+                <LocalLocations action="copy" target={{ linkDigest: link.digest }} />
                 {!offline && onExclude && (
                   <button
                     type="button"
@@ -482,7 +482,8 @@ export const XrdArchiveCard = memo(function XrdArchiveCard({
   onUnlink: (link: HubXrdLink) => void;
 }) {
   return (
-    <article className="hub-archive-card" data-archive-xrd-card={link.id}>
+    <article className="hub-archive-card" onContextMenu={locationContext}
+      onDoubleClick={e => { if (e.currentTarget.contains(e.target as Node) && !(e.target as Element).closest("button")) onOpen(link.datasetId); }} data-archive-xrd-card={link.id}>
       <div className="hub-archive-card-head">
         <div className="flex min-w-0 flex-1 items-center gap-0.5">
           <button
@@ -511,15 +512,9 @@ export const XrdArchiveCard = memo(function XrdArchiveCard({
             <ExternalLink size={11} />
             {ap.curveShort}
           </button>
-          <button
-            type="button"
-            className="hub-action h-[22px] w-[22px] p-0 text-[var(--text-secondary)] hover:text-[var(--danger)]"
-            title={copy.xrd.unlink}
-            aria-label={copy.xrd.unlink}
-            onClick={() => onUnlink(link)}
-          >
-            <Unlink size={12} />
-          </button>
+          <LocationMenu target={{ datasetId: link.datasetId }}>
+            <Popover.Close className="hub-action text-[var(--danger)]" onClick={() => onUnlink(link)}><Unlink size={12}/>{copy.xrd.unlink}</Popover.Close>
+          </LocationMenu>
         </div>
       </div>
 

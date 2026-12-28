@@ -68,7 +68,7 @@ from ..services.data_store import DataStore, sha256_of_file
 from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.7.8"
+ENGINE_VERSION = "0.8.0"
 
 
 class EngineError(Exception):
@@ -2351,6 +2351,11 @@ class Engine:
 
     # ---------- Item 17: 总样品库 ----------
 
+    def _cmd_hub_locations(self, p: dict) -> dict:
+        from ..electrochem.hub_locations import locations
+
+        return locations(self.hub_store, self.store, p)
+
     def _cmd_hub_load(self, p: dict) -> dict:
         return self.hub_store.load(p)
 
@@ -2562,6 +2567,21 @@ class Engine:
     def _cmd_cex_dqdv_export_curves(self, p: dict) -> dict:
         target = self._export_target(p.get("path"), "cex_dqdv_curves.csv", bool(p.get("overwrite")))
         return self.cex.export_dqdv_curves(p, target)
+
+    def _cmd_cex_dqdv_export_origin(self, p: dict) -> dict:
+        target = self._export_target(p.get("path"), "cex_dqdv_origin.csv", bool(p.get("overwrite")))
+        return self.cex.export_dqdv_origin(p, target)
+
+    def _cmd_cex_dqdv_peaks(self, p: dict) -> dict:
+        return self.cex.dqdv_peaks(p)
+
+    def _cmd_cex_export_vq_origin(self, p: dict) -> dict:
+        target = self._export_target(p.get("path"), "cex_vq_origin.csv", bool(p.get("overwrite")))
+        return self.cex.export_vq_origin(p, target)
+
+    def _cmd_cex_compare_export_origin(self, p: dict) -> dict:
+        target = self._export_target(p.get("path"), "cex_compare_origin.csv", bool(p.get("overwrite")))
+        return self.cex.export_compare_origin(p, target)
 
     def _cmd_cex_gitt_detect(self, p: dict) -> dict:
         return self.cex.gitt_detect(p)

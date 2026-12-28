@@ -623,6 +623,7 @@ test('Item 28 R1: annotateCells exclude/undo immediately updates SchemeSidebar b
   const Icon = () => null;
   const Empty = () => null;
   const schemeSidebarMod = loadTs('features/hub/SchemeSidebar.tsx', {
+    './LocalLocations': { LocalLocations: () => null },
     '@radix-ui/react-popover': {
       Root: ({ children }) => React.createElement(React.Fragment, null, children),
       Trigger: ({ children, ...props }) => React.createElement('button', props, children),
@@ -740,7 +741,7 @@ test('Item 28: inbox UI exposes folder icon, new badge, drawer chip and only-new
   const workspace = readFileSync(path.join(SRC, 'features/hub/inbox/InboxWorkspace.tsx'), 'utf8');
   const copy = readFileSync(path.join(SRC, 'features/hub/copy.ts'), 'utf8');
 
-  assert.match(card, /<Folder size=\{12\}/);
+  assert.match(card, /<LocalLocations compact action="folder"/);
   assert.match(card, /data-pack-new-badge="true"/);
   assert.match(card, /HUB_COPY\.inbox\.newBadge\(p\.newCount\)/);
   assert.match(drawer, /data-drawer-new-chip="true"/);

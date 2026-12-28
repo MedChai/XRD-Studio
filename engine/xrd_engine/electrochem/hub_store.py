@@ -1042,7 +1042,7 @@ class HubStore:
         file_rows = self.db.query_all(
             f"""SELECT id, key, path, kind, size, mtime_ns, digest, seen_digest
                 FROM ec_watch_files
-                WHERE root_id = ? AND kind IN ({placeholders}) AND {scope_sql}""",
+                WHERE root_id = ? AND key IS NOT NULL AND kind IN ({placeholders}) AND {scope_sql}""",
             (root_id, *_SUPPORTED_KINDS, *scope_args),
         )
         if file_ids:
@@ -1221,6 +1221,7 @@ class HubStore:
                JOIN projects p ON s.project_id = p.id
                LEFT JOIN batches b ON d.batch_id = b.id AND b.deleted_at IS NULL
                WHERE d.deleted_at IS NULL AND s.deleted_at IS NULL AND p.deleted_at IS NULL
+                 AND (d.batch_id IS NULL OR b.id IS NOT NULL)
                ORDER BY xl.is_primary DESC, xl.id ASC"""
         )
         return [
@@ -1800,7 +1801,7 @@ class HubStore:
                            updated_at = excluded.updated_at""",
                     (
                         digest, sample_id, kind, role,
-                        root_key, rel_key, rel_path, file_name,
+                        root_key if item.get("lastRootKey") is None else str(item["lastRootKey"]), rel_key, rel_path, file_name,
                         size, mtime_ns, summary_json, summary_updated_at,
                         now, now,
                     ),
@@ -2028,6 +2029,12 @@ class HubStore:
             for fid in ids:
                 row = files.get(fid)
                 digest = (row["digest"] or "").strip().lower() if row else ""
+                expected = p.get("expectedDigests")
+                if expected is not None:
+                    exp_val = expected.get(str(fid)) if isinstance(expected, dict) else None
+                    if not isinstance(exp_val, str) or exp_val.strip().lower() != digest:
+                        missing.append(fid)
+                        continue
                 if not _DIGEST_RE.fullmatch(digest) or not row["path"]:
                     missing.append(fid)
                     continue
@@ -2073,7 +2080,15 @@ class HubStore:
                 continue
             if prior:
                 moved += 1
-                if p.get("overwriteExisting") is not True:
+                confirmed = p.get("confirmedOwners")
+                confirmed_owner = confirmed.get(str(item.get("fileId"))) if isinstance(confirmed, dict) else None
+                if p.get("overwriteExisting") is not True or (
+                    confirmed is not None and (
+                        not isinstance(confirmed, dict)
+                        or isinstance(confirmed_owner, bool)
+                        or confirmed_owner != prior["id"]
+                    )
+                ):
                     result["conflicts"].append({
                         "fileId": item.get("fileId"), "digest": item["digest"], "fileName": item.get("fileName", ""),
                         "currentSampleId": prior["id"], "currentSampleName": prior["name"],
@@ -2575,6 +2590,7 @@ class HubStore:
                JOIN projects p ON s.project_id = p.id
                LEFT JOIN batches b ON d.batch_id = b.id AND b.deleted_at IS NULL
                WHERE d.deleted_at IS NULL AND s.deleted_at IS NULL AND p.deleted_at IS NULL
+                 AND (d.batch_id IS NULL OR b.id IS NOT NULL)
                ORDER BY d.imported_at DESC, d.id DESC"""
         )
         xrd_items: list[dict] = []
@@ -2646,7 +2662,9 @@ class HubStore:
             """SELECT COUNT(*) FROM datasets d
                JOIN samples s ON d.sample_id = s.id
                JOIN projects p ON s.project_id = p.id
+               LEFT JOIN batches b ON d.batch_id = b.id AND b.deleted_at IS NULL
                WHERE d.deleted_at IS NULL AND s.deleted_at IS NULL AND p.deleted_at IS NULL
+                 AND (d.batch_id IS NULL OR b.id IS NOT NULL)
                  AND NOT EXISTS (SELECT 1 FROM hub_xrd_links xl WHERE xl.dataset_id = d.id)
                  AND NOT EXISTS (SELECT 1 FROM hub_inbox_ignores hi WHERE hi.item_key = 'xrd:' || d.id)"""
         )

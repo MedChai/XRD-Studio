@@ -27,7 +27,7 @@ async function restoreLink(link: Link, rootId: number | null) {
   if (s.rootId !== rootId || s.ecLinks.some(l => l.digest === link.digest || l.currentDigest === link.digest) ||
       s.ignores.some(i => i.digest === link.digest)) return false;
   const res = await hubEcLink({ sampleId, rootId, items: [{ digest: link.digest, kind: link.kind, role: link.role,
-    relativePath: link.lastRelPath, fileName: link.lastFileName, size: link.lastSize, mtimeNs: link.lastMtimeNs, summary: link.summary }] });
+    lastRootKey: link.lastRootKey, relativePath: link.lastRelPath, fileName: link.lastFileName, size: link.lastSize, mtimeNs: link.lastMtimeNs, summary: link.summary }] });
   return res.ok && ((!isPrimary && !note) || (await hubEcUpdate({ rootId, digest: link.digest, isPrimary, note })).ok);
 }
 

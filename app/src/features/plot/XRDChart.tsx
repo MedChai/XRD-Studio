@@ -13,7 +13,7 @@
 
 import { memo, useEffect, useMemo, useRef } from "react";
 import * as echarts from "echarts";
-import { chartResizeObserver } from "./chartLifecycle";
+import { chartInitOptions, chartResizeObserver } from "./chartLifecycle";
 import type { PeakResult } from "../../types/engine";
 import {
   useAnalysisStore,
@@ -200,7 +200,7 @@ function XRDChartInner({ onPeakClick }: Props) {
 
   useEffect(() => {
     if (!ref.current) return;
-    const chart = echarts.init(ref.current, undefined, { renderer: "canvas" });
+    const chart = echarts.init(ref.current, undefined, chartInitOptions(ref.current));
     chartRef.current = chart;
 
     // 点击图中峰 ↔ 表格联动(§35)。

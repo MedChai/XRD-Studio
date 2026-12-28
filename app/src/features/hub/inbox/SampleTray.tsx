@@ -49,10 +49,14 @@ function useDockToast(feedback: HubDockFeedback | null, active: boolean) {
   }, [feedback, active]);
 }
 
+import { ReassignFiles } from "../ReassignFiles";
+
 export function SampleTray({ active: inboxActive = true, selected, visible, busy, onMeasureHeight }: {
   active?: boolean; selected: Pack[]; visible: string[]; busy: boolean; onMeasureHeight: (height: number) => void;
 }) {
   const state = useHubStore(s => s.inboxState);
+  const rootId = useHubStore(s => s.inbox?.rootId ?? s.rootId);
+  const pool = useHubStore(s => s.inboxPool);
   const grouped = useHubStore(s => s.inboxPool === "ec" && s.inboxViewMode === "cluster");
   const slots = useHubStore(s => s.traySlots);
   const samples = useHubStore(s => s.samples);
@@ -124,6 +128,8 @@ export function SampleTray({ active: inboxActive = true, selected, visible, busy
         {pending && <TrayShortcuts {...{ bound, fit, busy, visible, create, assign }} selected={keys}/>}
         {active ? <>
           {pending && <CapsuleButton tone="dark" primary disabled={busy} onClick={() => { exitMagnet(); setDialog({ packs: selected }); }}>{t.create}</CapsuleButton>}
+          {state === "linked" && pool === "ec" && <ReassignFiles tone="dark" rootId={rootId} onDone={clearSelection}
+            files={selected.flatMap(p => p.items.flatMap(i => "fileId" in i ? [i] : []))}/>}
           {state !== "linked" && <CapsuleButton tone="dark" disabled={busy}
             onClick={() => void (pending ? ignoreExplicitItemKeys(keys) : restoreByKeys(keys))}>
             {pending ? HUB_COPY.inbox.cluster.ignore : t.restore}

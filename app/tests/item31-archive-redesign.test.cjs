@@ -216,6 +216,7 @@ test('Item 31-card: extractCyclingCardMetrics renders all 6 cycling metrics, han
   const copy = loadTsModule(path.join(SRC, 'features/hub/copy.ts'), { '../../i18n/zh': zh });
   const Icon = () => null;
   const cardMod = loadTsModule(path.join(SRC, 'features/hub/ArchiveRecordCard.tsx'), {
+    './LocalLocations': { LocalLocations: () => null, LocationMenu: () => null },
     'react': React,
     '@radix-ui/react-popover': {
       Root: ({ children }) => React.createElement(React.Fragment, null, children),
@@ -486,6 +487,8 @@ test('Item 31-B2 & M2: canMarkArchiveRepresentative blocks unready/non-candidate
   // Load exported pure guard canMarkArchiveRepresentative from SampleDetailPane.tsx via targeted stub
   const noop = () => null;
   const paneMod = loadTsModule(path.join(SRC, 'features/hub/SampleDetailPane.tsx'), {
+    './LocalLocations': { LocalLocations: noop },
+    '../../components/FloatingCapsuleDock': { FloatingCapsuleDock: noop },
     'react': React,
     '@radix-ui/react-popover': { Root: noop, Trigger: noop, Portal: noop, Content: noop },
     'lucide-react': { CloudOff: noop, FolderInput: noop, Info: noop, Pencil: noop, Plus: noop, RotateCcw: noop, Trash2: noop },
@@ -607,6 +610,7 @@ test('Item 31-M6 & M7: missing-mass scatter keeps axis controls available, and r
 
   // M7: rate_test missing-mass fallback to mAh & meanDischargeQ, plus activation units
   const cardMod = loadTsModule(path.join(SRC, 'features/hub/ArchiveRecordCard.tsx'), {
+    './LocalLocations': { LocalLocations: () => null, LocationMenu: () => null },
     'react': React,
     '@radix-ui/react-popover': {
       Root: ({ children }) => React.createElement(React.Fragment, null, children),

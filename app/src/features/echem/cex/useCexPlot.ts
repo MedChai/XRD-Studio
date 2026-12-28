@@ -43,7 +43,7 @@ export function useCexPlot(request: PlotRequest) {
           const { kind, preview } = payload;
           try {
             const fetch = async () => ({
-              ...await cexCommand<Pick<PlotResult, "series" | "retention" | "overlay">>("plot", payload),
+              ...await cexCommand<Pick<PlotResult, "series" | "retention" | "overlay" | "cycleRows">>("plot", payload),
               key, kind,
             });
             const result = await (preview ? fetch() : plotCache.load(payload.id, key, fetch));

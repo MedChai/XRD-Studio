@@ -30,6 +30,7 @@ export function StatusBar() {
   const hubViewTab = useHubStore((s) => s.viewTab);
   const hubSelectedCount = useHubStore((s) => s.selectedItemKeys?.length ?? 0);
   const hubLatestUndo = useHubStore((s) => (s.undoStack && s.undoStack.length > 0 ? s.undoStack[s.undoStack.length - 1] : null));
+  const feedbackVisible = useHubStore(s => s.viewTab === "inbox" ? !!s.dockFeedback : !!s.undoBanner);
   const undoLatest = useHubStore((s) => s.undoLatest);
   const view: XDisplay = curve && curve.xAxisType === "generic" ? "generic" : xView;
 
@@ -50,7 +51,7 @@ export function StatusBar() {
               : `${HUB_COPY.title} · 就绪`}
         </span>
         <span className="min-w-2 flex-1" />
-        {hubLatestUndo && (
+        {hubLatestUndo && !feedbackVisible && (
           <div className="flex min-w-0 items-center gap-2">
             <span
               className="min-w-0 truncate text-[var(--text-tertiary)]"

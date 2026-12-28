@@ -233,6 +233,8 @@ export interface CexSeries {
   axis: 0 | 1;
   dashed: boolean;
   group?: string;
+  direction?: "charge" | "discharge";
+  cycle?: number;
 }
 
 export type CexDirectionFilter = "both" | "charge" | "discharge";

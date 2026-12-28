@@ -8,7 +8,7 @@
  *  (横向拖动平移 x、纵向拖动平移 y),双击复位到全范围(= Fit All)。
  */
 
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type MutableRefObject, type RefObject } from "react";
 import * as echarts from "echarts";
 import { chartInitOptions, chartResizeObserver, useChartTheme } from "../plot/chartLifecycle";
 import { Download } from "lucide-react";
@@ -27,6 +27,8 @@ import {
 } from "../plot/axisBounds";
 import { captureEcView, legendSelection, type EcExportView } from "./ecExportView";
 import { EcExportDialog } from "./EcExportDialog";
+import type { PlotLineType } from "./cex/palettes";
+import type { EcMarkLine, EcPlotStyle, PlotLegendPosition } from "./plotStyle";
 
 function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -40,7 +42,7 @@ export function EcChartModeSelect({ value, onChange }: {
 }) {
   return (
     <label className="inline-flex shrink-0 items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
-      样式
+      线型
       <select aria-label="绘图样式" className="cex-input" value={value}
         onChange={(event) => onChange(event.target.value as EcChartMode)}>
         <option value="line">折线</option>
@@ -52,6 +54,7 @@ export function EcChartModeSelect({ value, onChange }: {
 }
 
 export interface EcSeries {
+  key?: string;
   name: string;
   /** [x, y] 点列;y 为 null 的点不连线(缺失 ≠ 0)。 */
   data: [number, number | null][];
@@ -60,10 +63,41 @@ export interface EcSeries {
   /** area = 堆叠面积(归因三分量用);line = 普通折线。 */
   kind?: "line" | "area";
   dashed?: boolean;
+  lineType?: PlotLineType;
   symbol?: "circle" | "diamond" | "triangle" | "rect";
   /** 空心点(不完整末圈等异常标记)。 */
   hollow?: boolean;
   recordNumbers?: (number | null)[];
+}
+
+function mergeAxisRange(
+  computed: { min?: number; max?: number } | null | undefined,
+  override: AxisRange | undefined,
+  log = false,
+): { min?: number; max?: number } {
+  const minVal = override?.min != null && (!log || override.min > 0) ? override.min : computed?.min;
+  const maxVal = override?.max != null && (!log || override.max > 0) ? override.max : computed?.max;
+  const out: { min?: number; max?: number } = {};
+  if (minVal != null) out.min = minVal;
+  if (maxVal != null) out.max = maxVal;
+  return out;
+}
+
+function computeSymmetricY1(series: EcSeries[], xRange?: AxisRange): { min: number; max: number } | null {
+  const filtered = xRange ? filterSeriesByXRange(series, xRange) : series;
+  let maxAbs = 0;
+  for (const s of filtered) {
+    if ((s.yAxisIndex ?? 0) !== 0) continue;
+    for (const [, y] of s.data) {
+      if (y != null && Number.isFinite(y)) {
+        const abs = Math.abs(y);
+        if (abs > maxAbs) maxAbs = abs;
+      }
+    }
+  }
+  if (maxAbs <= 0) return null;
+  const bound = Number((maxAbs * 1.08).toPrecision(4));
+  return { min: -bound, max: bound };
 }
 
 export function EcLineChart({
@@ -85,6 +119,19 @@ export function EcLineChart({
   figureMetadata,
   xMinInterval,
   xRange,
+  y1Range,
+  y2Range,
+  xInterval,
+  y1Interval,
+  zeroLine,
+  symmetricY,
+  markLines,
+  lineWidth,
+  symbolSize,
+  legendPosition = "top",
+  plotStyle,
+  hideFloatingExport = false,
+  exportTriggerRef,
 }: {
   series: EcSeries[];
   mode?: EcChartMode;
@@ -99,13 +146,26 @@ export function EcLineChart({
   /** 给了就在图右上角渲染 PNG 导出按钮,值为文件名片段(不含扩展名)。 */
   exportName?: string;
   formatX?: (value: number) => string;
-  onRecord?: (number: number, seriesName: string) => void;
+  onRecord?: (number: number, seriesName: string, seriesIndex: number) => void;
   focusedPoint?: { x: number; y: [number | null, (number | null)?] } | null;
   onX?: (x: number) => void;
   selectedRange?: [number, number];
   figureMetadata?: Record<string, unknown>;
   xMinInterval?: number;
   xRange?: AxisRange;
+  y1Range?: AxisRange;
+  y2Range?: AxisRange;
+  xInterval?: number;
+  y1Interval?: number;
+  zeroLine?: boolean;
+  symmetricY?: boolean;
+  markLines?: EcMarkLine[];
+  lineWidth?: number;
+  symbolSize?: number;
+  legendPosition?: PlotLegendPosition;
+  plotStyle?: Partial<EcPlotStyle>;
+  hideFloatingExport?: boolean;
+  exportTriggerRef?: MutableRefObject<(() => void) | null>;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   /** 当前 echarts 实例 —— 导出按钮要拿它 getDataURL(effect 局部变量拿不到)。 */
@@ -116,6 +176,17 @@ export function EcLineChart({
   useEffect(() => {
     interaction.current = { series, onRecord, onX };
   }, [series, onRecord, onX]);
+
+  useEffect(() => {
+    if (!exportTriggerRef) return;
+    exportTriggerRef.current = () => {
+      const chart = chartRef.current;
+      if (chart) setExportView(captureEcView(chart, y2Name ? 2 : 1));
+    };
+    return () => {
+      exportTriggerRef.current = null;
+    };
+  }, [exportTriggerRef, y2Name]);
 
   useEffect(() => {
     const el = ref.current;
@@ -136,10 +207,10 @@ export function EcLineChart({
         return;
       }
       if (!onRecord) return;
-      let nearest: { record: number; name: string } | undefined;
+      let nearest: { record: number; name: string; seriesIndex: number } | undefined;
       let best = 24 ** 2;
       const selected = legendSelection(chart);
-      for (const item of series) {
+      for (const [seriesIndex, item] of series.entries()) {
         if (!item.recordNumbers || selected[item.name] === false) continue;
         const axes = { xAxisIndex: 0, yAxisIndex: item.yAxisIndex ?? 0 };
         const [x, y] = chart.convertFromPixel(axes, mouse);
@@ -153,11 +224,11 @@ export function EcLineChart({
           const distance = ((px - x) / dx) ** 2 + ((py - y) / dy) ** 2;
           if (distance < best) {
             best = distance;
-            nearest = { record, name: item.name };
+            nearest = { record, name: item.name, seriesIndex };
           }
         }
       }
-      if (nearest) onRecord(nearest.record, nearest.name);
+      if (nearest) onRecord(nearest.record, nearest.name, nearest.seriesIndex);
     });
     const ro = chartResizeObserver((width, height) => chart.resize({ width, height }));
     ro.observe(el);
@@ -172,30 +243,44 @@ export function EcLineChart({
   const previousTheme = useRef(theme);
   const xRangeMin = xRange?.min;
   const xRangeMax = xRange?.max;
+  const y1RangeMin = y1Range?.min;
+  const y1RangeMax = y1Range?.max;
+  const y2RangeMin = y2Range?.min;
+  const y2RangeMax = y2Range?.max;
+  const effectiveLegendPos = plotStyle?.legendPosition ?? legendPosition;
+  const effectiveLineWidth = lineWidth ?? plotStyle?.lineWidth ?? 1.6;
+  const effectiveSymbolSize = symbolSize ?? plotStyle?.symbolSize;
+  const effectiveZeroLine = zeroLine ?? plotStyle?.zeroLine ?? false;
+  const effectiveSymmetricY = symmetricY ?? plotStyle?.symmetricY ?? false;
+  const uniqueLegendNames = [...new Set(series.map((s) => s.name))];
+  const showLegend = effectiveLegendPos !== "hidden" && uniqueLegendNames.length > 0 && (series.length > 1 || effectiveLegendPos !== "top");
 
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
     const activeRange = xRangeMin != null || xRangeMax != null ? { min: xRangeMin, max: xRangeMax } : undefined;
+    const activeY1Range = y1RangeMin != null || y1RangeMax != null ? { min: y1RangeMin, max: y1RangeMax } : undefined;
+    const activeY2Range = y2RangeMin != null || y2RangeMax != null ? { min: y2RangeMin, max: y2RangeMax } : undefined;
     const defaultXBounds = y2Name ? sharedXBounds(series, xMinInterval) : paddedValueBounds(xMinInterval);
     const xBounds = resolveXBounds(defaultXBounds, activeRange);
     const xAxis: echarts.XAXisComponentOption = {
       type: "value", scale: true,
       ...xBounds,
+      ...(xInterval != null && xInterval > 0 ? { interval: xInterval } : {}),
       minInterval: xMinInterval, name: xName, nameLocation: "middle", nameGap: 26,
-      nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
+      nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 11 },
       axisLine: { onZero: false, lineStyle: { color: cssVar("--plot-axis") } },
       axisTick: { show: false },
       axisLabel: {
         color: cssVar("--text-secondary"),
-        fontSize: 10,
+        fontSize: 11,
         showMinLabel: xRangeMin != null ? undefined : false,
         showMaxLabel: xRangeMax != null ? undefined : false,
         ...(formatX ? { formatter: formatX } : {}),
       },
       splitLine: { show: false },
     };
-    const top = series.length > 1 ? 48 : 28;
+    const top = effectiveLegendPos === "top" && uniqueLegendNames.length > 1 ? 48 : 26;
     const isLogY1 = y1Scale === "log";
     const bandSeries = activeRange ? filterSeriesByXRange(series, activeRange) : series;
     const hasBandData =
@@ -204,25 +289,79 @@ export function EcLineChart({
         bandSeries.some((s) => (s.yAxisIndex ?? 0) === 0 && s.data.some(([, y]) => y != null && Number.isFinite(y)))
         && bandSeries.some((s) => s.yAxisIndex === 1 && s.data.some(([, y]) => y != null && Number.isFinite(y)))
       );
-    const bands = y2Name && !isLogY1 ? dualBandBounds(hasBandData ? bandSeries : series) : undefined;
-    const y1Bounds = !bands ? visibleYBounds(series, activeRange, { axisIndex: 0, log: isLogY1 }) : null;
-    const y2Bounds = y2Name && !bands ? visibleYBounds(series, activeRange, { axisIndex: 1, log: false }) : null;
+    const bands = y2Name && !isLogY1 && !activeY1Range && !activeY2Range
+      ? dualBandBounds(hasBandData ? bandSeries : series)
+      : undefined;
+    const autoSym = !isLogY1 && effectiveSymmetricY && !activeY1Range
+      ? computeSymmetricY1(series, activeRange)
+      : null;
+    const computedY1 = autoSym ?? (!bands ? visibleYBounds(series, activeRange, { axisIndex: 0, log: isLogY1 }) : bands[0]);
+    const y1Bounds = mergeAxisRange(computedY1, activeY1Range, isLogY1);
+    const computedY2 = y2Name
+      ? (!bands ? visibleYBounds(series, activeRange, { axisIndex: 1, log: false }) : bands[1])
+      : null;
+    const y2Bounds = y2Name ? mergeAxisRange(computedY2, activeY2Range, false) : null;
+
+    const legendOption: echarts.LegendComponentOption =
+      effectiveLegendPos === "hidden"
+        ? { show: false }
+        : effectiveLegendPos === "insideTopRight"
+          ? {
+              show: uniqueLegendNames.length > 0,
+              type: "scroll",
+              orient: "vertical",
+              right: y2Name ? 78 : 74,
+              top: 28,
+              padding: [6, 8],
+              backgroundColor: cssVar("--bg-elevated"),
+              borderColor: cssVar("--divider"),
+              borderWidth: 1,
+              borderRadius: 6,
+              itemWidth: 14,
+              itemHeight: 8,
+              textStyle: { color: cssVar("--text-secondary"), fontSize: 11 },
+            }
+          : effectiveLegendPos === "insideBottomLeft"
+            ? {
+                show: uniqueLegendNames.length > 0,
+                type: "scroll",
+                orient: "vertical",
+                left: isLogY1 ? 82 : 74,
+                bottom: 48,
+                padding: [6, 8],
+                backgroundColor: cssVar("--bg-elevated"),
+                borderColor: cssVar("--divider"),
+                borderWidth: 1,
+                borderRadius: 6,
+                itemWidth: 14,
+                itemHeight: 8,
+                textStyle: { color: cssVar("--text-secondary"), fontSize: 11 },
+              }
+            : {
+                show: uniqueLegendNames.length > 1 || series.length > 1,
+                type: "scroll",
+                left: "center",
+                width: "90%",
+                top: 0,
+                itemWidth: 14,
+                itemHeight: 8,
+                textStyle: { color: cssVar("--text-secondary"), fontSize: 11 },
+              };
+
     chart.setOption(
       {
         animation: false,
         backgroundColor: "transparent",
-        grid: { top, bottom: 40, left: isLogY1 ? 74 : 64, right: y2Name ? 68 : 64, show: !!bands,
-          borderColor: cssVar("--plot-axis"), borderWidth: 1 },
-        legend: {
-          show: series.length > 1,
-          type: "scroll" as const,
-          left: "center",
-          width: "90%",
-          top: 0,
-          itemWidth: 14,
-          itemHeight: 8,
-          textStyle: { color: cssVar("--text-secondary"), fontSize: 11 },
+        grid: {
+          top,
+          bottom: 40,
+          left: isLogY1 ? 74 : 64,
+          right: y2Name ? 68 : 64,
+          show: !!bands,
+          borderColor: cssVar("--plot-axis"),
+          borderWidth: 1,
         },
+        legend: legendOption,
         tooltip: {
           trigger: "axis",
           backgroundColor: cssVar("--bg-elevated"),
@@ -237,13 +376,8 @@ export function EcLineChart({
             return Math.abs(v) >= 100 ? v.toFixed(1) : v.toPrecision(4);
           },
         },
-        // 两个 inside dataZoom(x/y 各一)共享一个 RoamController:滚轮在
-        // 光标处缩放两轴(区域缩放)、拖拽按各自轴向平移,双击复位
-        // (见下方 zr dblclick)。filterMode none —— 缩放一条轴不引起
-        // 另一条轴按可见数据重算范围,横纵都保持手调值。
         dataZoom: [
           { type: "inside", xAxisIndex: 0, filterMode: "none" },
-          // 同一绘图区内左右轴按相同比例缩放，保留原有曲线之间的距离关系。
           { type: "inside", yAxisIndex: y2Name ? [0, 1] : 0, filterMode: "none" },
         ],
         xAxis,
@@ -252,19 +386,20 @@ export function EcLineChart({
             type: y1Scale,
             scale: true,
             name: y1Name,
+            ...(y1Interval != null && y1Interval > 0 ? { interval: y1Interval } : {}),
             ...(bands
-              ? { ...bands[0], position: "left", nameLocation: "middle", nameGap: 42 }
+              ? { ...y1Bounds, position: "left", nameLocation: "middle", nameGap: 42 }
               : {
-                  ...(y1Bounds ?? {}),
+                  ...y1Bounds,
                   ...(isLogY1 ? { position: "left", nameLocation: "middle", nameGap: 52 } : {}),
                 }),
-            nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
+            nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 11 },
             axisLine: { show: false },
             axisTick: { show: false },
             splitLine: { lineStyle: { color: cssVar("--divider") } },
             axisLabel: {
               color: cssVar("--text-secondary"),
-              fontSize: 10,
+              fontSize: 11,
               ...(formatY1 ? { formatter: formatY1 } : {}),
               ...(bands ? { showMinLabel: false, showMaxLabel: false } : {}),
             },
@@ -274,15 +409,21 @@ export function EcLineChart({
                 {
                   type: "value" as const,
                   scale: true,
-                  ...(bands?.[1] ?? y2Bounds ?? {}), position: "right", name: y2Name, nameLocation: "middle", nameGap: 42, nameRotate: -90,
-                  nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 10 },
+                  ...(y2Bounds ?? {}),
+                  position: "right",
+                  name: y2Name,
+                  nameLocation: "middle",
+                  nameGap: 42,
+                  nameRotate: -90,
+                  nameTextStyle: { color: cssVar("--text-tertiary"), fontSize: 11 },
                   axisLine: { show: false },
                   axisTick: { show: false },
                   splitLine: { show: false },
                   axisLabel: {
-                    showMinLabel: false, showMaxLabel: false,
+                    showMinLabel: false,
+                    showMaxLabel: false,
                     color: cssVar("--text-secondary"),
-                    fontSize: 10,
+                    fontSize: 11,
                     ...(y2Percent
                       ? { formatter: (v: number) => `${(v * 100).toFixed(0)}%` }
                       : {}),
@@ -292,18 +433,63 @@ export function EcLineChart({
             : []),
         ],
       },
-      // 换色时合并配置，保留当前缩放和图例选择。
       { notMerge: previousTheme.current === theme },
     );
     previousTheme.current = theme;
-  }, [series, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax, theme]);
+  }, [
+    series, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange,
+    xMinInterval, xRangeMin, xRangeMax, y1RangeMin, y1RangeMax, y2RangeMin, y2RangeMax,
+    xInterval, y1Interval, effectiveLegendPos, effectiveSymmetricY, theme,
+  ]);
 
-  // 单独更新系列样式，切换模式时保留当前缩放和图例选择。
+  // 单独更新系列样式，切换模式/线宽/参考线时保留当前缩放和图例选择。
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
     const accent = cssVar("--accent");
+    const axisColor = cssVar("--plot-axis");
+    const labelColor = cssVar("--text-secondary");
+
+    const markLineItems: Record<string, unknown>[] = [];
+    if (effectiveZeroLine) {
+      markLineItems.push({
+        yAxis: 0,
+        lineStyle: { color: axisColor, width: 1, type: "dashed" },
+        label: { show: false },
+      });
+    }
+    for (const line of markLines ?? []) {
+      if (line.x == null && line.y == null) continue;
+      markLineItems.push({
+        ...(line.x != null ? { xAxis: line.x } : { yAxis: line.y }),
+        lineStyle: {
+          color: line.color ?? labelColor,
+          width: 1,
+          type: line.dashed === false ? "solid" : "dashed",
+        },
+        label: line.label
+          ? {
+              show: true,
+              formatter: line.label,
+              position: "insideEndTop",
+              color: line.color ?? labelColor,
+              fontSize: 11,
+            }
+          : { show: false },
+      });
+    }
+
+    const markLineOpt: echarts.MarkLineComponentOption | undefined = markLineItems.length
+      ? {
+          silent: true,
+          symbol: ["none", "none"],
+          animation: false,
+          data: markLineItems as echarts.MarkLineComponentOption["data"],
+        }
+      : undefined;
+
     chart.setOption({
+      legend: { data: uniqueLegendNames },
       series: series.map((item, index): echarts.LineSeriesOption | echarts.ScatterSeriesOption => {
         const area = item.kind === "area";
         const scatter = !area && mode === "scatter";
@@ -314,6 +500,9 @@ export function EcLineChart({
           itemStyle: { color: accent, opacity: 0.12 },
           data: [[{ xAxis: selectedRange[0] }, { xAxis: selectedRange[1] }]],
         } : undefined;
+        const baseSymbolSize = effectiveSymbolSize ?? (item.data.length > 1000 ? 3 : 5);
+        const resolvedLineType: PlotLineType = item.lineType ?? (item.dashed ? "dashed" : "solid");
+        const resolvedLineWidth = item.dashed ? Math.max(1, effectiveLineWidth * 0.85) : effectiveLineWidth;
         const common = {
           name: item.name,
           xAxisIndex: 0,
@@ -321,12 +510,13 @@ export function EcLineChart({
           clip: true,
           data: item.data,
           symbol: item.hollow ? "emptyCircle" : item.symbol ?? "circle",
-          symbolSize: item.hollow || item.data.length === 1 ? 7 : item.data.length > 1000 ? 3 : 5,
+          symbolSize: item.hollow || item.data.length === 1 ? Math.max(7, baseSymbolSize) : baseSymbolSize,
           itemStyle: {
             color: item.hollow ? "transparent" : color,
             ...(item.hollow || item.data.length === 1 ? { borderColor: color, borderWidth: 1.5 } : {}),
           },
           markArea,
+          ...(index === 0 && markLineOpt ? { markLine: markLineOpt } : {}),
         };
         if (scatter) return { ...common, type: "scatter" };
         return {
@@ -337,12 +527,18 @@ export function EcLineChart({
           connectNulls: false,
           step: false,
           smooth: false,
-          lineStyle: { color, width: item.dashed ? 1.2 : 1.6, type: item.dashed ? "dashed" : "solid" },
+          lineStyle: { color, width: resolvedLineWidth, type: resolvedLineType },
           ...(area ? { stack: "total", areaStyle: { opacity: 0.55 }, emphasis: { focus: "series" } } : {}),
         };
       }),
     }, { replaceMerge: ["series"] });
-  }, [series, mode, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax, theme]);
+  }, [
+    series, mode, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX,
+    selectedRange, xMinInterval, xRangeMin, xRangeMax, y1RangeMin, y1RangeMax,
+    y2RangeMin, y2RangeMax, xInterval, y1Interval, effectiveLineWidth,
+    effectiveSymbolSize, effectiveZeroLine, effectiveSymmetricY, effectiveLegendPos,
+    markLines, theme,
+  ]);
 
   useEffect(() => {
     if (focusedPoint === undefined) return;
@@ -360,14 +556,18 @@ export function EcLineChart({
         };
       }),
     });
-  }, [series, mode, focusedPoint, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX, selectedRange, xMinInterval, xRangeMin, xRangeMax, theme]);
+  }, [
+    series, mode, focusedPoint, xName, y1Name, y2Name, y1Scale, formatY1, y2Percent, formatX,
+    selectedRange, xMinInterval, xRangeMin, xRangeMax, y1RangeMin, y1RangeMax,
+    y2RangeMin, y2RangeMax, xInterval, y1Interval, effectiveLineWidth,
+    effectiveSymbolSize, effectiveZeroLine, effectiveSymmetricY, effectiveLegendPos,
+    markLines, theme,
+  ]);
 
   return (
-    // 外层只做定位(按钮要压在图上);echarts.init 独占内层 ref div,
-    // 不和 React 管理的按钮节点混在同一个容器里。
     <div className="relative w-full" style={{ height }}>
       <div ref={ref} className="h-full w-full" />
-      {exportName && (
+      {exportName && !hideFloatingExport && (
         <button
           type="button"
           title={t.plot.exportFigure}
@@ -375,7 +575,7 @@ export function EcLineChart({
             const chart = chartRef.current;
             if (chart) setExportView(captureEcView(chart, y2Name ? 2 : 1));
           }}
-          className={`absolute right-1 z-10 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)]/90 px-1.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] ${series.length > 1 ? "top-6" : "top-1"}`}
+          className={`absolute right-1 z-10 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)]/90 px-1.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] ${showLegend && effectiveLegendPos === "top" ? "top-6" : "top-1"}`}
         >
           <Download size={13} />
         </button>
@@ -396,6 +596,11 @@ export function EcLineChart({
           y2Percent={y2Percent}
           formatX={formatX}
           xMinInterval={xMinInterval}
+          xInterval={xInterval}
+          y1Interval={y1Interval}
+          zeroLine={effectiveZeroLine}
+          markLines={markLines}
+          plotStyle={plotStyle}
           metadata={figureMetadata}
         />
       )}

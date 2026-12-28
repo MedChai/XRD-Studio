@@ -179,3 +179,75 @@ export function measurePeak(trace: DqdvTrace, gridMv: number, from: number, to: 
     height: corrected[peak], width: (b - a) * grid,
   };
 }
+
+export type PeakPresetId = "none" | "highNi" | "lfp" | "custom";
+
+export interface MaterialPeakWindow {
+  key: string;
+  label: string;
+  from: number;
+  to: number;
+}
+
+export const MATERIAL_PEAK_PRESETS: Record<Exclude<PeakPresetId, "none" | "custom">, readonly MaterialPeakWindow[]> = {
+  highNi: [
+    { key: "H1M", label: "H1→M", from: 3.60, to: 3.78 },
+    { key: "MH2", label: "M→H2", from: 3.92, to: 4.08 },
+    { key: "H2H3", label: "H2→H3", from: 4.12, to: 4.30 },
+  ],
+  lfp: [
+    { key: "LFP", label: "Fe²⁺/Fe³⁺", from: 3.30, to: 3.55 },
+  ],
+};
+
+export interface DetectedPhasePeak {
+  key: string;
+  label: string;
+  direction: Direction;
+  voltage: number;
+  height: number;
+}
+
+/** 根据材料预设窗口在给定 dQ/dV 曲线集合上检测显著相变峰（用于主图垂直虚线标注）。 */
+export function detectPresetPhasePeaks(
+  refs: readonly TraceRef[],
+  gridMv: number,
+  windows: readonly MaterialPeakWindow[],
+): DetectedPhasePeak[] {
+  if (!refs.length || !windows.length) return [];
+  // 优先取首个文件首个周期的充电/放电曲线作为标注基准，避免多圈文字重叠刷屏。
+  const firstDocId = refs[0].source.doc.id;
+  const firstCycle = refs[0].cycle.cycle;
+  const primaryRefs = refs.filter(
+    (r) => r.source.doc.id === firstDocId && r.cycle.cycle === firstCycle,
+  );
+  const chargeRef = primaryRefs.find((r) => r.trace.direction === "charge");
+  const dischargeRef = primaryRefs.find((r) => r.trace.direction === "discharge");
+  const out: DetectedPhasePeak[] = [];
+  for (const win of windows) {
+    const targetRef = chargeRef ?? dischargeRef ?? primaryRefs[0];
+    if (!targetRef) continue;
+    const peak = measurePeak(targetRef.trace, gridMv, win.from, win.to);
+    if (peak.voltage != null && peak.height != null) {
+      out.push({
+        key: win.key,
+        label: win.label,
+        direction: targetRef.trace.direction,
+        voltage: peak.voltage,
+        height: peak.height,
+      });
+    } else if (chargeRef && dischargeRef && targetRef === chargeRef) {
+      const alt = measurePeak(dischargeRef.trace, gridMv, win.from, win.to);
+      if (alt.voltage != null && alt.height != null) {
+        out.push({
+          key: win.key,
+          label: win.label,
+          direction: dischargeRef.trace.direction,
+          voltage: alt.voltage,
+          height: alt.height,
+        });
+      }
+    }
+  }
+  return out;
+}
