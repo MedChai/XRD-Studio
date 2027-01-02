@@ -68,7 +68,7 @@ from ..services.data_store import DataStore, sha256_of_file
 from ..sync import SyncError, SyncManager, TransferError, TransferManager
 from .envelope import BIN_KEY, pack_arrays
 
-ENGINE_VERSION = "0.8.0"
+ENGINE_VERSION = "0.8.1"
 
 
 class EngineError(Exception):
@@ -2547,6 +2547,13 @@ class Engine:
 
     def _cmd_cex_compare(self, p: dict) -> dict:
         return self.cex.compare(p)
+
+    def _cmd_cex_rate_profile(self, p: dict) -> dict:
+        return self.cex.rate_profile(p)
+
+    def _cmd_cex_export_rate_origin(self, p: dict) -> dict:
+        target = self._export_target(p.get("path"), "CEX-倍率性能-Origin.csv")
+        return self.cex.export_rate_origin(p, target)
 
     def _cmd_cex_archive(self, p: dict) -> dict:
         return self.cex.archive(p)

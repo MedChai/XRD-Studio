@@ -96,7 +96,7 @@ export function ecPublicationAxis(
   language: PlotLanguage = "en",
   dqdvUnitStyle: DqdvUnitStyle = "slash",
 ): string {
-  const unitFixed = normalizeDqdvUnit(name, language === "en" ? dqdvUnitStyle : "slash");
+  const unitFixed = normalizeDqdvUnit(name, dqdvUnitStyle);
   if (language === "zh") return unitFixed;
   const [quantity, ...units] = unitFixed.split(" (");
   const label = lookup(AXES, quantity) ?? (HAS_HAN.test(quantity) ? "Value" : quantity);

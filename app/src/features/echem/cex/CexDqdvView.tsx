@@ -1,5 +1,16 @@
+/** 蓝电 dQ/dV 微分容量分析视图（Item 38：零第二侧栏、L2 一键 H2→H3 高压聚焦与双图对照、L3 Inspector 收纳全部专业参数）。 */
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Crosshair, Download, FileSpreadsheet, Pencil, Sparkles, X } from "lucide-react";
+import * as Popover from "@radix-ui/react-popover";
+import {
+  ChevronDown,
+  Columns2,
+  Crosshair,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+  ZoomIn,
+} from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
 import { exportCexDqdvCurves, exportCexOriginCsv, exportDqdvTable } from "../../../services/exports";
 import { useUiStore } from "../../../stores";
@@ -7,13 +18,17 @@ import { useHubStore } from "../../hub/store";
 import { beginLoadingToast, withLoadingToast } from "../../../stores/loadingToast";
 import { t } from "../../../i18n";
 import { ecPublicationAxis } from "../../plot/publicationLabels";
-import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
-import { EcPlotStylePopover } from "../EcPlotStylePopover";
 import {
-  createDefaultPlotStyle,
+  EcLineChart,
+  type EcChartExportActions,
+  type EcChartMode,
+  type EcSeries,
+} from "../EcLineChart";
+import { EcInspectorDrawer } from "../EcInspectorDrawer";
+import type { EcExportCapabilities } from "../EcUnifiedExportMenu";
+import {
   resolvePlotAxisRanges,
   type EcMarkLine,
-  type EcPlotStyle,
 } from "../plotStyle";
 import { keepOpen, refreshSources, samePath } from "../tabs";
 import { CexMassDialog } from "./CexDialogs";
@@ -24,7 +39,9 @@ import { displayNumber, DqdvPeaks, peakRows } from "./DqdvPeaks";
 import {
   calculateDqdv,
   detectPresetPhasePeaks,
+  H2H3_DEFAULT_RANGE,
   MATERIAL_PEAK_PRESETS,
+  resolveH2h3FocusRange,
   traceName,
   traceRefs,
   voltageAt,
@@ -38,8 +55,9 @@ import {
 import { cexCommand, errorText, type CexDocument, type CexLocation } from "./model";
 import { sampleCategoricalStyle, sampleSequentialColor } from "./palettes";
 import { buildOriginWideCsv, suggestShortSampleName, type OriginColumnSpec } from "./vqMetrics";
+import { useEcWorkspaceStore, useViewPlotStyle } from "./workspaceStore";
 
-type View = "curves" | "evolution" | "peaks";
+type View = "curves" | "peaks" | "evolution";
 type SourceDetail = CexLocation & { points: [number, number | null, number][] };
 
 export const DQDV_DEFAULT_SETTINGS: DqdvSettings = { gridMv: 2, smoothingMv: 10 };
@@ -81,12 +99,34 @@ function traceMetadata(
   ];
 }
 
-export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: CexDocument[] }) {
-  const [checked, setChecked] = useState<string[]>([primary.id]);
+export function CexDqdvView({
+  primary,
+  docs,
+  active = true,
+  onExportCapabilities,
+  onEditMass,
+  onOpenWorkInfo,
+}: {
+  primary: CexDocument;
+  docs: CexDocument[];
+  active?: boolean;
+  onExportCapabilities?: (caps: EcExportCapabilities) => void;
+  onEditMass?: (doc: CexDocument) => void;
+  onOpenWorkInfo?: (doc: CexDocument) => void;
+}) {
+  const checkedIds = useEcWorkspaceStore((s) => s.checkedIds);
+  const aliases = useEcWorkspaceStore((s) => s.aliases);
+  const colorOverrides = useEcWorkspaceStore((s) => s.colorOverrides);
+  const [plotStyle] = useViewPlotStyle("dqdv");
+  const patchViewAxisStyle = useEcWorkspaceStore((s) => s.patchViewAxisStyle);
+  const paperViewMode = useEcWorkspaceStore((s) => s.paperViewMode);
+  const toggleInspector = useEcWorkspaceStore((s) => s.toggleInspector);
+  const openInspectorForAxis = useEcWorkspaceStore((s) => s.openInspectorForAxis);
+  const setRenameTargetId = useEcWorkspaceStore((s) => s.setRenameTargetId);
+  const setSidebarTab = useEcWorkspaceStore((s) => s.setSidebarTab);
+
   const [expressions, setExpressions] = useState<Record<string, string>>({});
   const [unifiedExpr, setUnifiedExpr] = useState("");
-  const [aliases, setAliases] = useState<Record<string, string>>({});
-  const [editingAliasId, setEditingAliasId] = useState<string | null>(null);
   const [grid, setGrid] = useState(String(DQDV_DEFAULT_SETTINGS.gridMv));
   const [smooth, setSmooth] = useState(String(DQDV_DEFAULT_SETTINGS.smoothingMv));
   const [view, setView] = useState<View>("curves");
@@ -97,16 +137,17 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
   const [massDialogDoc, setMassDialogDoc] = useState<CexDocument | null>(null);
   const [absolute, setAbsolute] = useState(false);
   const [rawOverlay, setRawOverlay] = useState(false);
-  const [plotStyle, setPlotStyle] = useState<EcPlotStyle>(() =>
-    createDefaultPlotStyle({ zeroLine: true, mergeCycleLegend: true }),
-  );
   const [peakPreset, setPeakPreset] = useState<PeakPresetId>("highNi");
   const [annotatePeaks, setAnnotatePeaks] = useState(false);
+  // 主人拍板定案 #2：默认看整谱，一键聚焦 H2→H3 高压区，旁侧「双图对照」开关支持左全谱 + 右高压放大。
+  const [h2h3Zoom, setH2h3Zoom] = useState(false);
+  const [splitH2h3, setSplitH2h3] = useState(false);
+
   const [run, setRun] = useState<DqdvRun>();
   const [progress, setProgress] = useState("");
   const task = useRef<AbortController | null>(null);
   const runningIds = useRef<string[]>([]);
-  const exportTriggerRef = useRef<(() => void) | null>(null);
+  const exportActionsRef = useRef<EcChartExportActions | null>(null);
   const [sourceId, setSourceId] = useState(primary.id);
   const [heatDirection, setHeatDirection] = useState<Direction>("charge");
   const [page, setPage] = useState(0);
@@ -145,6 +186,14 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     [aliases, hubSampleNameById],
   );
 
+  // 共享对比集有勾选时同步多电池；否则自动对当前聚焦电池做单电池分析。
+  const selected = useMemo(() => {
+    const checkedSet = new Set(checkedIds);
+    const fromChecked = docs.filter((doc) => checkedSet.has(doc.id) && doc.counts.cycles > 0);
+    if (fromChecked.length > 0) return fromChecked;
+    return primary.counts.cycles > 0 ? [primary] : [];
+  }, [docs, checkedIds, primary]);
+
   useEffect(() => {
     const open = new Set(byId.keys());
     if (runningIds.current.some((id) => !open.has(id))) {
@@ -154,9 +203,7 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
       setProgress("");
     }
     sourceRequest.current++;
-    setChecked((prev) => prev.every((id) => open.has(id)) ? prev : prev.filter((id) => open.has(id)));
     setExpressions((prev) => keepOpen(prev, open));
-    setAliases((prev) => keepOpen(prev, open));
     setMasses((prev) => keepOpen(prev, open));
     setFocus((prev) => prev && open.has(prev.id) ? prev : null);
     setSourceId((prev) => open.has(prev) ? prev : primary.id);
@@ -170,10 +217,6 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     }
   }
 
-  const selected = useMemo(
-    () => docs.filter((doc) => checked.includes(doc.id) && doc.counts.cycles > 0),
-    [docs, checked],
-  );
   const proposed = useMemo(() => ({ gridMv: Number(grid), smoothingMv: Number(smooth) }), [grid, smooth]);
   const canRun = selected.length > 0 && proposed.gridMv >= 0.5 && proposed.gridMv <= 50
     && proposed.smoothingMv >= 0 && proposed.smoothingMv <= 100;
@@ -213,11 +256,13 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
   const heatMass = heatSource ? massOf(heatSource.doc).massMg : null;
 
   const isMultiFile = (run?.sources.length ?? 0) > 1;
-  const { series, sourceByIndex } = useMemo(() => {
+  const { series, sourceByIndex, voltageBounds } = useMemo(() => {
     const traces: EcSeries[] = [];
     const byIdx: (TraceRef | null)[] = [];
     const docOrder = new Map<string, number>();
     const cycleOrder = new Map<number, number>();
+    let minV = Infinity;
+    let maxV = -Infinity;
     for (const ref of visible) {
       if (!docOrder.has(ref.source.doc.id)) docOrder.set(ref.source.doc.id, docOrder.size);
       if (!cycleOrder.has(ref.cycle.cycle)) cycleOrder.set(ref.cycle.cycle, cycleOrder.size);
@@ -243,7 +288,7 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
       let symbol: EcSeries["symbol"] = "circle";
       if (isMultiFile) {
         const style = sampleCategoricalStyle(plotStyle.categoricalPalette, docOrder.get(src.doc.id) ?? 0);
-        color = style.color;
+        color = colorOverrides[src.doc.id] || style.color;
         lineType = style.lineType;
         symbol = style.symbol;
       } else {
@@ -255,7 +300,14 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
       }
       const isDischargeDashed = dischargeDashed && trace.direction === "discharge";
       const points = (values: number[]): EcSeries["data"] =>
-        values.map((y, i) => [voltageAt(trace, i, settings.gridMv), y * factor]);
+        values.map((y, i) => {
+          const v = voltageAt(trace, i, settings.gridMv);
+          if (Number.isFinite(v)) {
+            if (v < minV) minV = v;
+            if (v > maxV) maxV = v;
+          }
+          return [v, y * factor];
+        });
       traces.push({
         key: ref.key,
         name,
@@ -280,8 +332,17 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
         byIdx.push(null);
       }
     });
-    return { series: traces, sourceByIndex: byIdx };
-  }, [visible, rawOverlay, absolute, scale, settings.gridMv, plotStyle, isMultiFile, displayNameOf]);
+    return {
+      series: traces,
+      sourceByIndex: byIdx,
+      voltageBounds: Number.isFinite(minV) && Number.isFinite(maxV) ? ([minV, maxV] as [number, number]) : null,
+    };
+  }, [visible, rawOverlay, absolute, scale, settings.gridMv, plotStyle, isMultiFile, displayNameOf, colorOverrides]);
+
+  // 计算 H2→H3 高压聚焦区：[4.00, 4.35] 与真实数据电压范围求交集（无交集如 LFP 返回 outOfRange: true 并给出提示，不拉成空白）。
+  const h2h3Focus = useMemo(() => resolveH2h3FocusRange(voltageBounds), [voltageBounds]);
+  const h2h3Range = h2h3Focus.range;
+  const h2h3OutOfRange = h2h3Focus.outOfRange;
 
   const activePeakWindows = useMemo<readonly MaterialPeakWindow[]>(() => {
     if (peakPreset === "none") return [];
@@ -361,18 +422,7 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     }
   }, []);
 
-  // 初次进入 dQ/dV 自动计算一次（默认 2 mV 步长 + 10 mV 平滑）
-  const initializedRef = useRef(false);
-  useEffect(() => {
-    initializedRef.current = false;
-    if (primary.counts.cycles) {
-      void start([{ doc: primary, expression: "" }], DQDV_DEFAULT_SETTINGS);
-      initializedRef.current = true;
-    }
-    return () => { task.current?.abort(); task.current = null; sourceRequest.current++; };
-  }, [primary.id, primary.counts.cycles, start]);
-
-  // 小圈数（<= 8）参数或选圈变更时短防抖自动重算；大圈数高亮「计算」按钮提示手动点击。
+  // 小圈数（<= 8）选集或参数变更时短防抖自动计算，首入立即计算。
   const estimatedCycleCount = useMemo(
     () => estimateSelectedCycleCount(selected.map((doc) => ({ total: doc.counts.cycles, expression: expressions[doc.id] ?? "" }))),
     [selected, expressions],
@@ -381,22 +431,25 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     () => `${proposed.gridMv}:${proposed.smoothingMv}:${selected.map((d) => `${d.id}=${expressions[d.id] ?? ""}`).join("|")}`,
     [proposed.gridMv, proposed.smoothingMv, selected, expressions],
   );
-  const lastAutoKeyRef = useRef(autoRecomputeKey);
+  const lastAutoKeyRef = useRef("");
   const needsManualRun = canRun && autoRecomputeKey !== lastAutoKeyRef.current && estimatedCycleCount > AUTO_RECOMPUTE_CYCLE_LIMIT;
 
   useEffect(() => {
-    if (!initializedRef.current || !canRun) return;
+    if (!active || !canRun) return;
     if (autoRecomputeKey === lastAutoKeyRef.current) return;
-    if (estimatedCycleCount > AUTO_RECOMPUTE_CYCLE_LIMIT) return;
+    if (lastAutoKeyRef.current && estimatedCycleCount > AUTO_RECOMPUTE_CYCLE_LIMIT) return;
+    const delay = lastAutoKeyRef.current ? 320 : 0;
     const timer = globalThis.setTimeout(() => {
       lastAutoKeyRef.current = autoRecomputeKey;
       void start(
         selected.map((doc) => ({ doc, expression: expressions[doc.id] ?? "" })),
         proposed,
       );
-    }, 360);
+    }, delay);
     return () => globalThis.clearTimeout(timer);
-  }, [autoRecomputeKey, canRun, estimatedCycleCount, selected, expressions, proposed, start]);
+  }, [active, autoRecomputeKey, canRun, estimatedCycleCount, selected, expressions, proposed, start]);
+
+  useEffect(() => () => { task.current?.abort(); task.current = null; sourceRequest.current++; }, []);
 
   async function locate(ref: TraceRef, record: number) {
     const request = ++sourceRequest.current;
@@ -422,10 +475,18 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     }
   }
 
-  async function saveTable(kind: "peaks" | "curves" | "origin") {
+  const saveTable = useCallback(async (kind: "peaks" | "curves" | "origin") => {
+    if (!eligible.length) {
+      notify("error", "当前没有可导出的 dQ/dV 曲线（若启用 mAh/g/V 请先补填质量）");
+      return;
+    }
     setExporting(true);
     try {
       if (kind === "origin") {
+        const missingMassDocs = (run?.sources ?? []).filter((item) => normalized && !massOf(item.doc).massMg);
+        if (missingMassDocs.length > 0 && missingMassDocs.length < (run?.sources.length ?? 0)) {
+          notify("success", `已跳过 ${missingMassDocs.length} 颗缺少质量的电池，其余正常导出 Origin 宽表`);
+        }
         const originPayload = {
           settings,
           direction,
@@ -523,7 +584,28 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     } finally {
       setExporting(false);
     }
-  }
+  }, [eligible, run, normalized, massOf, settings, direction, absolute, displayNameOf, primary, scale, unit, peaks, peakLabel, window, baseline, areaUnit, notify]);
+
+  const canPlot = view === "curves" && series.length > 0;
+  useEffect(() => {
+    if (!active || !onExportCapabilities) return;
+    onExportCapabilities({
+      canQuickImage: canPlot,
+      onQuickPng: () => void exportActionsRef.current?.quickPng(),
+      onQuickSvg: () => void exportActionsRef.current?.quickSvg(),
+      canOriginCsv: eligible.length > 0 && !exporting,
+      originLabel: "导出 dQ/dV Origin 宽表 CSV",
+      onOriginCsv: () => void saveTable("origin"),
+      canPublication: canPlot,
+      onPublication: () => exportActionsRef.current?.openPublication(),
+      canTraceCsv: eligible.length > 0 && !exporting,
+      traceLabel: "导出 dQ/dV 完整溯源 CSV",
+      onTraceCsv: () => void saveTable("curves"),
+      canExtraTable: peaks.length > 0 && !exporting,
+      extraTableLabel: "导出 dQ/dV 峰分析表 CSV",
+      onExtraTable: () => void saveTable("peaks"),
+    });
+  }, [active, onExportCapabilities, canPlot, eligible.length, exporting, peaks.length, saveTable]);
 
   const showCycle = useCallback((cycle: number) => {
     if (!heatSource) return;
@@ -531,6 +613,17 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     setDirection(heatDirection);
     setView("curves");
   }, [heatSource, heatDirection]);
+
+  const handleLegendClickRename = useCallback(
+    (seriesName: string) => {
+      const cleaned = seriesName.replace(/\s*\([^)]+\).*$/, "").trim();
+      const matched = selected.find((d) => displayNameOf(d) === cleaned || seriesName.startsWith(displayNameOf(d)));
+      if (!matched) return;
+      setSidebarTab("workset");
+      setRenameTargetId(matched.id);
+    },
+    [selected, displayNameOf, setSidebarTab, setRenameTargetId],
+  );
 
   const axisResolved = useMemo(() => resolvePlotAxisRanges(plotStyle), [plotStyle]);
   const xAxisTitle = ecPublicationAxis("电压 (V)", plotStyle.language);
@@ -541,8 +634,11 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     : null;
   const dq = t.ecPlot.dqdv;
   const ep = t.ecPlot;
-  const cycleCapableDocs = docs.filter((d) => d.counts.cycles > 0);
   const selectedMaxTotal = selected.reduce((m, d) => Math.max(m, d.counts.cycles), primary.counts.cycles || 1);
+  const missingMassDocs = useMemo(
+    () => selected.filter((doc) => !massOf(doc).massMg),
+    [selected, massOf],
+  );
 
   function syncUnifiedCycles(expr: string) {
     setUnifiedExpr(expr);
@@ -553,18 +649,40 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
     });
   }
 
-  return (
-    <div className="grid min-h-0 flex-1 grid-rows-[auto_minmax(0,1fr)] min-[1010px]:grid-cols-[276px_minmax(0,1fr)] min-[1010px]:grid-rows-1">
-      <aside aria-label="dQ/dV 数据选择" className="max-h-56 overflow-auto border-b border-[var(--divider)] p-3 min-[1010px]:max-h-none min-[1010px]:border-r min-[1010px]:border-b-0">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[13px] font-semibold">选择文件和圈号</h2>
+  const cycleChipLabel = useMemo(() => {
+    if (selected.length === 1) {
+      const expr = (expressions[selected[0].id] ?? "").trim();
+      if (expr) return `圈 ${expr}`;
+      return autoCycleNumber != null ? `自动 C${autoCycleNumber}` : "自动首圈";
+    }
+    return unifiedExpr.trim() ? `同步圈 ${unifiedExpr.trim()}` : `多电池 (${selected.length})`;
+  }, [selected, expressions, autoCycleNumber, unifiedExpr]);
+
+  const effectiveSingleXRange = h2h3Zoom && !splitH2h3 && !h2h3OutOfRange
+    ? { min: h2h3Range[0], max: h2h3Range[1] }
+    : axisResolved.xRange;
+
+  const figureMetadata = useMemo(() => ({
+    ...metadata,
+    visibleTraces: visible.map((ref) =>
+      traceMetadata(ref, settings, unit, massOf(ref.source.doc), displayNameOf(ref.source.doc)),
+    ),
+  }), [metadata, visible, settings, unit, massOf, displayNameOf]);
+
+  const analysisContent = (
+    <div className="space-y-3">
+      {/* 平滑与步长 */}
+      <div className="space-y-2 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold text-[var(--text-secondary)]">高斯平滑与网格步长</span>
           {progress ? (
-            <Button kind="secondary" onClick={() => {
-              task.current?.abort(); setProgress("正在结束当前批次…");
-            }}>取消</Button>
+            <Button kind="ghost" className="h-6 px-2 text-[11px]" onClick={() => { task.current?.abort(); setProgress("正在取消…"); }}>
+              取消
+            </Button>
           ) : (
             <Button
               kind="primary"
+              className="h-6 px-2 text-[11px]"
               disabled={!canRun}
               onClick={() => {
                 lastAutoKeyRef.current = autoRecomputeKey;
@@ -575,415 +693,676 @@ export function CexDqdvView({ primary, docs }: { primary: CexDocument; docs: Cex
             </Button>
           )}
         </div>
-
-        {/* 全选 / 清空 + 统一圈号总控 */}
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--text-secondary)]">
-          <span>已选 {selected.length} / {cycleCapableDocs.length}</span>
-          <div className="flex gap-1.5">
-            <button
-              type="button"
-              className="text-[var(--accent)] hover:underline"
-              onClick={() => setChecked(cycleCapableDocs.map((d) => d.id))}
-            >
-              {dq.selectAll}
-            </button>
-            <button
-              type="button"
-              className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
-              onClick={() => setChecked([])}
-            >
-              {dq.clearAll}
-            </button>
-          </div>
-        </div>
-
-        {selected.length > 1 && (
-          <div className="mt-2 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-sidebar)]/60 p-2">
-            <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-              <span>{dq.unifiedCycles}</span>
-              <button
-                type="button"
-                className="text-[var(--accent)] hover:underline"
-                onClick={() => syncUnifiedCycles(unifiedExpr)}
-              >
-                {dq.applyUnified}
-              </button>
-            </div>
-            <CycleSelector
-              total={selectedMaxTotal}
-              value={unifiedExpr}
-              onChange={syncUnifiedCycles}
-              compact
-              allowEmpty
-              placeholder="同步圈号如 1,50"
-              ariaLabel="dQ/dV 统一圈号"
-            />
-          </div>
-        )}
-
-        <div className="mt-2 space-y-2">
-          {docs.map((doc) => {
-            const isChecked = checked.includes(doc.id) && doc.counts.cycles > 0;
-            const aliasText = displayNameOf(doc);
-            const isEditing = editingAliasId === doc.id;
+        <div className="grid grid-cols-2 gap-1">
+          {SMOOTHING_PRESETS.map((preset) => {
+            const isOn = Number(smooth) === preset.mv;
             return (
-              <div key={doc.id} className="rounded-[var(--radius-input)] border border-[var(--divider)] p-2">
-                <div className="flex min-w-0 items-center gap-1.5 text-[12px]" title={doc.path}>
-                  <input
-                    type="checkbox"
-                    disabled={!doc.counts.cycles}
-                    checked={isChecked}
-                    onChange={(event) =>
-                      setChecked(event.target.checked ? [...checked, doc.id] : checked.filter((id) => id !== doc.id))
-                    }
-                  />
-                  {isEditing ? (
-                    <input
-                      autoFocus
-                      className="cex-input h-6 min-w-0 flex-1 text-[11px]"
-                      aria-label={`编辑 ${doc.filename} 简称`}
-                      value={aliases[doc.id] ?? aliasText}
-                      onChange={(e) => setAliases((prev) => ({ ...prev, [doc.id]: e.target.value }))}
-                      onBlur={() => setEditingAliasId(null)}
-                      onKeyDown={(e) => { if (e.key === "Enter" || e.key === "Escape") setEditingAliasId(null); }}
-                    />
-                  ) : (
-                    <span
-                      className="min-w-0 flex-1 cursor-text truncate font-medium"
-                      onDoubleClick={() => setEditingAliasId(doc.id)}
-                    >
-                      {aliasText}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    title={ep.compare.editAlias}
-                    aria-label={ep.compare.editAlias}
-                    className="shrink-0 rounded p-0.5 text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
-                    onClick={() => setEditingAliasId(isEditing ? null : doc.id)}
-                  >
-                    <Pencil size={11} />
-                  </button>
-                  <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-secondary)]">
-                    {doc.counts.cycles} 圈
-                  </span>
-                </div>
-                <div className="mt-0.5 truncate text-[11px] text-[var(--text-tertiary)]">
-                  {doc.filename}{doc.channel ? ` · 通道 ${doc.channel}` : ""}
-                </div>
-                <input
-                  className="cex-input mt-1.5 w-full text-[11px]"
-                  aria-label={`${doc.name} 的循环范围`}
-                  value={expressions[doc.id] ?? ""}
-                  placeholder="自动首圈 · 如 1,10,50 或 1-50s10"
-                  disabled={!isChecked}
-                  onChange={(event) => setExpressions({ ...expressions, [doc.id]: event.target.value })}
-                />
-                <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
-                  <span>{doc.massMg ? `${displayNumber(doc.massMg)} mg` : "质量未记录"}</span>
-                  {doc.massMg == null && (
-                    <button
-                      type="button"
-                      className="rounded bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--warning-text)] hover:opacity-85"
-                      onClick={() => setMassDialogDoc(doc)}
-                    >
-                      {dq.fillMass}
-                    </button>
-                  )}
-                </div>
-                {normalized && isChecked && (
-                  <label className="mt-1.5 flex items-center justify-between gap-1 text-[11px]">
-                    临时质量 (mg)
-                    <input
-                      type="number"
-                      step="any"
-                      min="0"
-                      className="cex-input h-6 w-20 text-[11px] tabular-nums"
-                      value={masses[doc.id] ?? ""}
-                      placeholder={doc.massMg ? displayNumber(doc.massMg) : "输入质量"}
-                      aria-label={`${doc.name} 的归一化质量 (mg)`}
-                      onChange={(event) => setMasses({ ...masses, [doc.id]: event.target.value })}
-                    />
-                  </label>
-                )}
-              </div>
+              <button
+                key={preset.key}
+                type="button"
+                onClick={() => setSmooth(String(preset.mv))}
+                className={
+                  isOn
+                    ? "h-6 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-1.5 text-[11px] font-medium text-[var(--accent)]"
+                    : "h-6 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-sidebar)]/40 px-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                }
+              >
+                {dq.smoothPresets[preset.key]}
+              </button>
             );
           })}
         </div>
-
-        {/* 平滑档位胶囊 + 步长/平滑微调 */}
-        <div className="mt-3 space-y-1.5 border-t border-[var(--divider)] pt-2.5 text-[11px]">
-          <div className="font-medium text-[var(--text-secondary)]">高斯平滑档位</div>
-          <div className="grid grid-cols-2 gap-1">
-            {SMOOTHING_PRESETS.map((preset) => {
-              const active = Number(smooth) === preset.mv;
-              return (
-                <button
-                  key={preset.key}
-                  type="button"
-                  onClick={() => setSmooth(String(preset.mv))}
-                  className={
-                    active
-                      ? "h-6 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-1.5 text-[11px] font-medium text-[var(--accent)]"
-                      : "h-6 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-panel)] px-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
-                  }
-                >
-                  {dq.smoothPresets[preset.key]}
-                </button>
-              );
-            })}
-          </div>
-          <div className="grid grid-cols-2 gap-2 pt-1 text-[12px]">
-            <label className="grid gap-1 text-[11px] text-[var(--text-secondary)]">步长 (mV)
-              <input className="cex-input h-7 min-w-0 text-[11px] tabular-nums" type="number" min="0.5" max="50" step="0.5" value={grid} onChange={(event) => setGrid(event.target.value)} />
-            </label>
-            <label className="grid gap-1 text-[11px] text-[var(--text-secondary)]" title="差分前对电压网格上的累计容量进行高斯平滑，0 表示关闭">平滑宽度 (mV)
-              <input className="cex-input h-7 min-w-0 text-[11px] tabular-nums" type="number" min="0" max="100" step="1" value={smooth} onChange={(event) => setSmooth(event.target.value)} />
-            </label>
-          </div>
-          {!progress && run && (
-            <div className="text-[11px] text-[var(--text-secondary)]">
-              当前 {settings.gridMv} mV 步长 · {settings.smoothingMv} mV 平滑
-              {(stale || needsManualRun) && (
-                <span className="ml-1 font-medium text-[var(--warning-text)]">· {dq.pendingRecompute}</span>
-              )}
-            </div>
-          )}
+        <div className="grid grid-cols-2 gap-2">
+          <label className="grid gap-1 text-[11px] text-[var(--text-secondary)]">
+            步长 (mV)
+            <input
+              className="cex-input h-7 text-[11px] tabular-nums"
+              type="number"
+              min="0.5"
+              max="50"
+              step="0.5"
+              value={grid}
+              onChange={(event) => setGrid(event.target.value)}
+            />
+          </label>
+          <label className="grid gap-1 text-[11px] text-[var(--text-secondary)]">
+            平滑宽度 (mV)
+            <input
+              className="cex-input h-7 text-[11px] tabular-nums"
+              type="number"
+              min="0"
+              max="100"
+              step="1"
+              value={smooth}
+              onChange={(event) => setSmooth(event.target.value)}
+            />
+          </label>
         </div>
+        {(stale || needsManualRun) && (
+          <div className="text-[11px] font-medium text-[var(--warning-text)]">{dq.pendingRecompute}</div>
+        )}
+      </div>
 
-        <label className="mt-3 flex items-center justify-between gap-2 text-[12px]">容量单位
-          <select
-            className="cex-input h-7 text-[11px]"
-            aria-label="容量单位"
-            value={normalized ? "specific" : "absolute"}
-            onChange={(event) => setNormalized(event.target.value === "specific")}
+      {/* 曲线显示与方向 */}
+      <div className="space-y-2 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+        <div className="text-[11px] font-semibold text-[var(--text-secondary)]">曲线与坐标轴增强</div>
+        <div className="grid grid-cols-2 gap-2">
+          <label className="grid gap-1 text-[11px] text-[var(--text-secondary)]">
+            充放电方向
+            <select
+              className="cex-input h-7 text-[11px]"
+              aria-label="充放电方向"
+              value={direction}
+              onChange={(event) => { setDirection(event.target.value as typeof direction); setFocus(null); setPage(0); }}
+            >
+              <option value="both">充放电</option>
+              <option value="charge">充电</option>
+              <option value="discharge">放电</option>
+            </select>
+          </label>
+          <label className="grid gap-1 text-[11px] text-[var(--text-secondary)]">
+            线型
+            <select
+              className="cex-input h-7 text-[11px]"
+              aria-label="绘图样式"
+              value={mode}
+              onChange={(event) => setMode(event.target.value as EcChartMode)}
+            >
+              <option value="line">折线</option>
+              <option value="lineAndPoints">点线</option>
+              <option value="scatter">散点</option>
+            </select>
+          </label>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            aria-pressed={plotStyle.zeroLine}
+            onClick={() => patchViewAxisStyle("dqdv", { zeroLine: !plotStyle.zeroLine })}
+            className={
+              plotStyle.zeroLine
+                ? "h-6 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                : "h-6 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-sidebar)]/40 px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+            }
           >
-            <option value="specific">mAh/g/V</option>
-            <option value="absolute">mAh/V</option>
+            y = 0 参考线
+          </button>
+          <button
+            type="button"
+            aria-pressed={plotStyle.symmetricY}
+            onClick={() => patchViewAxisStyle("dqdv", { symmetricY: !plotStyle.symmetricY })}
+            className={
+              plotStyle.symmetricY
+                ? "h-6 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                : "h-6 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-sidebar)]/40 px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+            }
+          >
+            {ep.symmetricY}
+          </button>
+        </div>
+        <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+          <input type="checkbox" checked={absolute} onChange={(event) => setAbsolute(event.target.checked)} />
+          <span>放电显示绝对值</span>
+        </label>
+        {!!settings.smoothingMv && (
+          <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+            <input type="checkbox" checked={rawOverlay} onChange={(event) => setRawOverlay(event.target.checked)} />
+            <span>叠加未平滑原始微分曲线</span>
+          </label>
+        )}
+      </div>
+
+      {/* 特征相变峰标线与图上选窗 */}
+      <div className="space-y-2 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold text-[var(--text-secondary)]">特征相变峰与选窗</span>
+          <button
+            type="button"
+            aria-pressed={annotatePeaks}
+            onClick={() => setAnnotatePeaks((v) => !v)}
+            className={
+              annotatePeaks
+                ? "inline-flex h-6 items-center gap-1 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                : "inline-flex h-6 items-center gap-1 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-sidebar)]/40 px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+            }
+          >
+            <Sparkles size={11} />
+            {dq.annotatePeaks}
+          </button>
+        </div>
+        <label className="grid gap-1 text-[11px] text-[var(--text-secondary)]">
+          材料峰位预设
+          <select
+            aria-label={dq.peakPreset}
+            className="cex-input h-7 text-[11px]"
+            value={peakPreset}
+            onChange={(e) => setPeakPreset(e.target.value as PeakPresetId)}
+          >
+            <option value="highNi">{dq.peakPresets.highNi}</option>
+            <option value="lfp">{dq.peakPresets.lfp}</option>
+            <option value="custom">{dq.peakPresets.custom}</option>
+            <option value="none">不标峰</option>
           </select>
         </label>
-        <label className="mt-2 flex items-center gap-2 text-[12px]">
-          <input type="checkbox" checked={absolute} onChange={(event) => setAbsolute(event.target.checked)} />
-          放电显示绝对值
-        </label>
-        {normalized && (run?.sources ?? []).some((item) => !massOf(item.doc).massMg) && (
-          <div className="mt-1.5 text-[11px] text-[var(--warning-text)]">
-            部分文件未设质量，已暂不显示；点击上方「{dq.fillMass}」可立即补填。
-          </div>
-        )}
-      </aside>
+        <Button
+          kind="secondary"
+          className="w-full justify-center text-[11px]"
+          onClick={() => { setFocus(null); setView("curves"); setPicking("first"); }}
+        >
+          <Crosshair size={12} /> 图上两点选峰分析窗
+        </Button>
+      </div>
 
-      <section aria-label="dQ/dV 结果" className="flex min-h-0 min-w-0 flex-col">
-        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--divider)] px-3 py-2 text-[12px]">
-          <Segmented value={view} onChange={(value) => { setView(value as View); setPicking(false); }} options={[
-            { value: "curves", label: "曲线" }, { value: "evolution", label: "演变" }, { value: "peaks", label: "峰分析" },
-          ]} />
-          {view !== "evolution" && (
-            <select className="cex-input h-7 text-[11px]" aria-label="充放电方向" value={direction}
-              onChange={(event) => { setDirection(event.target.value as typeof direction); setFocus(null); setPage(0); }}>
-              <option value="both">充放电</option><option value="charge">充电</option><option value="discharge">放电</option>
-            </select>
-          )}
-          {view === "curves" && <EcChartModeSelect value={mode} onChange={setMode} />}
-          {view === "curves" && (
-            <>
-              <button
-                type="button"
-                aria-pressed={plotStyle.symmetricY}
-                onClick={() => setPlotStyle((s) => ({ ...s, symmetricY: !s.symmetricY }))}
-                className={
-                  plotStyle.symmetricY
-                    ? "h-7 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
-                    : "h-7 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
-                }
-              >
-                {ep.symmetricY}
-              </button>
-              <button
-                type="button"
-                aria-pressed={annotatePeaks}
-                onClick={() => setAnnotatePeaks((v) => !v)}
-                className={
-                  annotatePeaks
-                    ? "inline-flex h-7 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
-                    : "inline-flex h-7 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
-                }
-              >
-                <Sparkles size={12} />
-                {dq.annotatePeaks}
-              </button>
-              {annotatePeaks && (
-                <select
-                  aria-label={dq.peakPreset}
-                  className="cex-input h-7 text-[11px]"
-                  value={peakPreset}
-                  onChange={(e) => setPeakPreset(e.target.value as PeakPresetId)}
-                >
-                  <option value="highNi">{dq.peakPresets.highNi}</option>
-                  <option value="lfp">{dq.peakPresets.lfp}</option>
-                  <option value="custom">{dq.peakPresets.custom}</option>
-                </select>
-              )}
-              {!!settings.smoothingMv && (
-                <label className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-                  <input type="checkbox" checked={rawOverlay} onChange={(event) => setRawOverlay(event.target.checked)} />
-                  叠加未平滑
-                </label>
-              )}
-            </>
-          )}
-          <span className="flex-1" />
-          {view === "curves" && (
-            <>
-              <EcPlotStylePopover
-                style={plotStyle}
-                onChange={setPlotStyle}
-                paletteMode={isMultiFile ? "categorical" : "sequential"}
-                showChargeDischarge
-                showDqdvOptions
+      {/* 临时质量覆写（支持无质量文件临时对比） */}
+      {normalized && selected.length > 0 && (
+        <div className="space-y-1.5 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+          <div className="text-[11px] font-semibold text-[var(--text-secondary)]">归一化质量 (mg)</div>
+          {selected.map((doc) => (
+            <div key={doc.id} className="flex items-center gap-1.5 text-[11px]">
+              <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">{displayNameOf(doc)}</span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                className="cex-input h-6 w-20 text-[11px] tabular-nums"
+                value={masses[doc.id] ?? ""}
+                placeholder={doc.massMg ? displayNumber(doc.massMg) : "缺质量"}
+                aria-label={`${doc.name} 的归一化质量 (mg)`}
+                onChange={(event) => setMasses({ ...masses, [doc.id]: event.target.value })}
               />
-              <Button
-                kind="secondary"
-                onClick={() => void saveTable("origin")}
-                disabled={!eligible.length || exporting}
-                title="导出公共电压轴对齐的 Origin 3 行表头宽表 CSV"
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* 工步与采样诊断 */}
+      {run && (
+        <details className="rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2 text-[11px] text-[var(--text-secondary)]">
+          <summary className="cursor-pointer select-none font-medium text-[var(--text-primary)]">
+            工步与采样诊断 · {allRefs.length} 条{diagnostics.length > 0 ? ` · ${diagnostics.length} 提示` : ""}
+          </summary>
+          <div className="mt-1.5 max-h-40 space-y-1 overflow-auto">
+            {visible.map((ref) => (
+              <div key={ref.key} className="leading-snug">
+                {traceName(ref)} · {displayNumber(ref.trace.currentMa)} mA · {displayNumber(ref.trace.sampleMv)} mV
+                {view === "curves" && (
+                  <button
+                    type="button"
+                    className="ml-1.5 text-[var(--accent)] hover:underline"
+                    onClick={() => void locate(ref, ref.trace.records[Math.floor(ref.trace.records.length / 2)])}
+                  >
+                    定位工步
+                  </button>
+                )}
+              </div>
+            ))}
+            {diagnostics.map((issue, i) => (
+              <div key={i} className="text-[var(--warning-text)]">{issue}</div>
+            ))}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {/* L2 轻量单行语境条（38px，0 换行） */}
+        <div
+          data-ec-l2-strip="dqdv"
+          className="flex h-[38px] shrink-0 items-center gap-2 overflow-x-auto border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/55 px-3 text-[12px]"
+        >
+          <Segmented<View>
+            value={view}
+            onChange={(value) => { setView(value); setPicking(false); }}
+            options={[
+              { value: "curves", label: "曲线" },
+              { value: "peaks", label: "峰分析" },
+              { value: "evolution", label: "热图" },
+            ]}
+          />
+
+          {/* 圈号弹出胶囊 */}
+          <Popover.Root>
+            <Popover.Trigger asChild>
+              <button
+                type="button"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--hover)]"
               >
-                <FileSpreadsheet size={13} />
-                {ep.originCsvBtn}
-              </Button>
-              <Button
-                kind="secondary"
-                onClick={() => exportTriggerRef.current?.()}
-                disabled={!series.length}
+                <span className="max-w-28 truncate tabular-nums">{cycleChipLabel}</span>
+                <ChevronDown size={11} className="text-[var(--text-secondary)]" />
+              </button>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Content align="start" sideOffset={6} className="capsule-popover z-50 w-[420px] max-w-[92vw] space-y-2.5 p-3">
+                {selected.length === 1 ? (
+                  <CycleSelector
+                    total={selected[0].counts.cycles}
+                    value={expressions[selected[0].id] ?? ""}
+                    onChange={(expr) => setExpressions((prev) => ({ ...prev, [selected[0].id]: expr }))}
+                    allowEmpty
+                    autoHint={autoCycleNumber != null ? dq.autoCycleBadge(autoCycleNumber) : null}
+                    ariaLabel="dQ/dV 选圈器"
+                  />
+                ) : (
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-medium text-[var(--text-secondary)]">{dq.unifiedCycles}</div>
+                    <CycleSelector
+                      total={selectedMaxTotal}
+                      value={unifiedExpr}
+                      onChange={syncUnifiedCycles}
+                      compact
+                      allowEmpty
+                      placeholder="同步圈号如 1,50"
+                      ariaLabel="dQ/dV 统一圈号"
+                    />
+                    <div className="max-h-40 space-y-1 overflow-auto border-t border-[var(--divider)] pt-2">
+                      {selected.map((doc) => (
+                        <div key={doc.id} className="flex items-center gap-2 text-[11px]">
+                          <span className="min-w-0 flex-1 truncate">{displayNameOf(doc)}</span>
+                          <input
+                            className="cex-input h-6 w-28 text-[11px]"
+                            placeholder="自动首圈"
+                            value={expressions[doc.id] ?? ""}
+                            onChange={(e) => setExpressions((prev) => ({ ...prev, [doc.id]: e.target.value }))}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+
+          {/* 主人拍板定案 #2：一键 H2→H3 高压聚焦 + 双图对照开关 */}
+          {view === "curves" && (
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-ec-h2h3-zoom="true"
+                aria-pressed={h2h3Zoom && !h2h3OutOfRange}
+                title={
+                  h2h3OutOfRange
+                    ? `当前实测电压（${h2h3Range[0].toFixed(2)}–${h2h3Range[1].toFixed(2)} V）与 H2→H3 区间（${H2H3_DEFAULT_RANGE[0].toFixed(2)}–${H2H3_DEFAULT_RANGE[1].toFixed(2)} V）无交集`
+                    : `一键放大高镍 H2→H3 高压相变区（${h2h3Range[0].toFixed(2)}–${h2h3Range[1].toFixed(2)} V），再点恢复全谱`
+                }
+                onClick={() => {
+                  if (h2h3OutOfRange) {
+                    notify(
+                      "error",
+                      `当前数据电压区间（${h2h3Range[0].toFixed(2)}–${h2h3Range[1].toFixed(2)} V）与 H2→H3 高压区（4.00–4.35 V）无交集，已保持全谱显示`,
+                    );
+                    setH2h3Zoom(true);
+                    return;
+                  }
+                  setH2h3Zoom((v) => !v);
+                }}
+                className={
+                  h2h3Zoom && !h2h3OutOfRange
+                    ? "inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                    : "inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                }
               >
-                <Download size={13} />
-                {ep.exportPaperBtn}
-              </Button>
-            </>
+                <ZoomIn size={12} />
+                <span>H2→H3</span>
+              </button>
+              <button
+                type="button"
+                data-ec-h2h3-split="true"
+                aria-pressed={splitH2h3 && !h2h3OutOfRange}
+                title="双图对照：左侧全谱高亮框 + 右侧 H2→H3 高压放大 ECharts"
+                onClick={() => {
+                  if (h2h3OutOfRange) {
+                    notify(
+                      "error",
+                      `当前数据电压区间（${h2h3Range[0].toFixed(2)}–${h2h3Range[1].toFixed(2)} V）与 H2→H3 高压区（4.00–4.35 V）无交集，无法拆分高压放大图`,
+                    );
+                    setH2h3Zoom(true);
+                    return;
+                  }
+                  setSplitH2h3((v) => {
+                    const next = !v;
+                    if (next) setH2h3Zoom(true);
+                    return next;
+                  });
+                }}
+                className={
+                  splitH2h3 && !h2h3OutOfRange
+                    ? "inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                    : "inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                }
+              >
+                <Columns2 size={12} />
+                <span>双图对照</span>
+              </button>
+            </div>
           )}
-          <Button kind="ghost" onClick={() => void saveTable("curves")} disabled={!eligible.length || exporting}>
-            {ep.fullTraceCsvBtn}
-          </Button>
+
+          {/* 单位一键切换 */}
+          <button
+            type="button"
+            title="点击切换质量归一化单位 mAh/g/V 与绝对容量单位 mAh/V"
+            onClick={() => setNormalized((v) => !v)}
+            className="h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] font-medium tabular-nums text-[var(--text-primary)] hover:bg-[var(--hover)]"
+          >
+            {unit}
+          </button>
+
+          {normalized && missingMassDocs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = missingMassDocs[0];
+                if (onEditMass) onEditMass(target);
+                else setMassDialogDoc(target);
+              }}
+              className="h-7 shrink-0 rounded-[var(--radius-button)] bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] px-2 text-[11px] font-medium text-[var(--warning-text)] hover:opacity-85"
+            >
+              缺质量 · 补填
+            </button>
+          )}
+
+          <span className="flex-1" />
+
+          {/* 平滑状态徽标（点击直达 Inspector 分析） */}
+          <button
+            type="button"
+            onClick={() => toggleInspector("analysis")}
+            title="打开右侧分析抽屉调整平滑、步长、标峰与零线"
+            className="hidden h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] tabular-nums text-[var(--text-secondary)] hover:bg-[var(--hover)] lg:inline-flex"
+          >
+            <SlidersHorizontal size={11} />
+            <span>平滑 {settings.smoothingMv}mV</span>
+          </button>
+
+          {(stale || needsManualRun) && !progress && (
+            <Button
+              kind="primary"
+              className="h-7 shrink-0 px-2.5 text-[11px]"
+              disabled={!canRun}
+              onClick={() => {
+                lastAutoKeyRef.current = autoRecomputeKey;
+                void start(selected.map((doc) => ({ doc, expression: expressions[doc.id] ?? "" })), proposed);
+              }}
+            >
+              重新计算
+            </Button>
+          )}
         </div>
 
-        {/* 单文件快捷科研选圈器（无需手敲表达式） */}
-        {selected.length === 1 && (
-          <div className="border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/40 px-3 py-1.5">
-            <CycleSelector
-              total={selected[0].counts.cycles}
-              value={expressions[selected[0].id] ?? ""}
-              onChange={(expr) => setExpressions((prev) => ({ ...prev, [selected[0].id]: expr }))}
-              allowEmpty
-              autoHint={autoCycleNumber != null ? dq.autoCycleBadge(autoCycleNumber) : null}
-              ariaLabel="dQ/dV 选圈器"
-            />
+        {progress && (
+          <div role="status" className="shrink-0 border-b border-[var(--divider)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
+            {progress}
           </div>
         )}
-
-        {progress && <div role="status" className="border-b border-[var(--divider)] px-3 py-2 text-[12px]">{progress}</div>}
         {run && (run.cancelled || run.errors.length > 0) && (
-          <div role="status" className="max-h-24 overflow-auto whitespace-pre-wrap border-b border-[var(--divider)] px-3 py-2 text-[12px]">
+          <div role="status" className="max-h-20 shrink-0 overflow-auto whitespace-pre-wrap border-b border-[var(--divider)] px-3 py-1.5 text-[11px] text-[var(--warning-text)]">
             {[run.cancelled ? "已停止。可以查看已完成的循环。" : "", ...run.errors].filter(Boolean).join("\n")}
           </div>
         )}
         {!progress && comparisonWarnings.length > 0 && (
-          <div className="border-b border-[var(--divider)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
+          <div className="shrink-0 border-b border-[var(--divider)] px-3 py-1 text-[11px] text-[var(--text-secondary)]">
             {comparisonWarnings.join(" · ")}
           </div>
         )}
-        {view === "curves" && <>
-          {(focus || lastPage > 0 || picking !== false) && <div className="flex min-h-8 flex-wrap items-center gap-2 px-3 text-[12px]">
-            {focus && <Button kind="ghost" onClick={() => setFocus(null)}>显示已选各圈</Button>}
-            {lastPage > 0 && <>
-              <Button kind="ghost" disabled={activePage === 0} onClick={() => setPage(activePage - 1)}>上一组</Button>
-              <span>曲线 {activePage * seriesPerPage + 1}–{Math.min(displayed.length, (activePage + 1) * seriesPerPage)} / {displayed.length}</span>
-              <Button kind="ghost" disabled={activePage === lastPage} onClick={() => setPage(activePage + 1)}>下一组</Button>
-            </>}
-            {picking !== false && <><Crosshair size={14} /><span>{picking === "first" ? "选择电压窗口的第一条边界" : "选择另一条边界"}</span>
-              <Button kind="ghost" onClick={() => setPicking(false)}>取消选窗</Button></>}
-          </div>}
-          <div className="min-h-32 flex-1 px-2 py-1">
-            {series.length ? (
-              <EcLineChart
-                series={series}
-                xName={xAxisTitle}
-                y1Name={yAxisTitle}
-                mode={mode}
-                height="100%"
-                xRange={axisResolved.xRange}
-                y1Range={axisResolved.y1Range}
-                xInterval={axisResolved.xInterval}
-                y1Interval={axisResolved.y1Interval}
-                zeroLine={plotStyle.zeroLine}
-                symmetricY={plotStyle.symmetricY}
-                markLines={peakMarkLines}
-                plotStyle={plotStyle}
-                hideFloatingExport
-                exportTriggerRef={exportTriggerRef}
-                onRecord={(record, _name, seriesIndex) => {
-                  const ref = sourceByIndex[seriesIndex];
-                  if (ref) void locate(ref, record);
-                }}
-                onX={picking !== false ? pickVoltage : undefined}
-                selectedRange={window}
-                exportName={`${displayNameOf(primary)}-dQdV`}
-                figureMetadata={{
-                  ...metadata,
-                  visibleTraces: visible.map((ref) =>
-                    traceMetadata(ref, settings, unit, massOf(ref.source.doc), displayNameOf(ref.source.doc)),
-                  ),
-                }}
-              />
-            ) : (
-              <div className="grid h-full place-items-center text-sm text-[var(--text-secondary)]" role="status">
-                {progress ? "正在计算 dQ/dV…" : run ? "所选方向和圈段没有可绘制的曲线" : "选择 CEX 文件和圈号开始计算"}
+        {view === "curves" && h2h3OutOfRange && (h2h3Zoom || splitH2h3) && (
+          <div
+            role="status"
+            data-ec-h2h3-out-of-range="true"
+            className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--divider)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-3 py-1 text-[11px] text-[var(--warning-text)]"
+          >
+            <span>
+              当前实测电压范围（{h2h3Range[0].toFixed(2)}–{h2h3Range[1].toFixed(2)} V）与高镍 H2→H3 区间（4.00–4.35 V）无交集，已保持全谱范围显示（避免空白画布）。
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setH2h3Zoom(false);
+                setSplitH2h3(false);
+              }}
+              className="shrink-0 font-medium text-[var(--accent)] hover:underline"
+            >
+              关闭提示
+            </button>
+          </div>
+        )}
+
+        {view === "curves" && (
+          <>
+            {(focus || lastPage > 0 || picking !== false) && (
+              <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-2 border-b border-[var(--divider)] px-3 text-[11px]">
+                {focus && <Button kind="ghost" className="h-6 px-2 text-[11px]" onClick={() => setFocus(null)}>显示已选各圈</Button>}
+                {lastPage > 0 && (
+                  <>
+                    <Button kind="ghost" className="h-6 px-2 text-[11px]" disabled={activePage === 0} onClick={() => setPage(activePage - 1)}>上一组</Button>
+                    <span>曲线 {activePage * seriesPerPage + 1}–{Math.min(displayed.length, (activePage + 1) * seriesPerPage)} / {displayed.length}</span>
+                    <Button kind="ghost" className="h-6 px-2 text-[11px]" disabled={activePage === lastPage} onClick={() => setPage(activePage + 1)}>下一组</Button>
+                  </>
+                )}
+                {picking !== false && (
+                  <>
+                    <Crosshair size={13} className="text-[var(--accent)]" />
+                    <span>{picking === "first" ? "点击图上选择峰窗口第一条边界" : "点击选择另一条边界"}</span>
+                    <Button kind="ghost" className="h-6 px-2 text-[11px]" onClick={() => setPicking(false)}>取消选窗</Button>
+                  </>
+                )}
               </div>
             )}
-          </div>
-          {source && <div className="flex h-42 shrink-0 flex-col border-t border-[var(--divider)]">
-            <div className="flex min-w-0 items-center gap-2 px-3 py-1 text-[11px] tabular-nums">
-              <span className="min-w-0 flex-1 truncate">{traceName(source.ref)} · {source.data.step?.mode}
-                {` · 记录 ${source.data.record.number} · ${displayNumber(source.data.record.current, 5)} mA`}</span>
-              <button className="p-1 hover:bg-[var(--hover)]" aria-label="关闭原始工步" onClick={() => setSource(undefined)}><X size={14} /></button>
+
+            <div className="min-h-32 flex-1 p-2">
+              {series.length ? (
+                splitH2h3 && !h2h3OutOfRange ? (
+                  <div data-ec-dqdv-dual="true" className="grid h-full min-h-0 grid-cols-1 gap-2 min-[900px]:grid-cols-2">
+                    <div className="flex min-h-0 flex-col rounded-[var(--radius-input)] border border-[var(--divider)] p-1.5">
+                      <div className="mb-1.5 flex items-center justify-between border-b border-[var(--divider)]/60 px-2 pb-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                        <span>全谱视图</span>
+                        <span className="tabular-nums text-[var(--accent)]">
+                          高亮区 {h2h3Range[0].toFixed(2)}–{h2h3Range[1].toFixed(2)} V
+                        </span>
+                      </div>
+                      <div className="min-h-0 flex-1">
+                        <EcLineChart
+                          series={series}
+                          xName={xAxisTitle}
+                          y1Name={yAxisTitle}
+                          mode={mode}
+                          height="100%"
+                          xRange={axisResolved.xRange}
+                          y1Range={axisResolved.y1Range}
+                          xInterval={axisResolved.xInterval}
+                          y1Interval={axisResolved.y1Interval}
+                          zeroLine={plotStyle.zeroLine}
+                          symmetricY={plotStyle.symmetricY}
+                          markLines={peakMarkLines}
+                          plotStyle={plotStyle}
+                          paperPreview={paperViewMode}
+                          onAxisTitleClick={openInspectorForAxis}
+                          onLegendClickRename={handleLegendClickRename}
+                          hideFloatingExport
+                          exportActionsRef={exportActionsRef}
+                          onRecord={(record, _name, seriesIndex) => {
+                            const ref = sourceByIndex[seriesIndex];
+                            if (ref) void locate(ref, record);
+                          }}
+                          onX={picking !== false ? pickVoltage : undefined}
+                          selectedRange={window ?? h2h3Range}
+                          exportName={`${displayNameOf(primary)}-dQdV`}
+                          figureMetadata={figureMetadata}
+                        />
+                      </div>
+                    </div>
+                    <div className="flex min-h-0 flex-col rounded-[var(--radius-input)] border border-[var(--divider)] p-1.5">
+                      <div className="mb-1.5 flex items-center justify-between border-b border-[var(--divider)]/60 px-2 pb-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                        <span>H2→H3 高压相变区放大</span>
+                        <span className="tabular-nums">{h2h3Range[0].toFixed(2)}–{h2h3Range[1].toFixed(2)} V</span>
+                      </div>
+                      <div className="min-h-0 flex-1">
+                        <EcLineChart
+                          series={series}
+                          xName={xAxisTitle}
+                          y1Name={yAxisTitle}
+                          mode={mode}
+                          height="100%"
+                          xRange={{ min: h2h3Range[0], max: h2h3Range[1] }}
+                          y1Range={axisResolved.y1Range}
+                          zeroLine={plotStyle.zeroLine}
+                          symmetricY={plotStyle.symmetricY}
+                          markLines={peakMarkLines}
+                          plotStyle={plotStyle}
+                          paperPreview={paperViewMode}
+                          onAxisTitleClick={openInspectorForAxis}
+                          onLegendClickRename={handleLegendClickRename}
+                          hideFloatingExport
+                          onRecord={(record, _name, seriesIndex) => {
+                            const ref = sourceByIndex[seriesIndex];
+                            if (ref) void locate(ref, record);
+                          }}
+                          onX={picking !== false ? pickVoltage : undefined}
+                          selectedRange={window}
+                          exportName={`${displayNameOf(primary)}-dQdV-H2H3`}
+                          figureMetadata={figureMetadata}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <EcLineChart
+                    series={series}
+                    xName={xAxisTitle}
+                    y1Name={yAxisTitle}
+                    mode={mode}
+                    height="100%"
+                    xRange={effectiveSingleXRange}
+                    y1Range={axisResolved.y1Range}
+                    xInterval={h2h3Zoom ? undefined : axisResolved.xInterval}
+                    y1Interval={axisResolved.y1Interval}
+                    zeroLine={plotStyle.zeroLine}
+                    symmetricY={plotStyle.symmetricY}
+                    markLines={peakMarkLines}
+                    plotStyle={plotStyle}
+                    paperPreview={paperViewMode}
+                    onAxisTitleClick={openInspectorForAxis}
+                    onLegendClickRename={handleLegendClickRename}
+                    hideFloatingExport
+                    exportActionsRef={exportActionsRef}
+                    onRecord={(record, _name, seriesIndex) => {
+                      const ref = sourceByIndex[seriesIndex];
+                      if (ref) void locate(ref, record);
+                    }}
+                    onX={picking !== false ? pickVoltage : undefined}
+                    selectedRange={window}
+                    exportName={`${displayNameOf(primary)}-dQdV`}
+                    figureMetadata={figureMetadata}
+                  />
+                )
+              ) : (
+                <div className="grid h-full place-items-center text-[13px] text-[var(--text-secondary)]" role="status">
+                  {progress
+                    ? "正在计算 dQ/dV…"
+                    : normalized && missingMassDocs.length === selected.length
+                      ? "当前文件未设置活性物质质量，请点击上方「缺质量 · 补填」或切换 mAh/V"
+                      : run
+                        ? "所选方向和圈段没有可绘制的曲线"
+                        : "准备计算 dQ/dV…"}
+                </div>
+              )}
             </div>
-            <div className="min-h-0 flex-1 px-2">
-              <EcLineChart series={[{ name: "原始记录", data: source.data.points.map(([q, v]) => [q, v]) }]}
-                xName="记录容量 (mAh)" y1Name="电压 (V)" height="100%"
-                focusedPoint={source.data.record.capacity == null ? null : { x: source.data.record.capacity, y: [source.data.record.voltage] }} />
+
+            {source && (
+              <div className="flex h-42 shrink-0 flex-col border-t border-[var(--divider)]">
+                <div className="flex min-w-0 items-center gap-2 px-3 py-1 text-[11px] tabular-nums">
+                  <span className="min-w-0 flex-1 truncate">
+                    {traceName(source.ref)} · {source.data.step?.mode}
+                    {` · 记录 ${source.data.record.number} · ${displayNumber(source.data.record.current, 5)} mA`}
+                  </span>
+                  <button
+                    type="button"
+                    className="rounded p-1 hover:bg-[var(--hover)]"
+                    aria-label="关闭原始工步"
+                    onClick={() => setSource(undefined)}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+                <div className="min-h-0 flex-1 px-2">
+                  <EcLineChart
+                    series={[{ name: "原始记录", data: source.data.points.map(([q, v]) => [q, v]) }]}
+                    xName="记录容量 (mAh)"
+                    y1Name="电压 (V)"
+                    height="100%"
+                    paperPreview={paperViewMode}
+                    focusedPoint={source.data.record.capacity == null ? null : { x: source.data.record.capacity, y: [source.data.record.voltage] }}
+                  />
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        {view === "evolution" && (heatSource ? (
+          <>
+            <div className="flex flex-wrap items-center gap-2 border-b border-[var(--divider)] px-3 py-1.5 text-[12px]">
+              <select className="cex-input h-7 text-[11px]" aria-label="热图文件" value={heatSource.doc.id} onChange={(event) => setSourceId(event.target.value)}>
+                {heatSources.map(({ doc }) => <option key={doc.id} value={doc.id}>{displayNameOf(doc)}</option>)}
+              </select>
+              <select className="cex-input h-7 text-[11px]" aria-label="热图方向" value={heatDirection} onChange={(event) => setHeatDirection(event.target.value as Direction)}>
+                <option value="charge">充电</option>
+                <option value="discharge">放电</option>
+              </select>
+              <span className="text-[11px] text-[var(--text-secondary)]">{heatSource.cycles.length} 圈 · {unit}</span>
             </div>
-          </div>}
-        </>}
-        {view === "evolution" && (heatSource ? <>
-          <div className="flex flex-wrap gap-2 px-3 py-2 text-[12px]">
-            <select className="cex-input" aria-label="热图文件" value={heatSource.doc.id} onChange={(event) => setSourceId(event.target.value)}>
-              {heatSources.map(({ doc }) => <option key={doc.id} value={doc.id}>{displayNameOf(doc)}</option>)}
-            </select>
-            <select className="cex-input" aria-label="热图方向" value={heatDirection}
-              onChange={(event) => setHeatDirection(event.target.value as Direction)}>
-              <option value="charge">充电</option><option value="discharge">放电</option>
-            </select>
-            <span className="self-center text-[var(--text-secondary)]">{heatSource.cycles.length} 圈 · {unit}</span>
-          </div>
-          <DqdvHeatmap source={heatSource} direction={heatDirection} unit={unit} gridMv={settings.gridMv}
-            scale={normalized && heatMass ? 1000 / heatMass : 1} absolute={absolute}
-            metadata={{ ...metadata, selectedFile: heatSource.doc.filename, direction: heatDirection }} onCycle={showCycle} />
-        </> : <div role="status" className="m-auto p-4 text-sm text-[var(--text-secondary)]">计算所需循环后查看热图</div>)}
-        {view === "peaks" && <DqdvPeaks rows={peaks} sources={run?.sources ?? []} unit={unit} areaUnit={areaUnit} metadata={metadata} label={peakLabel}
-          from={from} to={to} baseline={baseline} onFrom={setFrom} onTo={setTo} onLabel={setPeakLabel} onBaseline={setBaseline}
-          onPick={() => { setFocus(null); setView("curves"); setPicking("first"); }} onExport={() => void saveTable("peaks")} exporting={exporting} />}
-        {run && <details className="max-h-32 shrink-0 overflow-auto border-t border-[var(--divider)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
-          <summary className="cursor-pointer select-none">工步与采样 · {allRefs.length} 条曲线
-            {diagnostics.length > 0 && ` · ${diagnostics.length} 条数据提示`}</summary>
-          {visible.map((ref) => <div className="mt-1.5" key={ref.key}>{traceName(ref)} · {displayNumber(ref.trace.currentMa)} mA
-            {` · ${ref.trace.count} 点 · 采样电压间隔中位数 ${displayNumber(ref.trace.sampleMv)} mV`}
-            {` · 恒压容量 ${displayNumber(ref.cycle.cvCapacityMah)} mAh`}
-            {ref.trace.capacitySource === "integrated" && " · 电流积分"}
-            {!!ref.trace.warnings.length && ` · ${ref.trace.warnings.join("，")}`}
-            {view === "curves" && <button className="ml-2 text-[var(--accent)] hover:underline" type="button"
-              onClick={() => void locate(ref, ref.trace.records[Math.floor(ref.trace.records.length / 2)])}>查看工步</button>}</div>)}
-          {diagnostics.map((issue, i) => <div className="mt-1" key={i}>{issue}</div>)}
-        </details>}
-      </section>
+            <DqdvHeatmap
+              source={heatSource}
+              direction={heatDirection}
+              unit={unit}
+              gridMv={settings.gridMv}
+              scale={normalized && heatMass ? 1000 / heatMass : 1}
+              absolute={absolute}
+              metadata={{ ...metadata, selectedFile: heatSource.doc.filename, direction: heatDirection }}
+              onCycle={showCycle}
+            />
+          </>
+        ) : (
+          <div role="status" className="m-auto p-4 text-[13px] text-[var(--text-secondary)]">计算所需循环后查看热图</div>
+        ))}
+
+        {view === "peaks" && (
+          <DqdvPeaks
+            rows={peaks}
+            sources={run?.sources ?? []}
+            unit={unit}
+            areaUnit={areaUnit}
+            metadata={metadata}
+            label={peakLabel}
+            from={from}
+            to={to}
+            baseline={baseline}
+            onFrom={setFrom}
+            onTo={setTo}
+            onLabel={setPeakLabel}
+            onBaseline={setBaseline}
+            onPick={() => { setFocus(null); setView("curves"); setPicking("first"); }}
+            onExport={() => void saveTable("peaks")}
+            exporting={exporting}
+          />
+        )}
+      </div>
+
+      <EcInspectorDrawer
+        viewKey="dqdv"
+        styleConfig={{
+          paletteMode: isMultiFile ? "categorical" : "sequential",
+          showChargeDischarge: true,
+          showDqdvOptions: true,
+        }}
+        analysisContent={analysisContent}
+        focusedCex={primary}
+        onEditMass={onEditMass ?? ((d) => setMassDialogDoc(d))}
+        onOpenWorkInfo={onOpenWorkInfo}
+      />
+
       {massDialogDoc && <CexMassDialog doc={massDialogDoc} onClose={() => setMassDialogDoc(null)} />}
     </div>
   );

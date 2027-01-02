@@ -1,19 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import * as echarts from "echarts";
 import { chartInitOptions, chartResizeObserver, useChartTheme } from "../../plot/chartLifecycle";
 import { ImageDown, Maximize2 } from "lucide-react";
 import { IconButton } from "../../../components/controls";
 import { exportEcFigure, exportFigureSvg } from "../../../services/exports";
+import { useUiStore } from "../../../stores";
 import { t } from "../../../i18n";
 import type { FigureFont } from "../../../services/figure";
 import {
   buildBodeFigure,
   buildEcFigure,
+  renderFigurePng,
+  renderFigureSvg,
   type BuiltFigure,
   type FigureSize,
 } from "../../plot/publication";
 import { PublicationDialog } from "../../plot/PublicationDialog";
 import { paddedValueBounds } from "../../plot/axisBounds";
+import type { EcChartExportActions } from "../EcLineChart";
 import { captureEcView, type EcExportView } from "../ecExportView";
 import { numberLabel, type EisFile } from "./model";
 
@@ -129,6 +133,7 @@ function makeOption(
   height: number,
   xRange?: AxisRange,
   equalAspect = true,
+  paperPreview = false,
 ): echarts.EChartsOption {
   const bode = view === "bode";
   const nyquist = view === "nyquist";
@@ -145,10 +150,20 @@ function makeOption(
   const y1Bounds = bode ? visibleYExtent(traces, 1, xRange, false) : null;
   const xName = cv ? "电位 (V)" : nyquist ? "Z′ (Ω)" : "频率 (Hz)";
   const yName = cv ? "电流 (mA)" : nyquist ? "−Z″ (Ω)" : bode ? "|Z| (Ω)" : "残差 (Ω)";
-  const label = { color: theme("--text-secondary"), fontSize: 11, formatter: (n: number) => numberLabel(n, 3) };
-  const nameTextStyle = { color: theme("--text-secondary"), fontSize: 12 };
-  const splitLine = { show: true, lineStyle: { color: theme("--plot-grid") } };
-  const commonAxis = { axisLabel: label, nameTextStyle, splitLine, axisLine: { onZero: false } };
+  const paperInk = theme("--paper-ink") || "#111111";
+  const paperBg = theme("--paper-bg") || "#ffffff";
+  const textCol = paperPreview ? paperInk : theme("--text-secondary");
+  const label = { color: textCol, fontSize: 11, formatter: (n: number) => numberLabel(n, 3) };
+  const nameTextStyle = { color: textCol, fontSize: 12 };
+  const splitLine = { show: !paperPreview, lineStyle: { color: theme("--plot-grid") } };
+  const commonAxis = {
+    triggerEvent: true,
+    axisLabel: label,
+    nameTextStyle,
+    splitLine,
+    axisLine: { onZero: false, lineStyle: paperPreview ? { color: paperInk, width: 1.2 } : undefined },
+    axisTick: paperPreview ? { show: true, inside: true, lineStyle: { color: paperInk } } : undefined,
+  };
   const xAxis = {
     ...commonAxis, type: cv || nyquist ? "value" as const : "log" as const, scale: !nyquistEqual,
     name: xName, nameLocation: "middle" as const, nameGap: 28,
@@ -163,12 +178,13 @@ function makeOption(
   };
   const sides = { left: plotSideInset, right: plotSideInset };
   const xZoom = { type: "inside" as const, xAxisIndex: bode ? [0, 1] : [0], filterMode: "none" as const };
+  const frameStyle = paperPreview ? { show: true, borderColor: paperInk, borderWidth: 1.2 } : {};
   return {
     animation: false,
-    backgroundColor: theme("--plot-bg"),
+    backgroundColor: paperPreview ? paperBg : theme("--plot-bg"),
     grid: bode
-      ? [{ top: 34, height: "32%", ...sides }, { top: "51%", bottom: 53, ...sides }]
-      : bounds?.grid ?? { top: 34, bottom: 53, ...sides },
+      ? [{ top: 34, height: "32%", ...sides, ...frameStyle }, { top: "51%", bottom: 53, ...sides, ...frameStyle }]
+      : { ...(bounds?.grid ?? { top: 34, bottom: 53, ...sides }), ...frameStyle },
     xAxis: bode ? [{ ...xAxis, name: "", axisLabel: { show: false } }, { ...xAxis, gridIndex: 1 }] : xAxis,
     yAxis: bode ? [yAxis, { ...yAxis, type: "value", name: "相位 (°)", gridIndex: 1, ...(y1Bounds ?? {}) }] : yAxis,
     dataZoom: nyquist ? [{ ...xZoom, yAxisIndex: [0] }] : bode ? [xZoom, { type: "inside" as const, yAxisIndex: [0, 1], filterMode: "none" as const }] : [xZoom],
@@ -299,17 +315,27 @@ export function ChiChart({
   filename,
   xRange,
   equalAspect = true,
+  paperPreview = false,
+  hideFloatingButtons = false,
+  onAxisTitleClick,
+  exportActionsRef,
 }: {
   view: View;
   traces: Trace[];
   filename: string;
   xRange?: AxisRange;
   equalAspect?: boolean;
+  paperPreview?: boolean;
+  hideFloatingButtons?: boolean;
+  onAxisTitleClick?: (axis: "x" | "y1" | "y2") => void;
+  exportActionsRef?: MutableRefObject<EcChartExportActions | null>;
 }) {
   const element = useRef<HTMLDivElement>(null);
   const chart = useRef<echarts.ECharts>(null);
   const [size, setSize] = useState<[number, number]>([1, 1]);
   const theme = useChartTheme();
+  const axisClickRef = useRef(onAxisTitleClick);
+  axisClickRef.current = onAxisTitleClick;
   const [exportSnapshot, setExportSnapshot] = useState<{
     view: View;
     traces: Trace[];
@@ -328,6 +354,12 @@ export function ChiChart({
     });
     observer.observe(element.current);
     instance.getZr().on("dblclick", () => instance.dispatchAction({ type: "dataZoom", start: 0, end: 100 }));
+    instance.on("click", (params: { componentType?: string; targetType?: string; yAxisIndex?: number }) => {
+      const cb = axisClickRef.current;
+      if (!cb || params.targetType !== "axisName") return;
+      if (params.componentType === "xAxis") cb("x");
+      else if (params.componentType === "yAxis") cb(params.yAxisIndex === 1 ? "y2" : "y1");
+    });
     return () => {
       observer.disconnect();
       instance.dispose();
@@ -344,33 +376,83 @@ export function ChiChart({
   }), [view, traces, equalAspect, xRangeMin, xRangeMax]);
   const previousConfig = useRef<typeof config | null>(null);
   useEffect(() => {
-    // 尺寸和主题变化只重算布局，数据、坐标范围或分析视图变化才复位缩放。
-    const option = makeOption(config.view, config.traces, ...size, config.range, config.equalAspect);
+    // 尺寸、主题和论文预览变化只重算布局，数据、坐标范围或分析视图变化才复位缩放。
+    const option = makeOption(config.view, config.traces, ...size, config.range, config.equalAspect, paperPreview);
     chart.current?.setOption(option, { notMerge: previousConfig.current !== config });
     previousConfig.current = config;
-  }, [config, size, theme]);
+  }, [config, size, theme, paperPreview]);
+
+  useEffect(() => {
+    if (!exportActionsRef) return;
+    const capture = () => {
+      const instance = chart.current;
+      if (!instance) return null;
+      return {
+        view,
+        traces,
+        exportView: captureEcView(instance, view === "bode" ? 2 : 1),
+        equalAspect,
+      };
+    };
+    exportActionsRef.current = {
+      openPublication: () => {
+        const snap = capture();
+        if (snap) setExportSnapshot(snap);
+      },
+      quickPng: async () => {
+        const snap = capture();
+        if (!snap) return;
+        const fig = publicationFigure(snap.view, snap.traces, snap.exportView, snap.equalAspect, "", "single", "arial");
+        if (!fig) return;
+        const dataUrl = renderFigurePng(fig.option, fig.width, fig.height, 300 / 96);
+        const res = await exportEcFigure(filename, dataUrl);
+        if (!res.cancelled) {
+          useUiStore.getState().showToast(res.ok ? "success" : "error", res.ok ? "已保存高清 PNG" : (res.error ?? "导出失败"));
+        }
+      },
+      quickSvg: async () => {
+        const snap = capture();
+        if (!snap) return;
+        const fig = publicationFigure(snap.view, snap.traces, snap.exportView, snap.equalAspect, "", "single", "arial");
+        if (!fig) return;
+        const svg = renderFigureSvg(fig.option, fig.width, fig.height);
+        const res = await exportFigureSvg(filename, svg);
+        if (!res.cancelled) {
+          useUiStore.getState().showToast(res.ok ? "success" : "error", res.ok ? "已保存矢量 SVG" : (res.error ?? "导出失败"));
+        }
+      },
+    };
+    return () => {
+      exportActionsRef.current = null;
+    };
+  }, [exportActionsRef, view, traces, equalAspect, filename]);
 
   return (
-    <div className="chi-chart">
+    <div
+      className="chi-chart h-full w-full"
+      style={paperPreview ? { backgroundColor: "var(--paper-bg)", borderRadius: "var(--radius-input)", border: "1px solid var(--paper-border)" } : undefined}
+    >
       <div ref={element} className="chi-chart-canvas" role="img" aria-label={`${view.toUpperCase()} 曲线图`} />
-      <div className="chi-chart-buttons">
-        <IconButton title="复位缩放" onClick={reset}><Maximize2 size={15} /></IconButton>
-        <IconButton
-          title={t.plot.exportFigure}
-          onClick={() => {
-            const instance = chart.current;
-            if (!instance) return;
-            setExportSnapshot({
-              view,
-              traces,
-              exportView: captureEcView(instance, view === "bode" ? 2 : 1),
-              equalAspect,
-            });
-          }}
-        >
-          <ImageDown size={16} />
-        </IconButton>
-      </div>
+      {!hideFloatingButtons && (
+        <div className="chi-chart-buttons">
+          <IconButton title="复位缩放" onClick={reset}><Maximize2 size={15} /></IconButton>
+          <IconButton
+            title={t.plot.exportFigure}
+            onClick={() => {
+              const instance = chart.current;
+              if (!instance) return;
+              setExportSnapshot({
+                view,
+                traces,
+                exportView: captureEcView(instance, view === "bode" ? 2 : 1),
+                equalAspect,
+              });
+            }}
+          >
+            <ImageDown size={16} />
+          </IconButton>
+        </div>
+      )}
       {exportSnapshot && (
         <PublicationDialog
           open

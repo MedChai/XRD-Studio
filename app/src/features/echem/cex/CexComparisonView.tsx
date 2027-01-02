@@ -1,9 +1,14 @@
-/** 蓝电多电池循环性能 / 比容量–电压对比视图（白名单勾选，绝不默认全选乱画）。 */
+/** 蓝电多电池循环性能 / 比容量–电压对比视图（Item 38：复用统一左侧工作集与右侧 Inspector，彻底消除第二道侧栏）。 */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
-  ArrowLeft, CheckSquare, Download, FileSpreadsheet, Layers, Pencil, Search, Table2,
+  CheckSquare,
+  ChevronDown,
+  Copy,
+  Layers,
+  RefreshCw,
+  Table2,
 } from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
 import { t } from "../../../i18n";
@@ -13,18 +18,19 @@ import { beginLoadingToast } from "../../../stores/loadingToast";
 import { useHubStore } from "../../hub/store";
 import { openHubOverview } from "../../hub/performance/openHubOverview";
 import { ecPublicationAxis } from "../../plot/publicationLabels";
-import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
-import { EcPlotStylePopover } from "../EcPlotStylePopover";
-import { createDefaultPlotStyle, resolvePlotAxisRanges, type EcPlotStyle } from "../plotStyle";
-import { keepOpen, samePath } from "../tabs";
-import { CexTable } from "./CexDataPane";
-import { CexMassDialog } from "./CexDialogs";
-import { CexPlot, described } from "./CexPlotView";
 import {
-  initialCheckedIds,
-  needsSelectAllConfirm,
-  pruneClosedCheckedIds,
-} from "./comparisonState";
+  EcLineChart,
+  type EcChartExportActions,
+  type EcChartMode,
+  type EcSeries,
+} from "../EcLineChart";
+import { EcInspectorDrawer } from "../EcInspectorDrawer";
+import type { EcExportCapabilities } from "../EcUnifiedExportMenu";
+import { resolvePlotAxisRanges } from "../plotStyle";
+import { keepOpen, samePath } from "../tabs";
+import { CexPlot, described } from "./CexPlotView";
+import { cyclingOptions, cyclingSources, DEFAULT_CYCLING } from "./cycling";
+import { initialCheckedIds } from "./comparisonState";
 import { CycleSelector } from "./CycleSelector";
 import {
   CEX_COLUMNS,
@@ -43,13 +49,15 @@ import {
   type CexSeries,
   type Unit,
 } from "./model";
-import { getCategoricalPalette, sampleCategoricalStyle } from "./palettes";
+import { sampleCategoricalStyle } from "./palettes";
 import {
   buildOriginWideCsv,
   computeVoltageMetrics,
+  disambiguateLabels,
   suggestShortSampleName,
   type OriginColumnSpec,
 } from "./vqMetrics";
+import { useEcWorkspaceStore, useViewPlotStyle } from "./workspaceStore";
 
 type ActivationHandling = "keep" | "hide" | "align";
 
@@ -64,9 +72,9 @@ const VQ_COMPARISON_COLUMNS: CexColumn<VqComparisonRow>[] = [
   { key: "displayName", label: "样品" },
   { key: "channel", label: "通道" },
   { key: "number", label: "循环" },
-  ...CEX_COLUMNS.cycles.filter((column) =>
+  ...(CEX_COLUMNS.cycles.filter((column) =>
     ["sqCharge", "sqDischarge", "efficiency"].includes(column.key),
-  ) as unknown as CexColumn<VqComparisonRow>[],
+  ) as unknown as CexColumn<VqComparisonRow>[]),
   { key: "avgChargeV", label: "平均充电电压", unit: "V" },
   { key: "avgDischargeV", label: "平均放电电压", unit: "V" },
   { key: "polarizationMv", label: "极化压差 ΔV (mV)" },
@@ -88,17 +96,8 @@ const CYCLING_SUMMARY_COLUMNS: CexColumn<CyclingSummaryDisplayRow>[] = [
   { key: "baseReason", label: "基准判别" },
 ];
 
-const PRIMARY_METRICS: { value: CexCyclingMetric; label: string }[] = [
-  { value: "specificDischarge", label: "放电比容量" },
-  { value: "retention", label: "容量保持率" },
-  { value: "efficiency", label: "库仑效率" },
-];
-
-const EXTRA_METRICS: { value: CexCyclingMetric; label: string }[] = [
-  { value: "specificCharge", label: "充电比容量 (mAh/g)" },
-  { value: "discharge", label: "放电容量 (mAh)" },
-  { value: "charge", label: "充电容量 (mAh)" },
-];
+const METRICS = Object.keys(t.ecPlot.compare.metrics) as CexCyclingMetric[];
+const toggleClass = "h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--selected)] aria-pressed:font-medium aria-pressed:text-[var(--accent)]";
 
 const VQ_QUICK_CYCLES = [
   { key: "vqQuickFirst", expr: "1" },
@@ -116,6 +115,8 @@ type CompareResult =
       metricLabel: string;
       metricUnit: Unit;
       showEfficiency: boolean;
+      showCharge: boolean;
+      showRetention: boolean;
       alignFromBase: boolean;
       hideActivation?: boolean;
       series: CexSeries[];
@@ -125,70 +126,85 @@ type CompareResult =
 export function CexComparisonView({
   docs,
   activeDocId,
-  selectedIds,
-  compareSeq,
+  selectedIds = null,
+  compareSeq = 0,
+  fixedMode,
+  active = true,
+  onExportCapabilities,
+  onEditMass,
+  onOpenWorkInfo,
+  l2LeadingSlot,
 }: {
   docs: CexDocument[];
   activeDocId: string | null;
-  selectedIds: string[] | null;
-  compareSeq: number;
+  selectedIds?: string[] | null;
+  compareSeq?: number;
+  fixedMode?: CexCompareMode;
+  active?: boolean;
+  onExportCapabilities?: (caps: EcExportCapabilities) => void;
+  onEditMass?: (doc: CexDocument) => void;
+  onOpenWorkInfo?: (doc: CexDocument) => void;
+  l2LeadingSlot?: React.ReactNode;
 }) {
   const overviewTarget = useSelectionStore((s) => s.overviewTarget);
   const notify = useUiStore((s) => s.showToast);
   const hubSamples = useHubStore((s) => s.samples);
   const hubEcLinks = useHubStore((s) => s.ecLinks);
 
-  const [compareMode, setCompareMode] = useState<CexCompareMode>("cycling");
-  const [metric, setMetric] = useState<CexCyclingMetric>("specificDischarge");
-  const [showEfficiency, setShowEfficiency] = useState(false);
+  const checkedIdsList = useEcWorkspaceStore((s) => s.checkedIds);
+  const setStoreCheckedIds = useEcWorkspaceStore((s) => s.setCheckedIds);
+  const checkOnlyId = useEcWorkspaceStore((s) => s.checkOnlyId);
+  const setSidebarTab = useEcWorkspaceStore((s) => s.setSidebarTab);
+  const aliases = useEcWorkspaceStore((s) => s.aliases);
+  const colorOverrides = useEcWorkspaceStore((s) => s.colorOverrides);
+  const [internalMode, setInternalMode] = useState<CexCompareMode>(fixedMode ?? "cycling");
+  const compareMode = fixedMode ?? internalMode;
+  const viewKey = compareMode === "voltageCapacity" ? "vq" : "cycle";
+  const [plotStyle] = useViewPlotStyle(viewKey);
+  const paperViewMode = useEcWorkspaceStore((s) => s.paperViewMode);
+  const openInspectorForAxis = useEcWorkspaceStore((s) => s.openInspectorForAxis);
+  const setRenameTargetId = useEcWorkspaceStore((s) => s.setRenameTargetId);
+  const clearedFor = useEcWorkspaceStore((s) => s.cycleClearedFor);
+  const [requestedMetric, setMetric] = useState<CexCyclingMetric>(DEFAULT_CYCLING.metric);
+  const [charge, setCharge] = useState<boolean>();
+  const [ce, setCe] = useState<boolean>(DEFAULT_CYCLING.showEfficiency);
+  const [retention, setRetention] = useState<boolean>(DEFAULT_CYCLING.showRetention);
   const [activationMode, setActivationMode] = useState<ActivationHandling>("keep");
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => initialCheckedIds(selectedIds));
-  const [searchQuery, setSearchQuery] = useState("");
-  const [confirmSelectAll, setConfirmSelectAll] = useState(false);
-  const [aliases, setAliases] = useState<Record<string, string>>({});
-  const [editingAliasId, setEditingAliasId] = useState<string | null>(null);
-  const [colorOverrides, setColorOverrides] = useState<Record<string, string>>({});
-  const [massDialogDoc, setMassDialogDoc] = useState<CexDocument | null>(null);
-  const [plotStyle, setPlotStyle] = useState<EcPlotStyle>(() =>
-    createDefaultPlotStyle({ mergeCycleLegend: true, chargeDischargeStyle: "solid" }),
-  );
-  const exportTriggerRef = useRef<(() => void) | null>(null);
-
-  // 仅响应外部显式 compare(ids)（compareSeq 递增）时更新白名单；无显式参数时不自动全选。
-  useEffect(() => {
-    if (selectedIds) {
-      setCheckedIds(new Set(selectedIds));
-    } else if (compareSeq > 0) {
-      setCheckedIds(new Set());
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [compareSeq]);
 
   const [perFile, setPerFile] = useState<Record<string, string>>({});
   const [perBaseCycle, setPerBaseCycle] = useState<Record<string, string>>({});
   const [commonCycling, setCommonCycling] = useState("");
+  // V-Q 对比默认第 1 圈，绝不自动乱抽多圈。
   const [commonVq, setCommonVq] = useState("1");
   const [vqDirection, setVqDirection] = useState<CexDirectionFilter>("both");
   const [ignoreRest, setIgnoreRest] = useState(true);
-  const [base, setBase] = useState(false);
+  const [useAh, setBase] = useState(false);
   const [chartModes, setChartModes] = useState<Record<CexCompareMode, EcChartMode>>({
-    cycling: "lineAndPoints",
+    cycling: DEFAULT_CYCLING.mode,
     voltageCapacity: "line",
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<CompareResult>();
   const drawSequence = useRef(0);
+  const exportActionsRef = useRef<EcChartExportActions | null>(null);
+  const lastSeqRef = useRef(compareSeq);
 
-  // 清理已关闭的文件 ID；新开标签绝不自动勾进白名单！
+  // 显式外部 compare(ids) 仍走白名单 initialCheckedIds(selectedIds)，绝不自动全选。
+  useEffect(() => {
+    if (compareSeq === lastSeqRef.current) return;
+    lastSeqRef.current = compareSeq;
+    const whitelist = initialCheckedIds(selectedIds);
+    setStoreCheckedIds([...whitelist]);
+  }, [compareSeq, selectedIds, setStoreCheckedIds]);
+
   useEffect(() => {
     const open = new Set(docs.map((item) => item.id));
-    setCheckedIds((prev) => pruneClosedCheckedIds(prev, open));
     setPerFile((prev) => keepOpen(prev, open));
     setPerBaseCycle((prev) => keepOpen(prev, open));
-    setAliases((prev) => keepOpen(prev, open));
-    setColorOverrides((prev) => keepOpen(prev, open));
   }, [docs]);
+
+  const checkedSet = useMemo(() => new Set(checkedIdsList), [checkedIdsList]);
 
   const hubSampleNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -218,35 +234,37 @@ export function CexComparisonView({
   }, [docs, displayNameOf]);
 
   const sources = useMemo(
-    () => docs.filter((doc) => doc.counts.cycles > 0 && checkedIds.has(doc.id)),
-    [docs, checkedIds],
+    () => compareMode === "cycling"
+      ? cyclingSources(docs, checkedSet, activeDocId, clearedFor)
+      : docs.filter((doc) => doc.counts.cycles > 0 && checkedSet.has(doc.id)),
+    [docs, checkedSet, compareMode, activeDocId, clearedFor],
   );
 
-  const filteredDocs = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return docs;
-    return docs.filter((doc) => {
-      const shortName = displayNameOf(doc).toLowerCase();
-      return (
-        shortName.includes(q)
-        || doc.filename.toLowerCase().includes(q)
-        || doc.channel.toLowerCase().includes(q)
-        || doc.name.toLowerCase().includes(q)
-      );
-    });
-  }, [docs, searchQuery, displayNameOf]);
-
   const activeDoc = useMemo(
-    () => docs.find((d) => d.id === activeDocId && d.counts.cycles > 0) ?? docs.find((d) => d.counts.cycles > 0) ?? null,
+    () => docs.find((d) => d.id === activeDocId && d.counts.cycles > 0) ?? null,
     [docs, activeDocId],
   );
 
   const chartMode = chartModes[compareMode];
-  const canOverlayCe = metric !== "retention" && metric !== "efficiency";
+  const { metric, missing, capacity, pair, showCharge, showEfficiency, showRetention } =
+    cyclingOptions(sources, requestedMetric, charge, ce, retention);
   const alignFromBase = activationMode === "align";
   const hideActivation = activationMode === "hide";
-  const showUnitSelect = compareMode === "cycling" && (metric === "discharge" || metric === "charge");
+  const base = useAh && !missing;
+  const showUnitSelect = !missing && compareMode === "cycling" && (metric === "discharge" || metric === "charge");
 
+  const cyclingRequest = useMemo(() => ({
+    metric, showCharge, showEfficiency, showRetention, alignFromBase, hideActivation,
+    cycles: commonCycling.trim(),
+    sources: sources.map((doc) => ({
+      id: doc.id,
+      cycles: perFile[doc.id]?.trim() || commonCycling.trim(),
+      baseCycle: perBaseCycle[doc.id]?.trim() ? Number(perBaseCycle[doc.id].trim()) : null,
+    })),
+  }), [metric, showCharge, showEfficiency, showRetention, alignFromBase, hideActivation, commonCycling, sources, perFile, perBaseCycle]);
+
+  // 逐颗圈段允许先编辑再应用。导出使用画布对应的参数快照，不读取未应用的输入草稿。
+  const appliedCycling = useRef(cyclingRequest);
   const draw = useCallback(async () => {
     if (!sources.length) return;
     const sequence = ++drawSequence.current;
@@ -259,19 +277,12 @@ export function CexComparisonView({
     try {
       if (compareMode === "cycling") {
         const rendered = await cexCommand<Extract<CompareResult, { mode: "cycling" }>>("compare", {
-          mode: "cycling",
-          metric,
-          showEfficiency: canOverlayCe && showEfficiency,
-          alignFromBase,
-          hideActivation,
-          cycles: commonCycling.trim(),
-          sources: sources.map((doc) => ({
-            id: doc.id,
-            cycles: perFile[doc.id]?.trim() || commonCycling.trim(),
-            baseCycle: perBaseCycle[doc.id]?.trim() ? Number(perBaseCycle[doc.id].trim()) : null,
-          })),
+          mode: "cycling", ...cyclingRequest,
         });
-        if (sequence === drawSequence.current) setResult(rendered);
+        if (sequence === drawSequence.current) {
+          appliedCycling.current = cyclingRequest;
+          setResult(rendered);
+        }
       } else {
         const rendered = await cexCommand<Extract<CompareResult, { mode: "voltageCapacity" }>>("compare", {
           mode: "voltageCapacity",
@@ -293,14 +304,14 @@ export function CexComparisonView({
       if (sequence === drawSequence.current) setBusy(false);
     }
   }, [
-    sources, compareMode, metric, canOverlayCe, showEfficiency, alignFromBase, hideActivation,
+    sources, compareMode, cyclingRequest,
     commonCycling, commonVq, vqDirection, ignoreRest, perFile, perBaseCycle,
   ]);
 
-  // 只有当用户勾选了至少 1 个电池时才触发后端请求；空勾选零请求。
-  const autoKey = `${compareMode}:${metric}:${showEfficiency}:${activationMode}:${vqDirection}:${ignoreRest}:${commonVq}:${sources.map((d) => `${d.id}:${d.massMg}`).join(",")}`;
+  const autoKey = `${compareMode}:${metric}:${showCharge}:${showEfficiency}:${showRetention}:${activationMode}:${vqDirection}:${ignoreRest}:${commonVq}:${commonCycling}:${sources.map((d) => `${d.id}:${d.massMg}`).join(",")}`;
   const lastAutoRef = useRef("");
   useEffect(() => {
+    if (!active) return;
     if (lastAutoRef.current === autoKey) return;
     lastAutoRef.current = autoKey;
     if (!sources.length) {
@@ -312,7 +323,7 @@ export function CexComparisonView({
     }
     setResult(undefined);
     void draw();
-  }, [autoKey, sources.length, draw]);
+  }, [active, autoKey, sources.length, draw]);
 
   const docIndexMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -322,15 +333,22 @@ export function CexComparisonView({
 
   const cyclingSeries = useMemo<EcSeries[]>(() => {
     if (!result || result.mode !== "cycling") return [];
-    const ceSuffix = plotStyle.language === "en" ? "CE" : "库仑效率";
+    const single = sources.length === 1;
     return result.series.map((s) => {
       const docId = s.group ?? s.id.split(":")[0];
       const idx = docIndexMap.get(docId) ?? 0;
-      const style = sampleCategoricalStyle(plotStyle.categoricalPalette, idx);
+      const key = s.metric ?? (s.axis === 1 ? "efficiency" : result.metric);
+      const isCharge = key === "specificCharge" || key === "charge";
+      const isCe = key === "efficiency";
+      const isRetention = key === "retention";
+      // 单颗按量纲配色，空心/实心和三角/方形区分同组指标。多颗沿用工作集颜色。
+      const colorIndex = single ? (isCe || isRetention ? 2 : 0) : idx;
+      const style = sampleCategoricalStyle(plotStyle.categoricalPalette, colorIndex);
       const color = colorOverrides[docId] || style.color;
-      const unit: Unit = s.axis === 1 ? "%" : result.metricUnit;
+      const unit: Unit = s.metricUnit ?? (s.axis === 1 ? "%" : result.metricUnit);
       const sampleLabel = aliasByDocId[docId] || s.name;
-      const name = s.axis === 1 ? `${sampleLabel} · ${ceSuffix}` : sampleLabel;
+      const title = isCe && plotStyle.language === "en" ? "CE" : ecPublicationAxis(t.ecPlot.compare.metrics[key], plotStyle.language);
+      const name = `${sampleLabel} · ${title}`;
       return {
         key: s.id,
         name,
@@ -338,11 +356,13 @@ export function CexComparisonView({
         data: s.points.map(([x, y]) => [x, scaled(y, unit, base)]),
         color,
         dashed: s.dashed,
-        lineType: s.dashed ? "dashed" : style.lineType,
-        symbol: s.axis === 1 ? "triangle" : style.symbol,
+        lineType: isCharge ? "dashed" : isRetention ? "dotted" : s.dashed ? "dashed" : style.lineType,
+        symbol: isCe ? "triangle" : isRetention ? "rect" : "circle",
+        hollow: isCharge && chartMode !== "line",
+        ce: isCe && s.axis === 1,
       };
     });
-  }, [result, base, docIndexMap, plotStyle.categoricalPalette, plotStyle.language, colorOverrides, aliasByDocId]);
+  }, [result, base, sources.length, chartMode, docIndexMap, plotStyle.categoricalPalette, plotStyle.language, colorOverrides, aliasByDocId]);
 
   const autoBaseMap = useMemo(() => {
     const map = new Map<string, number | null>();
@@ -374,7 +394,7 @@ export function CexComparisonView({
     });
   }, [result, aliasByDocId]);
 
-  async function copySummary() {
+  const copySummary = useCallback(async () => {
     if (!result) return;
     const text = result.mode === "cycling"
       ? [
@@ -391,10 +411,13 @@ export function CexComparisonView({
     } catch (failure) {
       notify("error", errorText(failure));
     }
-  }
+  }, [result, base, cyclingSummaryRows, vqSummaryRows, notify]);
 
-  async function exportOrigin() {
-    if (!sources.length) return;
+  const exportOrigin = useCallback(async () => {
+    if (!sources.length) {
+      notify("error", "请先在左侧工作集勾选至少一颗电池");
+      return;
+    }
     try {
       if (compareMode === "cycling" && result?.mode === "cycling") {
         const buildCyclingCsv = () => {
@@ -411,16 +434,20 @@ export function CexComparisonView({
               values: cycles,
             },
           ];
+          const inputs = appliedCycling.current.sources;
+          const names = disambiguateLabels(inputs.map(({ id }) => aliasByDocId[id]));
+          const labels = new Map(inputs.map(({ id }, i) => [id, names[i]]));
           for (const s of result.series) {
             const docId = s.group ?? s.id.split(":")[0];
-            const label = aliasByDocId[docId] || s.name;
-            const unitStr = s.axis === 1 ? "%" : unitLabel(result.metricUnit, base);
+            const label = labels.get(docId) ?? s.name;
+            const key = s.metric ?? (s.axis === 1 ? "efficiency" : result.metric);
+            const unit = s.metricUnit ?? (s.axis === 1 ? "%" : result.metricUnit);
             const ptMap = new Map<number, number | null>();
-            for (const [x, y] of s.points) ptMap.set(x, scaled(y, s.axis === 1 ? "%" : result.metricUnit, base));
+            for (const [x, y] of s.points) ptMap.set(x, scaled(y, unit, base));
             cols.push({
-              longName: s.axis === 1 ? `${label}_CE` : `${label}_${result.metric}`,
-              unit: unitStr,
-              comment: s.axis === 1 ? `${label} · Coulombic Efficiency` : `${label} · ${result.metricLabel}`,
+              longName: `${label}_${key === "efficiency" && s.axis === 1 ? "CE" : key}`,
+              unit: unitLabel(unit, base),
+              comment: `${label} · ${s.metricLabel ?? t.ecPlot.compare.metrics[key]}`,
               values: cycles.map((c) => ptMap.get(c) ?? null),
             });
           }
@@ -430,17 +457,9 @@ export function CexComparisonView({
           "cex.compare_export_origin",
           `蓝电循环对比-${metric}-Origin.csv`,
           {
-            metric,
-            showEfficiency: canOverlayCe && showEfficiency,
-            alignFromBase,
-            hideActivation,
-            cycles: commonCycling.trim(),
-            sources: sources.map((doc) => ({
-              id: doc.id,
-              label: displayNameOf(doc),
-              cycles: perFile[doc.id]?.trim() || commonCycling.trim(),
-              baseCycle: perBaseCycle[doc.id]?.trim() ? Number(perBaseCycle[doc.id].trim()) : null,
-            })),
+            ...appliedCycling.current,
+            baseUnits: base,
+            sources: appliedCycling.current.sources.map((source) => ({ ...source, label: aliasByDocId[source.id] })),
           },
           buildCyclingCsv,
         );
@@ -448,6 +467,11 @@ export function CexComparisonView({
           notify(res.ok ? "success" : "error", res.ok ? t.ecPlot.dqdv.originExported : (res.error ?? "导出失败"));
         }
       } else if (compareMode === "voltageCapacity") {
+        const missingMassDocs = sources.filter((d) => d.massMg == null);
+        if (missingMassDocs.length === sources.length) {
+          notify("error", "所选电池均未填写活性物质质量，请先补填质量再导出比容量 Origin 宽表");
+          return;
+        }
         const buildVqCsv = () => {
           const cols: OriginColumnSpec[] = [];
           for (const s of result?.mode === "voltageCapacity" ? result.series : []) {
@@ -455,18 +479,8 @@ export function CexComparisonView({
             const label = aliasByDocId[docId] || s.name;
             const isDis = s.direction === "discharge" || /放电/.test(s.name);
             const tag = `${label}_${isDis ? "Dis" : "Chg"}`;
-            cols.push({
-              longName: `Q_${tag}`,
-              unit: "mAh/g",
-              comment: s.name,
-              values: s.points.map(([x]) => x),
-            });
-            cols.push({
-              longName: `V_${tag}`,
-              unit: "V",
-              comment: s.name,
-              values: s.points.map(([, y]) => y),
-            });
+            cols.push({ longName: `Q_${tag}`, unit: "mAh/g", comment: s.name, values: s.points.map(([x]) => x) });
+            cols.push({ longName: `V_${tag}`, unit: "V", comment: s.name, values: s.points.map(([, y]) => y) });
           }
           return buildOriginWideCsv(cols);
         };
@@ -491,67 +505,59 @@ export function CexComparisonView({
     } catch (err) {
       notify("error", errorText(err));
     }
-  }
+  }, [
+    sources, compareMode, result, alignFromBase, hideActivation, aliasByDocId, base, metric,
+    perFile, displayNameOf,
+    vqDirection, ignoreRest, commonVq, notify,
+  ]);
 
-  function handleSelectAllClick() {
-    const eligible = filteredDocs.filter((d) => d.counts.cycles > 0);
-    if (needsSelectAllConfirm(eligible.length)) {
-      setConfirmSelectAll(true);
-      return;
-    }
-    setCheckedIds((prev) => {
-      const next = new Set(prev);
-      for (const doc of eligible) next.add(doc.id);
-      return next;
-    });
-  }
+  const hasChartData = Boolean(
+    result && (result.mode === "cycling" ? cyclingSeries.length > 0 : result.series.length > 0),
+  );
 
-  function confirmSelectAllNow() {
-    const eligible = filteredDocs.filter((d) => d.counts.cycles > 0);
-    setCheckedIds((prev) => {
-      const next = new Set(prev);
-      for (const doc of eligible) next.add(doc.id);
-      return next;
+  useEffect(() => {
+    if (!active || !onExportCapabilities) return;
+    onExportCapabilities({
+      canQuickImage: hasChartData,
+      onQuickPng: () => void exportActionsRef.current?.quickPng(),
+      onQuickSvg: () => void exportActionsRef.current?.quickSvg(),
+      canOriginCsv: hasChartData,
+      originLabel: compareMode === "cycling" ? "导出循环 Origin 宽表 CSV" : "导出 V-Q Origin 宽表 CSV",
+      onOriginCsv: () => void exportOrigin(),
+      canPublication: hasChartData,
+      onPublication: () => exportActionsRef.current?.openPublication(),
     });
-    setConfirmSelectAll(false);
-  }
+  }, [active, onExportCapabilities, hasChartData, compareMode, exportOrigin]);
+
+  const handleLegendClickRename = useCallback(
+    (seriesName: string) => {
+      const cleaned = seriesName.replace(/\s*·\s*(CE|库仑效率|充电|放电|Charge|Discharge)$/, "").replace(/\s*\([^)]+\)$/, "").trim();
+      const matched = sources.find((d) => seriesName.startsWith(`${displayNameOf(d)} · `))
+        ?? sources.find((d) => displayNameOf(d) === cleaned || seriesName.startsWith(displayNameOf(d)));
+      if (!matched) return;
+      setSidebarTab("workset");
+      setRenameTargetId(matched.id);
+    },
+    [sources, displayNameOf, setSidebarTab, setRenameTargetId],
+  );
 
   const axisResolved = useMemo(() => resolvePlotAxisRanges(plotStyle), [plotStyle]);
-  const paletteSwatches = getCategoricalPalette(plotStyle.categoricalPalette).colors;
   const cmp = t.ecPlot.compare;
-  const ep = t.ecPlot;
   const maxCyclesInSelected = sources.reduce((m, d) => Math.max(m, d.counts.cycles), activeDoc?.counts.cycles ?? 100);
-  const hasAnyChecked = sources.length > 0;
   const cycleCapableCount = docs.filter((d) => d.counts.cycles > 0).length;
+  const leftLabel = result?.mode === "cycling" && result.showCharge
+    ? (result.metricUnit === "mAh/g" ? cmp.specific : cmp.capacity) : undefined;
+  const rightLabel = result?.mode === "cycling" && result.showRetention
+    ? (result.showEfficiency ? cmp.percentAxis : cmp.metrics.retention)
+    : result?.mode === "cycling" && result.showEfficiency ? cmp.metrics.efficiency : undefined;
+  const missingMassCount = sources.filter((d) => d.massMg == null).length;
 
-  return (
-    <div className="grid min-h-0 flex-1 grid-rows-[auto_minmax(180px,1fr)] min-[1060px]:grid-cols-[minmax(284px,26%)_minmax(0,1fr)] min-[1060px]:grid-rows-1">
-      <section aria-label="选择对比循环" className="max-h-64 min-w-0 space-y-2.5 overflow-y-auto border-b border-[var(--divider)] p-3 text-[12px] min-[1060px]:max-h-none min-[1060px]:border-b-0 min-[1060px]:border-r">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            {overviewTarget && (
-              <Button kind="ghost" className="h-7 px-1.5 text-[11px]" onClick={() => openHubOverview({ entry: "hub" })}>
-                <ArrowLeft size={13} /> 返回总览
-              </Button>
-            )}
-            <h2 className="text-[14px] font-semibold">循环对比</h2>
-          </div>
-          <Button kind="primary" onClick={() => void draw()} disabled={!sources.length || busy}>
-            {busy ? "正在绘制…" : "刷新叠图"}
-          </Button>
-        </div>
-
-        <Segmented
-          value={compareMode}
-          onChange={setCompareMode}
-          options={[
-            { value: "cycling", label: "循环性能" },
-            { value: "voltageCapacity", label: "比容量–电压" },
-          ]}
-        />
-
-        {compareMode === "cycling" ? (
-          <div className="space-y-2">
+  const analysisContent = (
+    <div className="space-y-3">
+      {compareMode === "cycling" ? (
+        <>
+          <div className="space-y-2 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+            <div className="text-[11px] font-semibold text-[var(--text-secondary)]">活化圈与圈段设置</div>
             <label className="flex flex-col gap-1">
               <span className="text-[11px] text-[var(--text-secondary)]">默认圈段（留空为全部圈）</span>
               <input
@@ -575,7 +581,7 @@ export function CexComparisonView({
                     className={`flex cursor-pointer items-center gap-2 rounded-[var(--radius-input)] border px-2 py-1 text-[11px] ${
                       activationMode === val
                         ? "border-[var(--accent)] bg-[var(--selected)] text-[var(--text-primary)]"
-                        : "border-[var(--divider)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                        : "border-[var(--divider)] bg-[var(--bg-sidebar)]/40 text-[var(--text-secondary)] hover:bg-[var(--hover)]"
                     }`}
                   >
                     <input
@@ -589,22 +595,292 @@ export function CexComparisonView({
                 ))}
               </div>
             </div>
+            <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[var(--text-secondary)]">
+              <span>线型</span>
+              <select
+                aria-label="绘图样式"
+                className="cex-input h-6 text-[11px]"
+                value={chartMode}
+                onChange={(e) => setChartModes((prev) => ({ ...prev, cycling: e.target.value as EcChartMode }))}
+              >
+                <option value="lineAndPoints">点线</option>
+                <option value="line">折线</option>
+                <option value="scatter">散点</option>
+              </select>
+            </div>
+            {showUnitSelect && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                <span>容量单位</span>
+                <select
+                  aria-label="电化学单位"
+                  className="cex-input h-6 text-[11px]"
+                  value={base ? "base" : "milli"}
+                  onChange={(event) => setBase(event.target.value === "base")}
+                >
+                  <option value="milli">mAh</option>
+                  <option value="base">Ah</option>
+                </select>
+              </div>
+            )}
           </div>
-        ) : (
-          <div className="space-y-2">
-            <div className="space-y-1">
-              <span className="text-[11px] text-[var(--text-secondary)]">快速选圈</span>
-              <div className="flex flex-wrap gap-1">
+
+          {sources.length > 0 && (
+            <div className="space-y-1.5 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[var(--text-secondary)]">逐电池圈段与基准圈覆写</span>
+                <button
+                  type="button"
+                  onClick={() => void draw()}
+                  disabled={busy}
+                  className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                >
+                  应用刷新
+                </button>
+              </div>
+              <div className="space-y-1.5">
+                {sources.map((doc) => {
+                  const autoBase = autoBaseMap.get(doc.id);
+                  return (
+                    <div key={doc.id} className="space-y-1 rounded-[var(--radius-input)] border border-[var(--divider)]/70 p-1.5 text-[11px]">
+                      <div className="truncate font-medium text-[var(--text-primary)]">{displayNameOf(doc)}</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <input
+                          className="cex-input h-6 text-[11px]"
+                          aria-label={`${doc.name} 圈段`}
+                          placeholder="默认全圈"
+                          value={perFile[doc.id] ?? ""}
+                          onChange={(e) => setPerFile((prev) => ({ ...prev, [doc.id]: e.target.value }))}
+                          onKeyDown={(e) => { if (e.key === "Enter") void draw(); }}
+                        />
+                        <input
+                          type="number"
+                          min={1}
+                          max={doc.counts.cycles}
+                          className="cex-input h-6 text-[11px] tabular-nums"
+                          aria-label={`${doc.name} 基准圈`}
+                          placeholder={autoBase != null ? `基准 C${autoBase}` : "基准自动"}
+                          value={perBaseCycle[doc.id] ?? ""}
+                          onChange={(e) => setPerBaseCycle((prev) => ({ ...prev, [doc.id]: e.target.value }))}
+                          onKeyDown={(e) => { if (e.key === "Enter") void draw(); }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {cyclingSummaryRows.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[var(--text-secondary)]">循环性能汇总</span>
+                <button
+                  type="button"
+                  onClick={() => void copySummary()}
+                  className="inline-flex items-center gap-1 text-[11px] text-[var(--accent)] hover:underline"
+                >
+                  <Copy size={11} /> 复制 TSV
+                </button>
+              </div>
+              <div className="max-h-56 overflow-auto rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)]">
+                <table className="w-full text-left text-[11px] tabular-nums">
+                  <thead className="sticky top-0 bg-[var(--bg-sidebar)] text-[var(--text-secondary)]">
+                    <tr>
+                      <th className="whitespace-nowrap px-2 py-1">样品</th>
+                      <th className="whitespace-nowrap px-2 py-1">首效</th>
+                      <th className="whitespace-nowrap px-2 py-1">基准</th>
+                      <th className="whitespace-nowrap px-2 py-1">保持率</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {cyclingSummaryRows.map((row) => (
+                      <tr key={row.id} className="border-t border-[var(--divider)]">
+                        <td className="max-w-24 truncate px-2 py-1 font-medium" title={row.displayName}>{row.displayName}</td>
+                        <td className="whitespace-nowrap px-2 py-1">{formatValue(row.ice, "%", base)}</td>
+                        <td className="whitespace-nowrap px-2 py-1">{row.baseCycle != null ? `C${row.baseCycle}` : "—"}</td>
+                        <td className="whitespace-nowrap px-2 py-1 font-medium text-[var(--text-primary)]">
+                          {row.retention != null ? `${row.retention.toFixed(1)}%` : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="space-y-2 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+            <div className="text-[11px] font-semibold text-[var(--text-secondary)]">V-Q 多电池对比设置</div>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+              <span>充放电方向</span>
+              <select
+                aria-label="充放电方向"
+                className="cex-input h-6 text-[11px]"
+                value={vqDirection}
+                onChange={(event) => setVqDirection(event.target.value as CexDirectionFilter)}
+              >
+                <option value="both">充放电</option>
+                <option value="charge">仅充电</option>
+                <option value="discharge">仅放电</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+              <input type="checkbox" checked={ignoreRest} onChange={(event) => setIgnoreRest(event.target.checked)} />
+              <span>忽略圈末静置段</span>
+            </label>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+              <span>线型</span>
+              <select
+                aria-label="绘图样式"
+                className="cex-input h-6 text-[11px]"
+                value={chartMode}
+                onChange={(e) => setChartModes((prev) => ({ ...prev, voltageCapacity: e.target.value as EcChartMode }))}
+              >
+                <option value="line">折线</option>
+                <option value="lineAndPoints">点线</option>
+                <option value="scatter">散点</option>
+              </select>
+            </label>
+          </div>
+
+          {sources.length > 0 && (
+            <div className="space-y-1.5 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[var(--text-secondary)]">逐电池选圈覆写</span>
+                <button
+                  type="button"
+                  onClick={() => void draw()}
+                  disabled={busy}
+                  className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                >
+                  应用刷新
+                </button>
+              </div>
+              {sources.map((doc) => (
+                <div key={doc.id} className="flex items-center gap-1.5 text-[11px]">
+                  <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">{displayNameOf(doc)}</span>
+                  <input
+                    className="cex-input h-6 w-20 text-[11px] tabular-nums"
+                    placeholder={`默认 ${commonVq || "1"}`}
+                    value={perFile[doc.id] ?? ""}
+                    onChange={(e) => setPerFile((prev) => ({ ...prev, [doc.id]: e.target.value }))}
+                    onKeyDown={(e) => { if (e.key === "Enter") void draw(); }}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {vqSummaryRows.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[var(--text-secondary)]">平均电压与极化 ΔV</span>
+                <button
+                  type="button"
+                  onClick={() => void copySummary()}
+                  className="inline-flex items-center gap-1 text-[11px] text-[var(--accent)] hover:underline"
+                >
+                  <Copy size={11} /> 复制 TSV
+                </button>
+              </div>
+              <div className="max-h-56 overflow-auto rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)]">
+                <table className="w-full text-left text-[11px] tabular-nums">
+                  <thead className="sticky top-0 bg-[var(--bg-sidebar)] text-[var(--text-secondary)]">
+                    <tr>
+                      <th className="whitespace-nowrap px-2 py-1">样品</th>
+                      <th className="whitespace-nowrap px-2 py-1">首放</th>
+                      <th className="whitespace-nowrap px-2 py-1">首效</th>
+                      <th className="whitespace-nowrap px-2 py-1">ΔV(mV)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {vqSummaryRows.map((row) => (
+                      <tr key={`${row.id}:${row.number}`} className="border-t border-[var(--divider)]">
+                        <td className="max-w-24 truncate px-2 py-1 font-medium" title={row.displayName}>{row.displayName}</td>
+                        <td className="whitespace-nowrap px-2 py-1">{formatValue(row.sqDischarge, "mAh/g", base)}</td>
+                        <td className="whitespace-nowrap px-2 py-1">{formatValue(row.efficiency, "%", base)}</td>
+                        <td className="whitespace-nowrap px-2 py-1">{row.polarizationMv != null ? row.polarizationMv.toFixed(1) : "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {/* L2 轻量单行语境条（38px，绝不换行） */}
+        <div
+          data-ec-l2-strip={compareMode === "cycling" ? "cycle" : "vq-multi"}
+          className="flex h-[38px] shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto whitespace-nowrap border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/55 px-3 text-[12px]"
+        >
+          {l2LeadingSlot}
+          {!fixedMode && (
+            <Segmented<CexCompareMode>
+              value={compareMode}
+              onChange={setInternalMode}
+              options={[
+                { value: "cycling", label: "循环性能" },
+                { value: "voltageCapacity", label: "比容量–电压" },
+              ]}
+            />
+          )}
+
+          {compareMode === "cycling" ? (
+            <>
+              <select aria-label={cmp.moreMetrics} className="cex-input h-7 shrink-0 text-[11px]"
+                value={metric} onChange={(e) => setMetric(e.target.value as CexCyclingMetric)}>
+                {METRICS.map((key) => (
+                  <option key={key} value={key} disabled={!!missing && key.startsWith("specific")}>
+                    {cmp.metrics[key]}{key === "charge" || key === "discharge" ? " (mAh)" : ""}
+                  </option>
+                ))}
+              </select>
+              {pair && (
+                <button type="button" className={toggleClass} aria-pressed={showCharge} data-ec-overlay="charge"
+                  onClick={() => setCharge(!showCharge)}>
+                  {metric === "specificDischarge" ? cmp.metrics.specificCharge : cmp.metrics.charge}
+                </button>
+              )}
+              {capacity && (
+                <>
+                  <button type="button" className={toggleClass} aria-pressed={showEfficiency} data-ec-overlay="ce"
+                    onClick={() => setCe(!showEfficiency)}>{cmp.rightAxisCe}</button>
+                  <button type="button" className={toggleClass} aria-pressed={showRetention} data-ec-overlay="retention"
+                    onClick={() => setRetention(!showRetention)}>{showRetention ? cmp.metrics.retention : cmp.addRetention}</button>
+                </>
+              )}
+              <button type="button" className={toggleClass} aria-pressed={activationMode !== "keep"} title={cmp.activationHide}
+                data-ec-overlay="hide" onClick={() => setActivationMode((prev) => prev === "hide" ? "keep" : "hide")}>
+                {alignFromBase ? cmp.align : cmp.hide}
+              </button>
+              {missing && onEditMass && (
+                <button type="button" className="shrink-0 text-[11px] text-[var(--accent)] hover:underline"
+                  title={cmp.fallbackMass} onClick={() => onEditMass(missing)}>{cmp.fillMass}</button>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="flex shrink-0 items-center gap-1">
                 {VQ_QUICK_CYCLES.map((item) => {
-                  const active = commonVq.trim().toLowerCase() === item.expr;
+                  const isOn = commonVq.trim().toLowerCase() === item.expr;
                   return (
                     <button
                       key={item.key}
                       type="button"
                       className={
-                        active
-                          ? "h-6 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
-                          : "h-6 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                        isOn
+                          ? "h-7 shrink-0 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                          : "h-7 shrink-0 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
                       }
                       onClick={() => setCommonVq(item.expr)}
                     >
@@ -613,456 +889,158 @@ export function CexComparisonView({
                   );
                 })}
               </div>
-            </div>
-            <CycleSelector
-              total={maxCyclesInSelected}
-              value={commonVq === "base" ? "" : commonVq}
-              onChange={(expr) => setCommonVq(expr || "1")}
-              compact
-              placeholder={commonVq === "base" ? "正式首圈（各自基准圈）" : "默认 1 · 如 1,50,100"}
-              ariaLabel="对比比容量选圈器"
-            />
-            <div className="flex items-center justify-between gap-2">
-              <select
-                aria-label="充放电方向"
-                className="cex-input h-7 text-[11px]"
-                value={vqDirection}
-                onChange={(event) => setVqDirection(event.target.value as CexDirectionFilter)}
+              <Popover.Root>
+                <Popover.Trigger asChild>
+                  <button
+                    type="button"
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                  >
+                    <span>更多圈号 ({commonVq || "1"})</span>
+                    <ChevronDown size={11} />
+                  </button>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content align="start" sideOffset={6} className="capsule-popover z-50 w-96 p-3">
+                    <CycleSelector
+                      total={maxCyclesInSelected}
+                      value={commonVq === "base" ? "" : commonVq}
+                      onChange={(expr) => setCommonVq(expr || "1")}
+                      placeholder={commonVq === "base" ? "正式首圈（各自基准圈）" : "默认 1 · 如 1,50,100"}
+                      ariaLabel="对比比容量选圈器"
+                    />
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            </>
+          )}
+
+          <span className="flex-1" />
+          <span className="truncate text-[11px] tabular-nums text-[var(--text-secondary)]">
+            {sources.length === 1 ? cmp.current : cmp.selectedCount(sources.length, cycleCapableCount)}
+          </span>
+          <Button
+            kind="ghost"
+            className="h-7 shrink-0 px-2 text-[11px]"
+            disabled={!sources.length || busy}
+            onClick={() => void draw()}
+          >
+            <RefreshCw size={12} className={busy ? "animate-spin" : ""} />
+            刷新
+          </Button>
+        </div>
+
+        {missingMassCount > 0 && compareMode === "voltageCapacity" && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--divider)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-3 py-1 text-[11px] text-[var(--warning-text)]">
+            <span>有 {missingMassCount} 颗已选电池缺少活性物质质量，比容量曲线暂不绘制。</span>
+            {onEditMass && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = sources.find((d) => d.massMg == null);
+                  if (target) onEditMass(target);
+                }}
+                className="shrink-0 font-medium text-[var(--accent)] hover:underline"
               >
-                <option value="both">充放电</option>
-                <option value="charge">仅充电</option>
-                <option value="discharge">仅放电</option>
-              </select>
-              <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                <input type="checkbox" checked={ignoreRest} onChange={(event) => setIgnoreRest(event.target.checked)} />
-                忽略圈末静置
-              </label>
-            </div>
+                去补填质量
+              </button>
+            )}
           </div>
         )}
 
-        {/* 待选电池面板顶部工具条 */}
-        <div className="space-y-2 border-t border-[var(--divider)] pt-2">
-          <div className="flex items-center gap-1.5 rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 py-1">
-            <Search size={12} className="shrink-0 text-[var(--text-tertiary)]" />
-            <input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={cmp.searchPlaceholder}
-              aria-label={cmp.searchPlaceholder}
-              className="w-full bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
-            />
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
-            <span className="tabular-nums text-[var(--text-secondary)]">
-              {cmp.selectedCount(sources.length, cycleCapableCount)}
-            </span>
-            <div className="flex items-center gap-2">
-              {activeDoc && (
-                <button
-                  type="button"
-                  className="text-[var(--accent)] hover:underline"
-                  onClick={() => setCheckedIds((prev) => new Set([...prev, activeDoc.id]))}
-                >
-                  勾选当前
-                </button>
-              )}
-              <button
-                type="button"
-                className="text-[var(--accent)] hover:underline"
-                onClick={handleSelectAllClick}
-              >
-                {cmp.selectAll}
-              </button>
-              <button
-                type="button"
-                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
-                onClick={() => { setCheckedIds(new Set()); setConfirmSelectAll(false); }}
-              >
-                {cmp.clear}
-              </button>
-            </div>
-          </div>
-
-          {confirmSelectAll && (
-            <div className="rounded-[var(--radius-input)] border border-[color-mix(in_srgb,var(--warning)_40%,var(--divider))] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] p-2 text-[11px]">
-              <div className="text-[var(--text-primary)]">
-                {cmp.selectAllConfirm(filteredDocs.filter((d) => d.counts.cycles > 0).length)}
+        {/* 主画布 */}
+        <div className="relative min-h-0 flex-1 p-2">
+          {!sources.length ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--selected)] text-[var(--accent)]">
+                <Layers size={20} />
               </div>
-              <div className="mt-1.5 flex justify-end gap-1.5">
-                <Button kind="ghost" className="h-6 px-2 text-[11px]" onClick={() => setConfirmSelectAll(false)}>
-                  {cmp.cancel}
-                </Button>
-                <Button kind="primary" className="h-6 px-2 text-[11px]" onClick={confirmSelectAllNow}>
-                  {cmp.confirmYes}
-                </Button>
+              <div className="text-[14px] font-semibold text-[var(--text-primary)]">{cmp.emptyTitle}</div>
+              <div className="max-w-md text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                {cmp.emptySub(cycleCapableCount)}
               </div>
-            </div>
-          )}
-
-          <div className="space-y-1.5">
-            {filteredDocs.map((doc) => {
-              const checked = doc.counts.cycles > 0 && checkedIds.has(doc.id);
-              const autoBase = autoBaseMap.get(doc.id);
-              const shortName = displayNameOf(doc);
-              const isEditing = editingAliasId === doc.id;
-              const checkedIdx = docIndexMap.get(doc.id);
-              const dotColor = checkedIdx != null
-                ? (colorOverrides[doc.id] || sampleCategoricalStyle(plotStyle.categoricalPalette, checkedIdx).color)
-                : null;
-              return (
-                <div
-                  key={doc.id}
-                  className={`rounded-[var(--radius-input)] border px-2.5 py-2 ${
-                    checked
-                      ? "border-[color-mix(in_srgb,var(--accent)_40%,var(--divider))] bg-[var(--selected)]/40"
-                      : "border-[var(--divider)] bg-[var(--bg-panel)]"
-                  }`}
-                >
-                  <div className="flex min-w-0 items-center gap-1.5 text-[12px]" title={doc.path}>
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      disabled={!doc.counts.cycles}
-                      onChange={(event) => {
-                        setCheckedIds((prev) => {
-                          const next = new Set(prev);
-                          if (event.target.checked) next.add(doc.id);
-                          else next.delete(doc.id);
-                          return next;
-                        });
-                      }}
-                    />
-                    {dotColor && (
-                      <Popover.Root>
-                        <Popover.Trigger asChild>
-                          <button
-                            type="button"
-                            title={cmp.pickColor}
-                            aria-label={cmp.pickColor}
-                            className="h-3 w-3 shrink-0 rounded-full border border-[var(--divider)]"
-                            style={{ backgroundColor: dotColor }}
-                          />
-                        </Popover.Trigger>
-                        <Popover.Portal>
-                          <Popover.Content
-                            align="start"
-                            sideOffset={4}
-                            className="z-50 flex flex-wrap gap-1.5 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-2 shadow-[var(--shadow-dialog)]"
-                          >
-                            {paletteSwatches.map((swatch) => (
-                              <button
-                                key={swatch}
-                                type="button"
-                                aria-label={`选择颜色 ${swatch}`}
-                                className="h-4 w-4 rounded-full border border-[var(--divider)] hover:scale-110"
-                                style={{ backgroundColor: swatch }}
-                                onClick={() => setColorOverrides((prev) => ({ ...prev, [doc.id]: swatch }))}
-                              />
-                            ))}
-                          </Popover.Content>
-                        </Popover.Portal>
-                      </Popover.Root>
-                    )}
-                    {isEditing ? (
-                      <input
-                        autoFocus
-                        className="cex-input h-6 min-w-0 flex-1 text-[11px]"
-                        aria-label={`修改 ${doc.filename} 图例别名`}
-                        value={aliases[doc.id] ?? shortName}
-                        onChange={(e) => setAliases((prev) => ({ ...prev, [doc.id]: e.target.value }))}
-                        onBlur={() => setEditingAliasId(null)}
-                        onKeyDown={(e) => { if (e.key === "Enter" || e.key === "Escape") setEditingAliasId(null); }}
-                      />
-                    ) : (
-                      <span
-                        className="min-w-0 flex-1 cursor-text truncate font-medium"
-                        onDoubleClick={() => setEditingAliasId(doc.id)}
-                      >
-                        {shortName}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      title={cmp.editAlias}
-                      aria-label={cmp.editAlias}
-                      className="shrink-0 rounded p-0.5 text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
-                      onClick={() => setEditingAliasId(isEditing ? null : doc.id)}
-                    >
-                      <Pencil size={11} />
-                    </button>
-                    <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-secondary)]">
-                      {doc.counts.cycles} 圈
-                    </span>
-                  </div>
-                  <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-tertiary)]">
-                    <span className="min-w-0 truncate">
-                      {doc.filename}{doc.channel ? ` · ${doc.channel}` : ""}
-                    </span>
-                    {doc.massMg == null && doc.counts.cycles > 0 ? (
-                      <button
-                        type="button"
-                        className="shrink-0 rounded bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--warning-text)] hover:opacity-85"
-                        onClick={() => setMassDialogDoc(doc)}
-                      >
-                        {cmp.fillMass}
-                      </button>
-                    ) : doc.massMg != null ? (
-                      <span className="shrink-0 tabular-nums">{Number(doc.massMg.toFixed(2))} mg</span>
-                    ) : null}
-                  </div>
-                  {checked && (
-                    <div className="mt-1.5 flex gap-1.5">
-                      <input
-                        className="cex-input h-6 min-w-0 flex-1 text-[11px]"
-                        aria-label={doc.filename + " 的循环范围"}
-                        value={perFile[doc.id] ?? ""}
-                        placeholder={compareMode === "cycling" ? (commonCycling || "全部圈") : (commonVq || "1")}
-                        onChange={(event) => setPerFile({ ...perFile, [doc.id]: event.target.value })}
-                        onKeyDown={(event) => { if (event.key === "Enter") void draw(); }}
-                      />
-                      {compareMode === "cycling" && (
-                        <input
-                          type="number"
-                          min={1}
-                          max={doc.counts.cycles || 1}
-                          className="cex-input h-6 w-20 text-[11px] tabular-nums"
-                          aria-label={doc.filename + " 的保持率基准圈"}
-                          title="保持率与对齐的基准圈（留空自动跳过活化）"
-                          value={perBaseCycle[doc.id] ?? ""}
-                          placeholder={autoBase != null ? `基准:${autoBase}` : "自动基准"}
-                          onChange={(event) => setPerBaseCycle({ ...perBaseCycle, [doc.id]: event.target.value })}
-                          onKeyDown={(event) => { if (event.key === "Enter") void draw(); }}
-                        />
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </section>
-
-      <section aria-label="循环叠图结果" className="flex min-h-0 min-w-0 flex-col">
-        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--divider)] px-3 py-2 text-[12px]">
-          {compareMode === "cycling" && (
-            <>
-              <div className="flex flex-wrap items-center gap-1">
-                {PRIMARY_METRICS.map((item) => {
-                  const active = metric === item.value;
-                  return (
-                    <button
-                      key={item.value}
-                      type="button"
-                      onClick={() => setMetric(item.value)}
-                      className={
-                        active
-                          ? "h-7 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2.5 text-[11px] font-medium text-[var(--accent)]"
-                          : "h-7 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]"
-                      }
-                    >
-                      {item.label}
-                    </button>
-                  );
-                })}
-                <select
-                  aria-label="循环性能指标"
-                  className="cex-input h-7 text-[11px]"
-                  value={EXTRA_METRICS.some((m) => m.value === metric) ? metric : ""}
-                  onChange={(e) => {
-                    if (e.target.value) setMetric(e.target.value as CexCyclingMetric);
-                  }}
-                >
-                  <option value="">{cmp.moreMetrics}…</option>
-                  {EXTRA_METRICS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                  ))}
-                </select>
-              </div>
-              {canOverlayCe && (
-                <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-                  <input
-                    type="checkbox"
-                    checked={showEfficiency}
-                    onChange={(event) => setShowEfficiency(event.target.checked)}
-                  />
-                  {cmp.rightAxisCe}
-                </label>
-              )}
-            </>
-          )}
-          <EcChartModeSelect
-            value={chartMode}
-            onChange={(value) => setChartModes((prev) => ({ ...prev, [compareMode]: value }))}
-          />
-          {showUnitSelect && (
-            <select
-              aria-label="对比容量单位"
-              className="cex-input h-7 text-[11px]"
-              value={base ? "base" : "milli"}
-              onChange={(event) => setBase(event.target.value === "base")}
-            >
-              <option value="milli">mAh</option>
-              <option value="base">Ah</option>
-            </select>
-          )}
-          <span className="flex-1" />
-          <EcPlotStylePopover
-            style={plotStyle}
-            onChange={setPlotStyle}
-            paletteMode="categorical"
-            showChargeDischarge={compareMode === "voltageCapacity"}
-            hasY2={compareMode === "cycling" && canOverlayCe && showEfficiency}
-          />
-          <Button
-            kind="secondary"
-            disabled={!result || !sources.length}
-            onClick={() => void exportOrigin()}
-          >
-            <FileSpreadsheet size={13} />
-            {ep.originCsvBtn}
-          </Button>
-          <Button
-            kind="secondary"
-            disabled={!result || !sources.length}
-            onClick={() => exportTriggerRef.current?.()}
-          >
-            <Download size={13} />
-            {ep.exportPaperBtn}
-          </Button>
-        </div>
-
-        <div className="min-h-32 flex-1 p-2">
-          {!hasAnyChecked ? (
-            <div className="flex h-full items-center justify-center p-6">
-              <div className="max-w-md rounded-[var(--radius-card)] border border-[var(--divider)] bg-[var(--bg-panel)] p-6 text-center shadow-[var(--shadow-panel)]">
-                <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-[var(--selected)] text-[var(--accent)]">
-                  <Layers size={18} />
-                </div>
-                <div className="text-[14px] font-semibold text-[var(--text-primary)]">
-                  {cmp.emptyTitle}
-                </div>
-                <p className="mt-1.5 text-[12px] text-[var(--text-secondary)]">
-                  {cmp.emptySub(docs.length)}
-                </p>
-                <div className="mt-4 flex flex-wrap justify-center gap-2">
-                  {activeDoc && (
-                    <Button
-                      kind="primary"
-                      onClick={() => setCheckedIds(new Set([activeDoc.id]))}
-                    >
-                      <CheckSquare size={13} />
-                      {cmp.checkCurrent}
-                    </Button>
-                  )}
-                  <Button
-                    kind="secondary"
-                    onClick={() => openHubOverview({ entry: "hub" })}
-                  >
-                    <Table2 size={13} />
-                    {cmp.goOverview}
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                {activeDoc && (
+                  <Button kind="primary" onClick={() => compareMode === "cycling" ? useEcWorkspaceStore.getState().setActiveView("cycle") : checkOnlyId(activeDoc.id)}>
+                    <CheckSquare size={13} />
+                    {compareMode === "cycling" ? cmp.loadCurrent : cmp.checkCurrent}
                   </Button>
-                </div>
+                )}
+                <Button kind="secondary" onClick={() => setSidebarTab("workset")}>
+                  在左侧工作集勾选电池
+                </Button>
+                {overviewTarget && (
+                  <Button kind="ghost" onClick={() => openHubOverview({ entry: "hub" })}>
+                    <Table2 size={13} />
+                    返回性能总览
+                  </Button>
+                )}
               </div>
             </div>
-          ) : result?.mode === "cycling" ? (
-            cyclingSeries.length ? (
-              <EcLineChart
-                series={cyclingSeries}
-                mode={chartMode}
-                height="100%"
-                xName={ecPublicationAxis(result.alignFromBase ? "正式循环序号" : "循环序号", plotStyle.language)}
-                y1Name={ecPublicationAxis(described(result.metricLabel, result.metricUnit, base), plotStyle.language)}
-                y2Name={result.showEfficiency ? ecPublicationAxis("库仑效率 (%)", plotStyle.language) : undefined}
-                xMinInterval={1}
-                xRange={axisResolved.xRange}
-                y1Range={axisResolved.y1Range}
-                y2Range={axisResolved.y2Range}
-                xInterval={axisResolved.xInterval}
-                y1Interval={axisResolved.y1Interval}
-                plotStyle={plotStyle}
-                hideFloatingExport
-                exportTriggerRef={exportTriggerRef}
-                exportName={`蓝电循环性能对比-${result.metric}`}
-              />
-            ) : (
-              <div role="status" className="flex h-full items-center justify-center p-6 text-center text-[13px] text-[var(--text-secondary)]">
-                {error || (busy ? "正在读取循环性能曲线…" : "所选文件缺少该指标数据（比容量需先设置活性物质质量）")}
-              </div>
-            )
-          ) : result?.mode === "voltageCapacity" && result.series.length ? (
+          ) : error ? (
+            <div role="alert" className="grid h-full place-items-center p-6 text-center text-[13px] text-[var(--danger-text)]">
+              {error}
+            </div>
+          ) : result?.mode === "cycling" && cyclingSeries.length > 0 ? (
+            <EcLineChart
+              series={cyclingSeries}
+              mode={chartMode}
+              height="100%"
+              xName={ecPublicationAxis(alignFromBase ? "正式循环序号" : "循环序号", plotStyle.language)}
+              y1Name={ecPublicationAxis(described(leftLabel ?? result.metricLabel, result.metricUnit, base), plotStyle.language)}
+              y2Name={rightLabel ? ecPublicationAxis(described(rightLabel, "%", false), plotStyle.language) : undefined}
+              paperTopCeBand={paperViewMode && result.showEfficiency}
+              xMinInterval={1}
+              xRange={axisResolved.xRange}
+              y1Range={axisResolved.y1Range}
+              y2Range={axisResolved.y2Range}
+              xInterval={axisResolved.xInterval}
+              y1Interval={axisResolved.y1Interval}
+              zeroLine={false}
+              symmetricY={false}
+              plotStyle={plotStyle}
+              paperPreview={paperViewMode}
+              onAxisTitleClick={openInspectorForAxis}
+              onLegendClickRename={handleLegendClickRename}
+              hideFloatingExport
+              exportActionsRef={exportActionsRef}
+              exportName={`蓝电循环对比-${result.metric}`}
+            />
+          ) : result?.mode === "voltageCapacity" && result.series.length > 0 ? (
             <CexPlot
               result={result.series}
               kind="voltageCapacity"
               base={base}
               mode={chartMode}
               plotStyle={plotStyle}
-              exportTriggerRef={exportTriggerRef}
+              paperPreview={paperViewMode}
+              exportActionsRef={exportActionsRef}
+              onAxisTitleClick={openInspectorForAxis}
+              onLegendClickRename={handleLegendClickRename}
               isMultiSample
               aliasByDocId={aliasByDocId}
               colorOverrides={colorOverrides}
               exportName="蓝电比容量电压对比"
             />
           ) : (
-            <div role="status" className="flex h-full items-center justify-center p-6 text-center text-[13px] text-[var(--text-secondary)]">
-              {error
-                || (busy
-                  ? "正在读取对比曲线…"
-                  : result
-                    ? "所选文件未设置活性物质质量，请先点击左侧「补填质量」后绘制比容量–电压曲线"
-                    : "选择文件和圈号后叠加曲线")}
+            <div role="status" className="grid h-full place-items-center text-[13px] text-[var(--text-secondary)]">
+              {busy ? "正在加载对比曲线…" : "所选文件暂无可绘制的数据"}
             </div>
           )}
         </div>
+      </div>
 
-        {hasAnyChecked && result && (
-          <div className="max-h-48 overflow-auto border-t border-[var(--divider)]">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1 text-[12px]">
-              <span>
-                {result.mode === "cycling" ? (
-                  <>
-                    共 {cyclingSummaryRows.length} 个文件
-                    {cyclingSummaryRows.some((row) => row.massMg == null) && (
-                      <span className="ml-2 text-[11px] text-[var(--text-secondary)]">
-                        部分文件未设置活性物质质量，比容量列留空
-                      </span>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    {vqSummaryRows.length} 个循环
-                    {vqSummaryRows.some((row) => row.sqCharge == null && row.sqDischarge == null) && (
-                      <span className="ml-2 text-[11px] text-[var(--text-secondary)]">
-                        部分文件未设置活性物质质量，未在比容量–电压图中显示
-                      </span>
-                    )}
-                  </>
-                )}
-              </span>
-              <Button kind="ghost" onClick={() => void copySummary()}>
-                {result.mode === "cycling" ? "复制汇总表" : "复制对比表"}
-              </Button>
-            </div>
-            {result.mode === "cycling" ? (
-              <CexTable
-                columns={CYCLING_SUMMARY_COLUMNS}
-                rows={cyclingSummaryRows}
-                base={base}
-                rowKey={(row) => row.id}
-              />
-            ) : (
-              <CexTable
-                columns={VQ_COMPARISON_COLUMNS}
-                rows={vqSummaryRows}
-                base={base}
-                rowKey={(row) => row.id + ":" + row.number}
-              />
-            )}
-          </div>
-        )}
-      </section>
-      {massDialogDoc && <CexMassDialog doc={massDialogDoc} onClose={() => setMassDialogDoc(null)} />}
+      <EcInspectorDrawer
+        viewKey={viewKey}
+        styleConfig={{
+          paletteMode: "categorical",
+          showChargeDischarge: compareMode === "voltageCapacity",
+          hasY2: compareMode === "cycling" && (showEfficiency || showRetention),
+        }}
+        analysisContent={analysisContent}
+        focusedCex={activeDoc}
+        onEditMass={onEditMass}
+        onOpenWorkInfo={onOpenWorkInfo}
+      />
     </div>
   );
 }

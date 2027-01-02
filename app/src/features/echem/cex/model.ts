@@ -227,6 +227,9 @@ export interface CexPage<T> {
 }
 
 export interface CexSeries {
+  metric?: CexCyclingMetric;
+  metricLabel?: string;
+  metricUnit?: Unit;
   id: string;
   name: string;
   points: [number, number | null, number | null][];

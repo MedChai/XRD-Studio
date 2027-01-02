@@ -6,13 +6,15 @@ import {
   FolderPlus, FolderSearch, MoreHorizontal, Pencil, Plus, RefreshCw, Table2,
 } from "lucide-react";
 import { cn } from "../../components/cn";
-import { Button } from "../../components/controls";
+import { Button, Segmented } from "../../components/controls";
 import { t } from "../../i18n";
 import { ecOverviewPrewarm, revealPath } from "../../services/engine";
 import { useEcLibraryStore, useSelectionStore, useUiStore } from "../../stores";
 import { CexDialog } from "./cex/CexDialogs";
+import { useEcWorkspaceStore, type EcSidebarTab } from "./cex/workspaceStore";
 import { samePath } from "./tabs";
 import { openCexFiles, useCexSession } from "./cex/session";
+import { EcWorksetList } from "./EcWorksetList";
 import { errorText } from "./chi/model";
 import { openChiFiles, useChiSession } from "./chi/session";
 import { pathArchiveItem, useEcArchive, type EcKind } from "./EcArchiveDialog";
@@ -225,9 +227,16 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
   const anchor = useRef<{ getBoundingClientRect: () => DOMRect } | null>(null);
   const archiveRevision = useEcArchive((s) => s.revision);
   const viewing = useSelectionStore((s) => s.cexActive ? s.ecDocKind : null);
-  const cexPath = useCexSession((s) => s.documents.find((doc) => doc.id === s.active)?.path);
-  const chiPath = useChiSession((s) => s.documents.find((doc) => doc.id === s.active)?.path);
+  const cexDocs = useCexSession((s) => s.documents);
+  const cexActiveId = useCexSession((s) => s.active);
+  const chiDocs = useChiSession((s) => s.documents);
+  const chiActiveId = useChiSession((s) => s.active);
+  const sidebarTab = useEcWorkspaceStore((s) => s.sidebarTab);
+  const setSidebarTab = useEcWorkspaceStore((s) => s.setSidebarTab);
+  const cexPath = cexDocs.find((doc) => doc.id === cexActiveId)?.path;
+  const chiPath = chiDocs.find((doc) => doc.id === chiActiveId)?.path;
   const activePath = viewing === "cex" ? cexPath : viewing === "chi" ? chiPath : undefined;
+  const openCount = cexDocs.length + chiDocs.length;
 
   useEffect(() => {
     if (!active) setMenu(null);
@@ -389,50 +398,66 @@ export function EcFolderSidebar({ active }: { active: boolean }) {
   const RootChevron = rootExpanded ? ChevronDown : ChevronRight;
   return (
     <div className={cn("min-h-0 flex-1 flex-col", active ? "flex" : "hidden")}>
-      <div className="flex items-center justify-between gap-1 px-3 pb-2">
-        <Button disabled={picking} onClick={() => void pickFolder()}>
-          <FolderOpen size={14} /> {copy.choose}
-        </Button>
-        {root && (
-          <button type="button" aria-label={copy.refresh} title={copy.refresh} disabled={picking || scanInProgress(task)}
-            className="ec-source-row tr rounded-[var(--radius-control)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--hover)] disabled:opacity-50"
-            onClick={() => void refresh()}>
-            <RefreshCw size={14} />
-          </button>
-        )}
+      <div className="px-2.5 pb-2 pt-2.5">
+        <Segmented<EcSidebarTab>
+          value={sidebarTab}
+          onChange={setSidebarTab}
+          options={[
+            { value: "workset", label: openCount > 0 ? `工作集 (${openCount})` : "工作集" },
+            { value: "folder", label: "文件夹" },
+          ]}
+        />
       </div>
-      {root && rootEntry && (
+      {sidebarTab === "workset" ? (
+        <EcWorksetList />
+      ) : (
         <>
-          <div title={[root.path, ...describe(rootEntry)].join(" · ")}
-            className={cn("group relative border-b border-[var(--divider)]", rootEntry.changes.updated && "ec-source-updated")}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              const rect = event.currentTarget.getBoundingClientRect();
-              showMenu(rootEntry, root.version, event.clientX || rect.left, event.clientY || rect.bottom);
-            }}>
-            <button type="button" aria-label={[rootEntry.name, ...describe(rootEntry)].join(" · ")}
-              aria-expanded={rootExpanded} onClick={() => setCollapsedRoot(rootExpanded ? root.id : null)}
-              className="ec-source-row flex w-full min-w-0 items-center gap-1.5 rounded px-3 py-2 pr-8 text-left text-[12px] font-medium hover:bg-[var(--hover)]">
-              <RootChevron size={12} className="shrink-0 text-[var(--text-secondary)]" />
-              <FolderOpen size={14} className="shrink-0 text-[var(--text-secondary)]" />
-              <span className="truncate">{rootEntry.name}</span>
-              <NewBadge entry={rootEntry} />
-            </button>
-            <button type="button" aria-label={copy.more(rootEntry.name)}
-              aria-haspopup="dialog" className={moreClass} onClick={(event) => {
-                const rect = event.currentTarget.getBoundingClientRect();
-                showMenu(rootEntry, root.version, rect.left, rect.bottom);
-              }}>
-              <MoreHorizontal size={14} />
-            </button>
-          </div>
-          <ScanStatus root={root} task={task} cancel={() => void cancel()} />
-          <div hidden={!rootExpanded} className="min-h-0 flex-1 overflow-y-auto px-2 py-1" onScroll={() => setMenu(null)}>
-            {root.version > 0 && (
-              <FolderContents key={root.id} root={root} folderKey="" archiveRevision={archiveRevision}
-                active={active} activePath={activePath} showMenu={showMenu} onExpandFolder={schedulePrewarm} />
+          <div className="flex items-center justify-between gap-1 px-3 pb-2">
+            <Button disabled={picking} onClick={() => void pickFolder()}>
+              <FolderOpen size={14} /> {copy.choose}
+            </Button>
+            {root && (
+              <button type="button" aria-label={copy.refresh} title={copy.refresh} disabled={picking || scanInProgress(task)}
+                className="ec-source-row tr rounded-[var(--radius-control)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--hover)] disabled:opacity-50"
+                onClick={() => void refresh()}>
+                <RefreshCw size={14} />
+              </button>
             )}
           </div>
+          {root && rootEntry && (
+            <>
+              <div title={[root.path, ...describe(rootEntry)].join(" · ")}
+                className={cn("group relative border-b border-[var(--divider)]", rootEntry.changes.updated && "ec-source-updated")}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  showMenu(rootEntry, root.version, event.clientX || rect.left, event.clientY || rect.bottom);
+                }}>
+                <button type="button" aria-label={[rootEntry.name, ...describe(rootEntry)].join(" · ")}
+                  aria-expanded={rootExpanded} onClick={() => setCollapsedRoot(rootExpanded ? root.id : null)}
+                  className="ec-source-row flex w-full min-w-0 items-center gap-1.5 rounded px-3 py-2 pr-8 text-left text-[12px] font-medium hover:bg-[var(--hover)]">
+                  <RootChevron size={12} className="shrink-0 text-[var(--text-secondary)]" />
+                  <FolderOpen size={14} className="shrink-0 text-[var(--text-secondary)]" />
+                  <span className="truncate">{rootEntry.name}</span>
+                  <NewBadge entry={rootEntry} />
+                </button>
+                <button type="button" aria-label={copy.more(rootEntry.name)}
+                  aria-haspopup="dialog" className={moreClass} onClick={(event) => {
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    showMenu(rootEntry, root.version, rect.left, rect.bottom);
+                  }}>
+                  <MoreHorizontal size={14} />
+                </button>
+              </div>
+              <ScanStatus root={root} task={task} cancel={() => void cancel()} />
+              <div hidden={!rootExpanded} className="min-h-0 flex-1 overflow-y-auto px-2 py-1" onScroll={() => setMenu(null)}>
+                {root.version > 0 && (
+                  <FolderContents key={root.id} root={root} folderKey="" archiveRevision={archiveRevision}
+                    active={active} activePath={activePath} showMenu={showMenu} onExpandFolder={schedulePrewarm} />
+                )}
+              </div>
+            </>
+          )}
         </>
       )}
       <Popover.Root open={active && menu != null} onOpenChange={(open) => { if (!open) setMenu(null); }}>

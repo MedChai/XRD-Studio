@@ -233,7 +233,7 @@ export async function exportCexDqdvCurves(payload: Record<string, unknown>) {
 }
 
 export async function exportCexOriginCsv(
-  commandName: "cex.dqdv_export_origin" | "cex.export_vq_origin" | "cex.compare_export_origin",
+  commandName: "cex.dqdv_export_origin" | "cex.export_vq_origin" | "cex.compare_export_origin" | "cex.export_rate_origin",
   defaultFilename: string,
   payload: Record<string, unknown>,
   browserCsv?: () => string,

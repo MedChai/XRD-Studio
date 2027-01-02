@@ -3,7 +3,7 @@
 本页记录历史 LAND 表格方案。现行蓝电 CEX 入口和 dQ/dV 实现见[开发文档](./DEVELOPMENT_EC.md)。
 
 - **日期**：2026-10-05
-- **状态**：历史方案已由原生蓝电 `.cex` 工作区和总样品库替代。v0.8.0 新增全栈总样品库本地文件夹定位（`hub.locations` 与 5 处 `<LocalLocations />` 入口）及 6 项核心体验修复，并全面升级电化学科研作图与出版导出（dQ/dV 默认质量归一化 `mAh/g/V` 与 `10 mV` 平滑、特征峰标线与 ΔV 表、循环对比显式白名单与短名复用、文献级跳圈 V-Q `<CycleSelector />` 与平均电压/ΔV 摘要表、Origin 宽表导出及统一 `<EcPlotStylePopover />` 无损同步 300/600 dpi PNG/SVG 出版导出）。业务库维持 `SCHEMA_VERSION = 16`、分层缓存维持 `CEX_TIER1_SCHEMA_VER = 1`。详见[开发文档](./DEVELOPMENT_EC.md)。
+- **状态**：历史方案已由原生蓝电 `.cex` 工作区和总样品库替代。v0.8.1 在 100% 保留原有 26 项功能的前提下全面重构电化学工作区 UI 与操作逻辑（统一「工作集 ｜ 文件夹」与跨视图共享选集、46px 主顶栏 + 38px 语境条 + 折叠 Inspector 抽屉 + 液态玻璃悬浮数据表、单电池直进 V-Q、循环默认加载当前电池的比容量+CE 散点图与一键叠加保持率、dQ/dV `H2→H3` 高压相变聚焦与双图对照、原生倍率台阶图升级为一级视图、一键「论文视图」与唯一统一 `导出 ▾` 菜单，并统一对齐辰华 CV/EIS）。业务库维持 `SCHEMA_VERSION = 16`、分层缓存维持 `CEX_TIER1_SCHEMA_VER = 1`。详见[开发文档](./DEVELOPMENT_EC.md)。
 - **目标平台**：XRD Studio（Tauri 2 + React 前端 / Python sidecar 引擎），集成现有项目与数据管理
 - **数据来源**：LAND（蓝电）测试平台导出文件（Excel .xls/.xlsx、CSV/TXT）
 - **电池构型**：Li 半电池为主（正极 vs 锂片扣电）

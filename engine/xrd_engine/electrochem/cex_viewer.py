@@ -44,7 +44,7 @@ from .cex_native import (
     patch_cex_mass_header,
 )
 from .cex_pool import copy_snapshot
-from .cex_protocol import analyze_cex_protocol, build_procedure_payload
+from .cex_protocol import analyze_cex_protocol, build_procedure_payload, extract_rate_profile
 from .ec_cache import (
     EcDiskCache,
     Tier1CexAdapter,
@@ -904,8 +904,11 @@ class CexViewer:
         sources = p.get("sources") or []
         if not sources:
             raise CexError("请选择需要导出的对比文件")
-        rendered = self._compare_cycling(sources, p)
-        labels = {str(s["id"]): str(s.get("label") or "") for s in sources if isinstance(s, dict) and s.get("id")}
+        rendered = self._compare_cycling(sources, p, full_resolution=True)
+        # 按输入项消歧，同一电池的各指标共用前缀，同一文件选择不同圈段也能区分。
+        labels = _disambiguate_labels([
+            str(source.get("label") or self._document(source["id"]).info["name"]) for source in sources
+        ])
         cycle_set: set[int] = set()
         for s in rendered["series"]:
             for pt in s["points"]:
@@ -921,17 +924,17 @@ class CexViewer:
         comments = ["Aligned formal cycle" if align else ("Activation hidden" if hide_act else "Cycle number")]
         series_maps: list[dict[int, Any]] = []
         for s in rendered["series"]:
-            doc_id = str(s.get("group") or str(s["id"]).split(":")[0])
-            base_label = labels.get(doc_id) or str(s["name"]).split(" · ")[0]
-            if s["axis"] == 1:
-                long_names.append(f"{base_label}_CE")
-                units.append("%")
-                comments.append(f"{base_label} · Coulombic Efficiency")
-            else:
-                long_names.append(f"{base_label}_{rendered['metric']}")
-                units.append(str(rendered["metricUnit"]))
-                comments.append(f"{base_label} · {rendered['metricLabel']}")
-            series_maps.append({int(pt[0]): pt[1] for pt in s["points"]})
+            base_label = labels[s["sourceIndex"]]
+            metric = s["metric"]
+            suffix = "CE" if metric == "efficiency" and s["axis"] == 1 else metric
+            long_names.append(f"{base_label}_{suffix}")
+            use_ah = p.get("baseUnits") and s["metricUnit"] == "mAh"
+            units.append("Ah" if use_ah else s["metricUnit"])
+            desc = "Coulombic Efficiency" if metric == "efficiency" else s["metricLabel"]
+            comments.append(f"{base_label} · {desc}")
+            series_maps.append({
+                int(x): y / 1000 if use_ah and y is not None else y for x, y, _ in s["points"]
+            })
 
         def row_iter():
             for cyc in cycles:
@@ -1585,7 +1588,7 @@ class CexViewer:
             })
         return {"mode": "voltageCapacity", "series": series, "rows": rows}
 
-    def _compare_cycling(self, sources: list[dict], p: dict) -> dict:
+    def _compare_cycling(self, sources: list[dict], p: dict, *, full_resolution: bool = False) -> dict:
         metric = str(p.get("metric") or "specificDischarge")
         metric_map = {
             "specificDischarge": ("sqDischarge", "放电比容量", "mAh/g"),
@@ -1597,15 +1600,25 @@ class CexViewer:
         }
         if metric not in metric_map:
             raise CexError("未知的循环性能对比指标")
-        col_key, metric_label, metric_unit = metric_map[metric]
-        show_efficiency = bool(p.get("showEfficiency")) and metric not in {"retention", "efficiency"}
+        _, metric_label, metric_unit = metric_map[metric]
+        show_efficiency = bool(p.get("showEfficiency")) and metric_unit != "%"
+        show_retention = bool(p.get("showRetention")) and metric_unit != "%"
+        show_charge = bool(p.get("showCharge")) and metric in {"specificDischarge", "discharge"}
+        # 按指标标识系列，右轴可同时包含 CE 和保持率。未传开关的旧客户端仍只得到主指标。
+        metrics = [(metric, 0)]
+        if show_charge:
+            metrics.append(("specificCharge" if metric == "specificDischarge" else "charge", 0))
+        if show_efficiency:
+            metrics.append(("efficiency", 1))
+        if show_retention:
+            metrics.append(("retention", 1))
         align_from_base = bool(p.get("alignFromBase"))
         hide_activation = bool(p.get("hideActivation")) and not align_from_base
         global_expr = str(p.get("cycles") or "").strip()
 
         series: list[dict] = []
         summary_rows: list[dict] = []
-        for source in sources:
+        for source_index, source in enumerate(sources):
             doc = self._document(source["id"])
             file = self._file(doc)
             total = file.counts["cycles"]
@@ -1640,49 +1653,37 @@ class CexViewer:
             valid_base = summary["validBase"]
 
             positions = np.asarray([idx - x_offset for idx in filtered_indices], dtype=np.int64)
-            if metric == "retention":
-                vals = np.fromiter(
-                    (
-                        (v / base_ret_cap * 100.0)
-                        if (valid_base and base_idx is not None and idx >= base_idx
-                            and (v := file.value(ret_col, idx)) is not None and v > 0)
-                        else np.nan
-                        for idx in filtered_indices
-                    ),
-                    dtype=np.float64,
-                    count=len(filtered_indices),
-                )
-            else:
-                column = CYCLE_COLUMNS[col_key]
-                vals = np.fromiter(
-                    (
-                        v if (v := file.value(column, idx)) is not None else np.nan
-                        for idx in filtered_indices
-                    ),
-                    dtype=np.float64,
-                    count=len(filtered_indices),
-                )
-
             label = doc.info["name"]
-            if np.any(np.isfinite(vals)):
-                s_main = _series_from_values(positions, vals, label, 0, filter_nan_for_downsample=True)
-                series.append({**s_main, "id": f"{doc.id}:{metric}", "group": doc.id})
-
-            if show_efficiency:
-                ce_col = CYCLE_COLUMNS["efficiency"]
-                ce_vals = np.fromiter(
-                    (
-                        v if (v := file.value(ce_col, idx)) is not None else np.nan
-                        for idx in filtered_indices
-                    ),
-                    dtype=np.float64,
-                    count=len(filtered_indices),
-                )
-                if np.any(np.isfinite(ce_vals)):
-                    s_ce = _series_from_values(
-                        positions, ce_vals, f"{label} · 库仑效率", 1, dashed=True, filter_nan_for_downsample=True,
+            for key, axis in metrics:
+                col_key, title, unit = metric_map[key]
+                if key == "retention":
+                    vals = np.fromiter(
+                        (
+                            v / base_ret_cap * 100.0
+                            if (valid_base and base_idx is not None and idx >= base_idx
+                                and (v := file.value(ret_col, idx)) is not None and v > 0)
+                            else np.nan
+                            for idx in filtered_indices
+                        ),
+                        dtype=np.float64, count=len(filtered_indices),
                     )
-                    series.append({**s_ce, "id": f"{doc.id}:ce", "group": doc.id})
+                else:
+                    column = CYCLE_COLUMNS[col_key]
+                    vals = np.fromiter(
+                        (file.value(column, idx) for idx in filtered_indices),
+                        dtype=np.float64, count=len(filtered_indices),
+                    )
+                if not np.any(np.isfinite(vals)):
+                    continue
+                ce = key == "efficiency" and axis == 1
+                line = _series_from_values(
+                    positions, vals, label if key == metric else f"{label} · {title}", axis,
+                    dashed=ce, filter_nan_for_downsample=True, full_resolution=full_resolution,
+                )
+                series.append({
+                    **line, "id": f"{doc.id}:{'ce' if ce else key}", "group": doc.id, "sourceIndex": source_index,
+                    "metric": key, "metricLabel": title, "metricUnit": unit,
+                })
 
             summary_rows.append({
                 "id": doc.id,
@@ -1710,10 +1711,190 @@ class CexViewer:
             "metricLabel": metric_label,
             "metricUnit": metric_unit,
             "showEfficiency": show_efficiency,
+            "showCharge": show_charge,
+            "showRetention": show_retention,
             "alignFromBase": align_from_base,
             "hideActivation": hide_activation,
             "series": series,
             "summaryRows": summary_rows,
+        }
+
+    def rate_profile(self, p: dict) -> dict:
+        sources = p.get("sources") or []
+        if not sources:
+            raise CexError("请选中需要查看倍率性能的电池文件")
+        metric = str(p.get("metric") or "specificDischarge")
+        if metric not in {"specificDischarge", "discharge", "relative"}:
+            raise CexError("未知的倍率指标类型")
+        disconnect = p.get("disconnect", True) is not False
+
+        source_profiles: list[dict] = []
+        series: list[dict] = []
+        stage_bands: list[dict] = []
+        reference_sig: list[tuple[str, int, int]] | None = None
+        reference_name = ""
+        protocol_mismatch = False
+
+        for source in sources:
+            doc = self._document(source["id"])
+            file = self._file(doc)
+            label = str(source.get("label") or doc.info["name"])
+            prof = extract_rate_profile(file)
+            source_profiles.append({
+                "id": doc.id,
+                "name": label,
+                "filename": doc.info["filename"],
+                "channel": doc.info["channel"],
+                "massMg": doc.info.get("massMg"),
+                "hasMass": prof["hasMass"],
+                "hasRateProfile": prof["hasRateProfile"],
+                "reason": prof["reason"],
+                "stages": prof["stages"],
+            })
+            if not prof["hasRateProfile"]:
+                continue
+
+            cur_sig = [
+                (str(st["label"]), int(st["cycleStart"]), int(st["cycleEnd"]))
+                for st in prof["stages"]
+            ]
+            if reference_sig is None:
+                reference_sig = cur_sig
+                reference_name = label
+            elif cur_sig != reference_sig:
+                protocol_mismatch = True
+
+            if not stage_bands:
+                stage_bands = [
+                    {
+                        "stageIndex": st["stageIndex"],
+                        "stageKey": st["stageKey"],
+                        "label": st["label"],
+                        "rateC": st["rateC"],
+                        "cycleStart": st["cycleStart"],
+                        "cycleEnd": st["cycleEnd"],
+                        "midCycle": st["midCycle"],
+                    }
+                    for st in prof["stages"]
+                ]
+
+            base_sq = prof.get("baselineSq")
+            base_q = prof.get("baselineQ")
+            points: list[list[Any]] = []
+            for st_idx, st in enumerate(prof["stages"]):
+                if disconnect and st_idx > 0 and points:
+                    prev_x = points[-1][0]
+                    next_x = st["cycles"][0]["cycle"]
+                    gap_x = (prev_x + next_x) / 2.0
+                    points.append([gap_x, None, None])
+                for pt in st["cycles"]:
+                    if metric == "specificDischarge":
+                        val = pt["sqDischarge"]
+                    elif metric == "discharge":
+                        val = pt["qDischarge"]
+                    else:
+                        if pt["sqDischarge"] is not None and base_sq and base_sq > 0:
+                            val = pt["sqDischarge"] / base_sq * 100.0
+                        elif pt["qDischarge"] is not None and base_q and base_q > 0:
+                            val = pt["qDischarge"] / base_q * 100.0
+                        else:
+                            val = None
+                    points.append([pt["cycle"], val, None])
+
+            if any(pt[1] is not None for pt in points):
+                series.append({
+                    "id": f"{doc.id}:rate",
+                    "group": doc.id,
+                    "name": label,
+                    "axis": 0,
+                    "dashed": False,
+                    "points": points,
+                })
+
+        unit = "mAh/g" if metric == "specificDischarge" else ("mAh" if metric == "discharge" else "%")
+        metric_label = (
+            "放电比容量" if metric == "specificDischarge"
+            else ("放电容量" if metric == "discharge" else "相对首档保持率")
+        )
+        warning = (
+            f"所选多颗倍率电池的阶梯倍率或圈段结构不一致，图顶 C 档标注与导出表 Rate_Stage 列暂按首颗有效电池（{reference_name}）对齐，请结合右侧分阶梯摘要核对。"
+            if protocol_mismatch
+            else ""
+        )
+        return {
+            "metric": metric,
+            "metricLabel": metric_label,
+            "metricUnit": unit,
+            "disconnect": disconnect,
+            "hasAnyRate": any(sp["hasRateProfile"] for sp in source_profiles),
+            "protocolMismatch": protocol_mismatch,
+            "warning": warning,
+            "stageBands": stage_bands,
+            "sources": source_profiles,
+            "series": series,
+        }
+
+    def export_rate_origin(self, p: dict, target: Path) -> dict:
+        if target.suffix.lower() != ".csv":
+            raise CexError("Origin 宽表须保存为 CSV 文件")
+        data = self.rate_profile({**p, "disconnect": False})
+        valid_sources = [sp for sp in data["sources"] if sp["hasRateProfile"]]
+        if not valid_sources:
+            raise CexError("当前选中文件中没有可导出的多档原生倍率阶梯数据")
+
+        metric = data["metric"]
+        unit = data["metricUnit"]
+        cycle_rate: dict[int, str] = {}
+        per_source_vals: list[tuple[dict, dict[int, float | None]]] = []
+
+        for sp in valid_sources:
+            first_stage = sp["stages"][0] if sp["stages"] else None
+            base_sq = first_stage.get("meanSqDischarge") if first_stage else None
+            base_q = first_stage.get("meanQDischarge") if first_stage else None
+            val_map: dict[int, float | None] = {}
+            for st in sp["stages"]:
+                for pt in st["cycles"]:
+                    cyc = int(pt["cycle"])
+                    cycle_rate.setdefault(cyc, st["label"])
+                    if metric == "specificDischarge":
+                        val = pt["sqDischarge"]
+                    elif metric == "discharge":
+                        val = pt["qDischarge"]
+                    else:
+                        if pt["sqDischarge"] is not None and base_sq and base_sq > 0:
+                            val = pt["sqDischarge"] / base_sq * 100.0
+                        elif pt["qDischarge"] is not None and base_q and base_q > 0:
+                            val = pt["qDischarge"] / base_q * 100.0
+                        else:
+                            val = None
+                    val_map[cyc] = val
+            per_source_vals.append((sp, val_map))
+
+        cycles = sorted(cycle_rate)
+        unique_labels = _disambiguate_labels([str(sp["name"]) for sp, _ in per_source_vals])
+        long_names = ["Cycle", "Rate_Stage"] + [f"{lbl}_Rate" for lbl in unique_labels]
+        units = ["", "C"] + [unit for _ in per_source_vals]
+        comments = ["Original cycle order", "Native C-rate stage"] + [
+            f"{sp['filename']} · {data['metricLabel']}" for sp, _ in per_source_vals
+        ]
+
+        rows = []
+        for cyc in cycles:
+            row = [cyc, cycle_rate.get(cyc, "")]
+            for _, vmap in per_source_vals:
+                v = vmap.get(cyc)
+                row.append("" if v is None else f"{v:.6g}")
+            rows.append(row)
+
+        try:
+            written = _write_origin_csv(target, long_names, units, comments, rows)
+        except OSError as exc:
+            raise CexError(f"无法保存 Origin 倍率宽表：{exc}") from exc
+        return {
+            "path": str(target),
+            "rows": written,
+            "protocolMismatch": bool(data.get("protocolMismatch")),
+            "warning": str(data.get("warning") or ""),
         }
 
     def archive(self, p: dict) -> dict:
@@ -1879,8 +2060,9 @@ def _series_from_values(
     *,
     dashed: bool = False,
     filter_nan_for_downsample: bool = False,
+    full_resolution: bool = False,
 ) -> dict:
-    if positions.size > DISPLAY_POINTS:
+    if not full_resolution and positions.size > DISPLAY_POINTS:
         if filter_nan_for_downsample:
             finite = np.isfinite(values)
             positions = positions[finite]
@@ -2250,6 +2432,51 @@ def _export_indices(file: CexFile, level: str, expression: str):
     return chain.from_iterable(range(*file.cycle_span(index, level)) for index in indices)
 
 
+def _disambiguate_labels(names: list[str]) -> list[str]:
+    """为导出宽表中的重名样品标签消歧（首次保持原名，重复项依次追加 _2 / _3）。"""
+    counts: dict[str, int] = {}
+    used: set[str] = set()
+    out: list[str] = []
+    for raw in names:
+        base = raw.strip() or "Sample"
+        counts[base] = counts.get(base, 0) + 1
+        if counts[base] == 1 and base not in used:
+            cand = base
+        else:
+            suffix = max(2, counts[base])
+            while f"{base}_{suffix}" in used:
+                suffix += 1
+            cand = f"{base}_{suffix}"
+        used.add(cand)
+        out.append(cand)
+    return out
+
+
+def _origin_csv_cell(value):
+    """防护 CSV 公式注入：非合法有限数值且以 =/+/-/@/\\t/\\r 开头的文本统一前置单引号。"""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value if math.isfinite(float(value)) else ""
+    if isinstance(value, str):
+        if not value:
+            return ""
+        if value[0] in ("\t", "\r"):
+            return "'" + value
+        stripped = value.lstrip()
+        if stripped.startswith(("=", "+", "-", "@")):
+            try:
+                parsed = float(stripped)
+            except ValueError:
+                return "'" + value
+            if not math.isfinite(parsed):
+                return "'" + value
+        return value
+    return value
+
+
 def _write_origin_csv(
     target: Path,
     long_names: list[str],
@@ -2257,17 +2484,17 @@ def _write_origin_csv(
     comments: list[str],
     rows,
 ) -> int:
-    """原子写出标准 Origin 3 行表头 CSV（Long Name / Units / Comments，UTF-8 BOM）。"""
+    """原子写出标准 Origin 3 行表头 CSV（Long Name / Units / Comments，UTF-8 BOM，含公式注入防护）。"""
     staging = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
     written = 0
     try:
         with staging.open("x", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream, delimiter=",")
-            writer.writerow(long_names)
-            writer.writerow(units)
-            writer.writerow(comments)
+            writer.writerow([_origin_csv_cell(v) for v in long_names])
+            writer.writerow([_origin_csv_cell(v) for v in units])
+            writer.writerow([_origin_csv_cell(v) for v in comments])
             for row in rows:
-                writer.writerow(row)
+                writer.writerow([_origin_csv_cell(v) for v in row])
                 written += 1
         staging.replace(target)
         return written

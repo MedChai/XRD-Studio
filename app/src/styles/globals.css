@@ -105,6 +105,11 @@
   --plot-line: #1d1d1f;
   --plot-grid: rgba(0, 0, 0, 0.06);
   --plot-axis: rgba(0, 0, 0, 0.4);
+  --paper-bg: #ffffff;
+  --paper-ink: #111111;
+  --paper-border: rgba(0, 0, 0, 0.14);
+  --paper-legend-bg: rgba(255, 255, 255, 0.92);
+  --paper-legend-border: #d4d4d8;
 
   color-scheme: light;
 }
@@ -374,6 +379,21 @@ body {
   box-shadow: var(--capsule-popover-shadow);
   backdrop-filter: var(--glass-sheet-blur);
   -webkit-backdrop-filter: var(--glass-sheet-blur);
+}
+
+.ec-glass-sheet {
+  background: var(--glass-sheet-bg);
+  border: 1px solid var(--glass-sheet-border);
+  border-radius: var(--radius-dialog);
+  box-shadow: var(--glass-sheet-shadow);
+  backdrop-filter: var(--glass-sheet-blur);
+  -webkit-backdrop-filter: var(--glass-sheet-blur);
+}
+
+@supports not (backdrop-filter: blur(1px)) {
+  .ec-glass-sheet {
+    background: var(--glass-sheet-bg-fallback);
+  }
 }
 
 .capsule-fade-top {

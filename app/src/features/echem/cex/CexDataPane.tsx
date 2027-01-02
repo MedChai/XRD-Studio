@@ -357,14 +357,15 @@ function CycleTable({
 }
 
 export const CexDataPane = memo(function CexDataPane({
-  doc, first, last, base, focus, locate, selectCycle,
+  doc, first, last, base, focus, locate, selectCycle, initialView,
 }: {
+  initialView?: CexLevel;
   doc: CexDocument; first: number; last: number; base: boolean;
   focus: CexLocation | null; locate: (number: number) => void; selectCycle: (number: number) => void;
 }) {
   const revision = String(doc.massMg ?? "none");
   const hierarchy = doc.counts.cycles ? "cycles" : "steps";
-  const [view, setView] = useState<CexLevel>(doc.counts.cycles || doc.counts.steps ? hierarchy : "records");
+  const [view, setView] = useState<CexLevel>(initialView ?? (doc.counts.cycles || doc.counts.steps ? hierarchy : "records"));
   const [recordNumber, setRecordNumber] = useState("");
   const hidden = useHiddenColumns();
   const columns: TableColumns = {

@@ -6,7 +6,7 @@ import { Button } from "../../../components/controls";
 import { t } from "../../../i18n";
 import { useUiStore } from "../../../stores";
 import { ecPublicationAxis } from "../../plot/publicationLabels";
-import { EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
+import { EcLineChart, type EcChartExportActions, type EcChartMode, type EcSeries } from "../EcLineChart";
 import { resolvePlotAxisRanges, type EcPlotStyle } from "../plotStyle";
 import { formatOrdinalCycle } from "./cycleSelection";
 import {
@@ -62,7 +62,11 @@ export function CexPlot({
   locate,
   exportName,
   plotStyle,
+  paperPreview = false,
   exportTriggerRef,
+  exportActionsRef,
+  onAxisTitleClick,
+  onLegendClickRename,
   isMultiSample = false,
   aliasByDocId,
   colorOverrides,
@@ -75,7 +79,11 @@ export function CexPlot({
   locate?: (number: number) => void;
   exportName?: string;
   plotStyle: EcPlotStyle;
+  paperPreview?: boolean;
   exportTriggerRef?: MutableRefObject<(() => void) | null>;
+  exportActionsRef?: MutableRefObject<EcChartExportActions | null>;
+  onAxisTitleClick?: (axis: "x" | "y1" | "y2") => void;
+  onLegendClickRename?: (seriesName: string) => void;
   isMultiSample?: boolean;
   aliasByDocId?: Record<string, string>;
   colorOverrides?: Record<string, string>;
@@ -197,9 +205,15 @@ export function CexPlot({
       y2Range={axisResolved.y2Range}
       xInterval={axisResolved.xInterval}
       y1Interval={axisResolved.y1Interval}
+      zeroLine={false}
+      symmetricY={false}
       plotStyle={plotStyle}
-      hideFloatingExport={Boolean(exportTriggerRef)}
+      paperPreview={paperPreview}
+      hideFloatingExport={Boolean(exportTriggerRef || exportActionsRef)}
       exportTriggerRef={exportTriggerRef}
+      exportActionsRef={exportActionsRef}
+      onAxisTitleClick={onAxisTitleClick}
+      onLegendClickRename={onLegendClickRename}
       focusedPoint={focusedPoint}
       onRecord={locate ? (num) => locate(num) : undefined}
       exportName={exportName}
@@ -211,8 +225,8 @@ function fmtNum(value: number | null, digits = 2): string {
   return value == null || !Number.isFinite(value) ? "—" : value.toFixed(digits);
 }
 
-/** 单电池比容量–电压图下方的可折叠电化学摘要表（零额外扫描耗时，直接复用循环行）。 */
-export function VqSummaryTable({ cycleRows }: { cycleRows: CexCycle[] }) {
+/** 单电池比容量–电压图下方的电化学摘要表（支持嵌入 Inspector 分析抽屉或独立折叠显示）。 */
+export function VqSummaryTable({ cycleRows, embedded = false }: { cycleRows: CexCycle[]; embedded?: boolean }) {
   const notify = useUiStore((s) => s.showToast);
   const rows = useMemo<VqCycleSummary[]>(
     () => cycleRows.map((row) => buildVqSummaryRow(row)),
@@ -243,6 +257,52 @@ export function VqSummaryTable({ cycleRows }: { cycleRows: CexCycle[] }) {
     }
   }
 
+  const tableBody = (
+    <div className={embedded ? "max-h-60 overflow-auto rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)]" : "max-h-36 overflow-auto border-t border-[var(--divider)]"}>
+      <table className="w-full text-left text-[11px] tabular-nums">
+        <thead className="sticky top-0 bg-[var(--bg-sidebar)] text-[var(--text-secondary)]">
+          <tr>
+            <th className="whitespace-nowrap px-2 py-1">{vs.cycle}</th>
+            <th className="whitespace-nowrap px-2 py-1">{vs.sqCharge}</th>
+            <th className="whitespace-nowrap px-2 py-1">{vs.sqDischarge}</th>
+            <th className="whitespace-nowrap px-2 py-1">{vs.ce}</th>
+            <th className="whitespace-nowrap px-2 py-1">{vs.avgChargeV}</th>
+            <th className="whitespace-nowrap px-2 py-1">{vs.avgDischargeV}</th>
+            <th className="whitespace-nowrap px-2 py-1">{vs.deltaV}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.cycle} className="border-t border-[var(--divider)]">
+              <td className="whitespace-nowrap px-2 py-1 font-medium">C{r.cycle}</td>
+              <td className="whitespace-nowrap px-2 py-1">{fmtNum(r.sqCharge, 2)}</td>
+              <td className="whitespace-nowrap px-2 py-1">{fmtNum(r.sqDischarge, 2)}</td>
+              <td className="whitespace-nowrap px-2 py-1">{fmtNum(r.efficiency, 2)}</td>
+              <td className="whitespace-nowrap px-2 py-1">{fmtNum(r.avgChargeV, 4)}</td>
+              <td className="whitespace-nowrap px-2 py-1">{fmtNum(r.avgDischargeV, 4)}</td>
+              <td className="whitespace-nowrap px-2 py-1">{fmtNum(r.polarizationMv, 1)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  if (embedded) {
+    return (
+      <div className="space-y-1.5 text-[11px]">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-semibold text-[var(--text-secondary)]">{vs.title(rows.length)}</span>
+          <Button kind="ghost" className="h-6 px-2 text-[11px]" onClick={() => void copyTable()}>
+            <Copy size={11} />
+            {vs.copy}
+          </Button>
+        </div>
+        {tableBody}
+      </div>
+    );
+  }
+
   return (
     <details className="shrink-0 border-t border-[var(--divider)] bg-[var(--bg-sidebar)]/40 text-[11px]">
       <summary className="flex cursor-pointer select-none items-center justify-between gap-2 px-3 py-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
@@ -259,34 +319,7 @@ export function VqSummaryTable({ cycleRows }: { cycleRows: CexCycle[] }) {
           {vs.copy}
         </Button>
       </summary>
-      <div className="max-h-36 overflow-auto border-t border-[var(--divider)]">
-        <table className="w-full text-left text-[11px] tabular-nums">
-          <thead className="sticky top-0 bg-[var(--bg-sidebar)] text-[var(--text-secondary)]">
-            <tr>
-              <th className="whitespace-nowrap px-2.5 py-1">{vs.cycle}</th>
-              <th className="whitespace-nowrap px-2.5 py-1">{vs.sqCharge}</th>
-              <th className="whitespace-nowrap px-2.5 py-1">{vs.sqDischarge}</th>
-              <th className="whitespace-nowrap px-2.5 py-1">{vs.ce}</th>
-              <th className="whitespace-nowrap px-2.5 py-1">{vs.avgChargeV}</th>
-              <th className="whitespace-nowrap px-2.5 py-1">{vs.avgDischargeV}</th>
-              <th className="whitespace-nowrap px-2.5 py-1">{vs.deltaV}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.cycle} className="border-t border-[var(--divider)]">
-                <td className="whitespace-nowrap px-2.5 py-1 font-medium">C{r.cycle}</td>
-                <td className="whitespace-nowrap px-2.5 py-1">{fmtNum(r.sqCharge, 2)}</td>
-                <td className="whitespace-nowrap px-2.5 py-1">{fmtNum(r.sqDischarge, 2)}</td>
-                <td className="whitespace-nowrap px-2.5 py-1">{fmtNum(r.efficiency, 2)}</td>
-                <td className="whitespace-nowrap px-2.5 py-1">{fmtNum(r.avgChargeV, 4)}</td>
-                <td className="whitespace-nowrap px-2.5 py-1">{fmtNum(r.avgDischargeV, 4)}</td>
-                <td className="whitespace-nowrap px-2.5 py-1">{fmtNum(r.polarizationMv, 1)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {tableBody}
     </details>
   );
 }

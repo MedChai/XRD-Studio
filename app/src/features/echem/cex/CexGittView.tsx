@@ -1,15 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Download, HelpCircle, RefreshCw, Save } from "lucide-react";
+import { ChevronLeft, ChevronRight, HelpCircle, RefreshCw, Save, SlidersHorizontal } from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
 import { COMPARE_COLORS } from "../../../services/engine";
 import { exportCexGittTable } from "../../../services/exports";
 import { useUiStore } from "../../../stores";
 import { beginLoadingToast } from "../../../stores/loadingToast";
-import { EcChartModeSelect, EcLineChart, type EcChartMode, type EcSeries } from "../EcLineChart";
+import { useHubStore } from "../../hub/store";
+import {
+  EcLineChart,
+  type EcChartExportActions,
+  type EcChartMode,
+  type EcSeries,
+} from "../EcLineChart";
+import { EcInspectorDrawer } from "../EcInspectorDrawer";
+import type { EcExportCapabilities } from "../EcUnifiedExportMenu";
 import { parseAxisRange } from "../../plot/axisBounds";
-import { keepOpen, refreshSources } from "../tabs";
+import { keepOpen, refreshSources, samePath } from "../tabs";
+import { sampleCategoricalStyle } from "./palettes";
 import { SplitGittChart } from "./SplitGittChart";
 import { gittAxes, gittConfigKey, gittExportSnapshot, gittFigureMetadata, type XAxisKind } from "./gittConsistency";
+import { suggestShortSampleName } from "./vqMetrics";
+import { useEcWorkspaceStore, useViewPlotStyle } from "./workspaceStore";
 import {
   DEFAULT_GITT_PRESETS,
   DEFAULT_GITT_SETTINGS,
@@ -88,10 +99,35 @@ function splitSeriesTitle(
   return cycText;
 }
 
-export function CexGittView({ primary, docs }: { primary: CexDocument; docs: CexDocument[] }) {
+export function CexGittView({
+  primary,
+  docs,
+  active = true,
+  onExportCapabilities,
+  onEditMass,
+  onOpenWorkInfo,
+}: {
+  primary: CexDocument;
+  docs: CexDocument[];
+  active?: boolean;
+  onExportCapabilities?: (caps: EcExportCapabilities) => void;
+  onEditMass?: (doc: CexDocument) => void;
+  onOpenWorkInfo?: (doc: CexDocument) => void;
+}) {
   const notify = useUiStore((s) => s.showToast);
+  const hubSamples = useHubStore((s) => s.samples);
+  const hubEcLinks = useHubStore((s) => s.ecLinks);
+  const storeCheckedIds = useEcWorkspaceStore((s) => s.checkedIds);
+  const aliases = useEcWorkspaceStore((s) => s.aliases);
+  const colorOverrides = useEcWorkspaceStore((s) => s.colorOverrides);
+  const paperViewMode = useEcWorkspaceStore((s) => s.paperViewMode);
+  const [plotStyle] = useViewPlotStyle("gitt");
+  const toggleInspector = useEcWorkspaceStore((s) => s.toggleInspector);
+  const openInspectorForAxis = useEcWorkspaceStore((s) => s.openInspectorForAxis);
+  const setSidebarTab = useEcWorkspaceStore((s) => s.setSidebarTab);
+  const setRenameTargetId = useEcWorkspaceStore((s) => s.setRenameTargetId);
+  const exportActionsRef = useRef<EcChartExportActions | null>(null);
 
-  const [checkedIds, setCheckedIds] = useState<string[]>([primary.id]);
   const [detections, setDetections] = useState<Record<string, GittDetectResult>>({});
   const [detectErrors, setDetectErrors] = useState<Record<string, string>>({});
   const [selectedSegments, setSelectedSegments] = useState<Record<string, string[]>>({});
@@ -129,6 +165,35 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
   const restoredPrimaryRef = useRef<string>("");
 
   const byId = useMemo(() => new Map(docs.map((doc) => [doc.id, doc])), [docs]);
+  const docIndexMap = useMemo(() => new Map(docs.map((doc, idx) => [doc.id, idx])), [docs]);
+  const hubSampleNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const doc of docs) {
+      const link = hubEcLinks.find(
+        (l) =>
+          (doc.sha256 && (l.digest === doc.sha256 || l.currentDigest === doc.sha256))
+          || (l.currentPath && samePath(l.currentPath, doc.path)),
+      );
+      if (link) {
+        const sample = hubSamples.find((s) => s.id === link.sampleId);
+        if (sample?.name) map.set(doc.id, sample.name);
+      }
+    }
+    return map;
+  }, [docs, hubEcLinks, hubSamples]);
+  const displayNameOf = useCallback(
+    (doc: CexDocument) => aliases[doc.id]?.trim() || suggestShortSampleName(doc, hubSampleNameById.get(doc.id)),
+    [aliases, hubSampleNameById],
+  );
+  const colorOfDoc = useCallback(
+    (docId: string, fallbackIdx = 0) => {
+      const override = colorOverrides[docId];
+      if (override) return override;
+      const idx = docIndexMap.get(docId) ?? fallbackIdx;
+      return sampleCategoricalStyle(plotStyle.categoricalPalette, idx).color;
+    },
+    [colorOverrides, docIndexMap, plotStyle.categoricalPalette],
+  );
   const fitting = useRef<string[] | null>(null);
   useEffect(() => () => { fitting.current = null; }, []);
   useEffect(() => {
@@ -137,7 +202,6 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       fitting.current = null;
       setBusy(false);
     }
-    setCheckedIds((prev) => prev.every((id) => open.has(id)) ? prev : prev.filter((id) => open.has(id)));
     setDetections((prev) => keepOpen(prev, open));
     setDetectErrors((prev) => keepOpen(prev, open));
     setSelectedSegments((prev) => keepOpen(prev, open));
@@ -154,10 +218,11 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     if (liveRuns.length !== runs.length) setAppliedKey(liveRuns.length ? "stale" : "");
   }
 
-  const activeDocs = useMemo(
-    () => docs.filter((d) => checkedIds.includes(d.id)),
-    [docs, checkedIds],
-  );
+  const activeDocs = useMemo(() => {
+    const checkedSet = new Set(storeCheckedIds);
+    const checked = docs.filter((d) => checkedSet.has(d.id));
+    return checked.length > 0 ? checked : [primary];
+  }, [docs, storeCheckedIds, primary]);
 
   // Auto-detect GITT structure for checked docs
   useEffect(() => {
@@ -389,26 +454,40 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       set.add(item.segment.cycleSpan?.[0] ?? item.segment.index);
       cyclesByDoc.set(item.doc.id, set);
     }
+    const seenCyclesPerDoc = new Map<string, number>();
     for (const item of allSegments) {
       const key = splitGroupKey(item.doc.id, item.segment);
       if (!map.has(key)) {
         const multiCycleInDoc = (cyclesByDoc.get(item.doc.id)?.size ?? 0) > 1;
+        const cycleOrderInDoc = seenCyclesPerDoc.get(item.doc.id) ?? 0;
+        seenCyclesPerDoc.set(item.doc.id, cycleOrderInDoc + 1);
+        const docBaseIdx = docIndexMap.get(item.doc.id) ?? map.size;
+        const color = cycleOrderInDoc === 0
+          ? colorOfDoc(item.doc.id, docBaseIdx)
+          : sampleCategoricalStyle(plotStyle.categoricalPalette, docBaseIdx + cycleOrderInDoc).color;
         map.set(key, {
-          color: COMPARE_COLORS[map.size % COMPARE_COLORS.length],
-          title: splitSeriesTitle(item.doc.name, item.segment, multiDoc, multiCycleInDoc),
+          color,
+          title: splitSeriesTitle(displayNameOf(item.doc), item.segment, multiDoc, multiCycleInDoc),
         });
       }
     }
     return map;
-  }, [allSegments, multiDoc]);
+  }, [allSegments, multiDoc, docIndexMap, colorOfDoc, plotStyle.categoricalPalette, displayNameOf]);
 
   // Overlay diffusion series
   const { diffusionSeries, pulseLookup } = useMemo(() => {
     const series: EcSeries[] = [];
     const lookup = new Map<string, PulseRef>();
+    const seenPerDoc = new Map<string, number>();
     visibleSegments.forEach((item, idx) => {
-      const color = COMPARE_COLORS[idx % COMPARE_COLORS.length];
-      const baseName = overlaySeriesTitle(item.doc.name, item.segment, multiDoc);
+      const segOrderInDoc = seenPerDoc.get(item.doc.id) ?? 0;
+      seenPerDoc.set(item.doc.id, segOrderInDoc + 1);
+      const docBaseIdx = docIndexMap.get(item.doc.id) ?? idx;
+      const color = segOrderInDoc === 0 || multiDoc
+        ? colorOfDoc(item.doc.id, docBaseIdx)
+        : sampleCategoricalStyle(plotStyle.categoricalPalette, docBaseIdx + segOrderInDoc).color;
+      const docLabel = displayNameOf(item.doc);
+      const baseName = overlaySeriesTitle(docLabel, item.segment, multiDoc);
       const validPts: [number, number | null][] = [];
       const validSteps: (number | null)[] = [];
       const filteredPts: [number, number | null][] = [];
@@ -422,7 +501,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
         const yVal = pulseDiffY(p);
         lookup.set(`${baseName}:${p.step}`, {
           docId: item.doc.id,
-          docName: item.doc.name,
+          docName: docLabel,
           segmentId: item.segment.id,
           segmentLabel: cycleSegmentLabel(item.segment),
           step: p.step,
@@ -456,7 +535,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
           if (st != null) {
             lookup.set(`${filtName}:${st}`, {
               docId: item.doc.id,
-              docName: item.doc.name,
+              docName: docLabel,
               segmentId: item.segment.id,
               segmentLabel: cycleSegmentLabel(item.segment),
               step: st,
@@ -485,7 +564,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       }
     });
     return { diffusionSeries: series, pulseLookup: lookup };
-  }, [axes, visibleSegments, multiDoc, xKind, pulseDiffY, showFiltered, showQocv]);
+  }, [axes, visibleSegments, multiDoc, xKind, pulseDiffY, showFiltered, showQocv, docIndexMap, colorOfDoc, plotStyle.categoricalPalette, displayNameOf]);
 
   // Split diffusion series (Left = Charge, Right = Discharge)
   const { splitDiffCharge, splitDiffDischarge, splitPulseLookup } = useMemo(() => {
@@ -617,9 +696,15 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
             : p.eOcvV;
 
     const overlay: EcSeries[] = [];
+    const seenResPerDoc = new Map<string, number>();
     visibleSegments.forEach((item, idx) => {
-      const color = COMPARE_COLORS[idx % COMPARE_COLORS.length];
-      const baseName = overlaySeriesTitle(item.doc.name, item.segment, multiDoc);
+      const segOrderInDoc = seenResPerDoc.get(item.doc.id) ?? 0;
+      seenResPerDoc.set(item.doc.id, segOrderInDoc + 1);
+      const docBaseIdx = docIndexMap.get(item.doc.id) ?? idx;
+      const color = segOrderInDoc === 0 || multiDoc
+        ? colorOfDoc(item.doc.id, docBaseIdx)
+        : sampleCategoricalStyle(plotStyle.categoricalPalette, docBaseIdx + segOrderInDoc).color;
+      const baseName = overlaySeriesTitle(displayNameOf(item.doc), item.segment, multiDoc);
       const pts: [number, number | null][] = [];
       const steps: (number | null)[] = [];
       for (const p of item.segment.pulses) {
@@ -671,7 +756,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
       splitResistDischarge: discharge,
       resistYLabel: labelMap[resistMetric],
     };
-  }, [axes, visibleSegments, allSegments, splitColorMap, multiDoc, resistXKind, resistMetric]);
+  }, [axes, visibleSegments, allSegments, splitColorMap, multiDoc, resistXKind, resistMetric, docIndexMap, colorOfDoc, plotStyle.categoricalPalette, displayNameOf]);
 
   const activeSegmentPulses = useMemo(() => {
     if (!activePulse) return [];
@@ -742,11 +827,24 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
 
   const allTableRows = useMemo(() => allSegments.flatMap((item) => item.segment.pulses.map((p) => ({
     docId: item.doc.id,
-    docName: item.doc.name,
+    docName: displayNameOf(item.doc),
     segmentId: item.segment.id,
     segmentLabel: cycleSegmentLabel(item.segment),
     pulse: p,
-  }))), [allSegments]);
+  }))), [allSegments, displayNameOf]);
+
+  const handleLegendClickRename = useCallback(
+    (seriesName: string) => {
+      const matched = activeDocs.find((d) => {
+        const lbl = displayNameOf(d);
+        return seriesName === lbl || seriesName.startsWith(`${lbl} · `);
+      });
+      if (!matched) return;
+      setSidebarTab("workset");
+      setRenameTargetId(matched.id);
+    },
+    [activeDocs, displayNameOf, setSidebarTab, setRenameTargetId],
+  );
 
   const exportCsv = useCallback(async () => {
     if (!exportSnapshot || exporting) return;
@@ -843,9 +941,29 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
   const anySaved = runs.some((r) => r.result.saved);
   const anyCanSave = runs.some((r) => r.result.canSave);
 
+  const canExportPlot = Boolean(
+    exportSnapshot
+    && ((tab === "diffusion" && (plotLayout === "split" ? splitDiffCharge.length || splitDiffDischarge.length : diffusionSeries.length))
+      || (tab === "resistance" && (plotLayout === "split" ? splitResistCharge.length || splitResistDischarge.length : resistanceSeries.length))),
+  );
+
+  useEffect(() => {
+    if (!active || !onExportCapabilities) return;
+    onExportCapabilities({
+      canQuickImage: Boolean(canExportPlot),
+      onQuickPng: () => void exportActionsRef.current?.quickPng(),
+      onQuickSvg: () => void exportActionsRef.current?.quickSvg(),
+      canPublication: Boolean(canExportPlot),
+      onPublication: () => exportActionsRef.current?.openPublication(),
+      canExtraTable: Boolean(exportSnapshot) && !exporting,
+      extraTableLabel: "导出 GITT 脉冲汇总 CSV",
+      onExtraTable: () => void exportCsv(),
+    });
+  }, [active, onExportCapabilities, canExportPlot, exportSnapshot, exporting, exportCsv]);
+
   const axisRangeBar = (
     <div
-      className="flex flex-wrap items-center gap-2 border-t border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)]"
+      className="flex flex-wrap items-center gap-2 border-t border-[var(--divider)] bg-[var(--bg-sidebar)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)]"
       role="group"
       aria-label="下轴范围设置"
     >
@@ -855,7 +973,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
         step="any"
         aria-label="下轴最小值"
         placeholder="自动"
-        className="cex-input h-6 w-20 text-[12px] tabular-nums"
+        className="cex-input h-6 w-20 text-[11px] tabular-nums"
         value={currentAxisDraft.min}
         onChange={(e) => setAxisDraft("min", e.target.value)}
       />
@@ -865,7 +983,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
         step="any"
         aria-label="下轴最大值"
         placeholder="自动"
-        className="cex-input h-6 w-20 text-[12px] tabular-nums"
+        className="cex-input h-6 w-20 text-[11px] tabular-nums"
         value={currentAxisDraft.max}
         onChange={(e) => setAxisDraft("max", e.target.value)}
       />
@@ -879,7 +997,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
         </button>
       )}
       {xRangeError && (
-        <span className="text-[11px] text-red-600 dark:text-red-400" role="alert">
+        <span className="text-[11px] text-[var(--danger-text)]" role="alert">
           {xRangeError}
         </span>
       )}
@@ -895,494 +1013,527 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
     </div>
   );
 
-  return (
-    <div className="grid min-h-0 flex-1 grid-rows-[auto_minmax(0,1fr)] min-[1060px]:grid-cols-[300px_minmax(0,1fr)] min-[1060px]:grid-rows-1">
-      {/* Left configuration sidebar */}
-      <aside
-        aria-label="GITT 拟合配置"
-        className="max-h-72 space-y-3 overflow-y-auto border-b border-[var(--divider)] p-3 text-[12px] min-[1060px]:max-h-none min-[1060px]:border-r min-[1060px]:border-b-0"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h2 className="text-[14px] font-semibold">GITT 扩散拟合</h2>
-            {anySaved ? (
-              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400">
-                <Save size={11} /> 已保存至样品库
-              </span>
-            ) : anyCanSave ? (
-              <span className="text-[11px] text-[var(--text-secondary)]">拟合后自动保存</span>
-            ) : (
-              <span className="text-[11px] text-[var(--text-secondary)]">添加到样品后自动持久化</span>
-            )}
-          </div>
-          <Button kind="primary" disabled={!canRun || busy} onClick={() => void runFit(true)}>
-            <RefreshCw size={12} className={busy ? "animate-spin" : ""} />
-            {busy ? "拟合中…" : stale ? "重新拟合" : "拟合"}
-          </Button>
+  const gittAnalysisContent = (
+    <div className="space-y-3 text-[12px]">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <div className="text-[12px] font-semibold text-[var(--text-primary)]">GITT 扩散拟合</div>
+          {anySaved ? (
+            <span className="inline-flex items-center gap-1 text-[11px] text-[var(--success)]">
+              <Save size={11} /> 已保存至样品库
+            </span>
+          ) : anyCanSave ? (
+            <span className="text-[11px] text-[var(--text-secondary)]">拟合后自动保存</span>
+          ) : (
+            <span className="text-[11px] text-[var(--text-secondary)]">添加到样品后自动持久化</span>
+          )}
         </div>
+        <Button kind="primary" className="h-7 px-2.5 text-[11px]" disabled={!canRun || busy} onClick={() => void runFit(true)}>
+          <RefreshCw size={12} className={busy ? "animate-spin" : ""} />
+          {busy ? "拟合中…" : stale ? "重新拟合" : "拟合"}
+        </Button>
+      </div>
 
-        {(stale || busy || invalidGeometry) && (
-          <div className="rounded-[var(--radius-input)] border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
-            {invalidGeometry ? "请填写有效的电极面积或直径。" : busy
-              ? "拟合中，请等待拟合完成后再导出。"
-              : "参数或选圈已变更，请点击「重新拟合」后再导出。"}
-          </div>
-        )}
+      {(stale || busy || invalidGeometry) && (
+        <div className="rounded-[var(--radius-input)] border border-[color-mix(in_srgb,var(--warning)_40%,var(--divider))] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-2.5 py-1.5 text-[11px] text-[var(--warning-text)]">
+          {invalidGeometry ? "请填写有效的电极面积或直径。" : busy
+            ? "拟合中，请等待拟合完成后再导出。"
+            : "参数或选圈已变更，请点击「重新拟合」后再导出。"}
+        </div>
+      )}
 
-        {/* Files & Cycle-grouped GITT Segments */}
-        <section className="space-y-2">
-          <div className="text-[11px] font-semibold text-[var(--text-secondary)]">文件与 GITT 圈次</div>
-          {docs.map((doc) => {
-            const checked = checkedIds.includes(doc.id);
-            const det = detections[doc.id];
-            const detErr = detectErrors[doc.id];
-            const chosen = selectedSegments[doc.id] ?? [];
-            const groups = det?.detected ? groupGittSegments(det.segments) : [];
+      {/* GITT 圈段选择（文件清单改由左侧共享工作集控制） */}
+      <section className="space-y-2">
+        <div className="text-[11px] font-semibold text-[var(--text-secondary)]">当前分析电池与 GITT 圈次</div>
+        {activeDocs.map((doc) => {
+          const det = detections[doc.id];
+          const detErr = detectErrors[doc.id];
+          const chosen = selectedSegments[doc.id] ?? [];
+          const groups = det?.detected ? groupGittSegments(det.segments) : [];
 
-            return (
-              <div key={doc.id} className="rounded-[var(--radius-input)] border border-[var(--divider)] p-2">
-                <label className="flex min-w-0 items-center gap-2 font-medium" title={doc.path}>
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={(e) => {
-                      const next = e.target.checked
-                        ? [...checkedIds, doc.id]
-                        : checkedIds.filter((id) => id !== doc.id);
-                      setCheckedIds(next.length ? next : [doc.id]);
-                    }}
-                  />
-                  <span className="min-w-0 flex-1 truncate">{doc.name}</span>
-                  {det && (
-                    <span className="shrink-0 rounded bg-[var(--selected)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                      {det.detected ? `${groups.length} 圈` : "非 GITT"}
-                    </span>
-                  )}
-                </label>
-
-                {checked && doc.id === primary.id && det?.saved?.staleReason && (
-                  <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300">{det.saved.staleReason}</p>
+          return (
+            <div key={doc.id} className="rounded-[var(--radius-input)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2">
+              <div className="flex min-w-0 items-center gap-2 font-medium" title={doc.path}>
+                <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">{displayNameOf(doc)}</span>
+                {det && (
+                  <span className="shrink-0 rounded bg-[var(--selected)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                    {det.detected ? `${groups.length} 圈` : "非 GITT"}
+                  </span>
                 )}
-                {checked && detErr && (
-                  <p className="mt-1.5 text-[11px] text-red-600 dark:text-red-400">{detErr}</p>
-                )}
+              </div>
 
-                {checked && !det && !detErr && (
-                  <p className="mt-1.5 text-[11px] text-[var(--text-secondary)]">正在识别 GITT 工步结构…</p>
-                )}
+              {doc.id === primary.id && det?.saved?.staleReason && (
+                <p className="mt-1.5 text-[11px] text-[var(--warning-text)]">{det.saved.staleReason}</p>
+              )}
+              {detErr && (
+                <p className="mt-1.5 text-[11px] text-[var(--danger-text)]">{detErr}</p>
+              )}
+              {!det && !detErr && (
+                <p className="mt-1.5 text-[11px] text-[var(--text-secondary)]">正在识别 GITT 工步结构…</p>
+              )}
 
-                {checked && det && !det.detected && (
-                  <div className="mt-1.5 space-y-1 text-[11px] text-[var(--text-secondary)]">
-                    <p>
-                      {det.protocolStyle === "abnormal_pulse"
-                        ? `${det.protocolLabel}${det.firstPulseCycle != null ? ` · 首脉冲 C${det.firstPulseCycle}${det.firstPulseStep != null ? ` 第 ${det.firstPulseStep} 步` : ""}` : ""}`
-                        : `未检测到 GITT 脉冲–静置序列（需要连续至少 ${settings.minPulsesPerSegment} 个定时充放电脉冲与静置交替）。`}
+              {det && !det.detected && (
+                <div className="mt-1.5 space-y-1 text-[11px] text-[var(--text-secondary)]">
+                  <p>
+                    {det.protocolStyle === "abnormal_pulse"
+                      ? `${det.protocolLabel}${det.firstPulseCycle != null ? ` · 首脉冲 C${det.firstPulseCycle}${det.firstPulseStep != null ? ` 第 ${det.firstPulseStep} 步` : ""}` : ""}`
+                      : `未检测到 GITT 脉冲–静置序列（需要连续至少 ${settings.minPulsesPerSegment} 个定时充放电脉冲与静置交替）。`}
+                  </p>
+                  {det.preConditioningCycles > 0 && (
+                    <p className="text-[var(--text-primary)]">
+                      前置常规活化：{det.preConditioningCycleNumbers?.length
+                        ? `C${det.preConditioningCycleNumbers[0]}${det.preConditioningCycleNumbers.length > 1 ? `–C${det.preConditioningCycleNumbers[det.preConditioningCycleNumbers.length - 1]}` : ""}（${det.preConditioningCycles} 圈）`
+                        : `${det.preConditioningCycles} 圈`}
                     </p>
-                    {det.preConditioningCycles > 0 && (
-                      <p className="text-[var(--text-primary)]">
-                        前置常规活化：{det.preConditioningCycleNumbers?.length
-                          ? `C${det.preConditioningCycleNumbers[0]}${det.preConditioningCycleNumbers.length > 1 ? `–C${det.preConditioningCycleNumbers[det.preConditioningCycleNumbers.length - 1]}` : ""}（${det.preConditioningCycles} 圈）`
-                          : `${det.preConditioningCycles} 圈`}
-                      </p>
-                    )}
+                  )}
+                  {(det.pulseWarnings ?? []).length > 0 && (
+                    <p className="rounded bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-2 py-1 text-[var(--warning-text)]">
+                      {(det.pulseWarnings ?? []).join("；")}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {det && det.detected && (
+                <div className="mt-2 space-y-1.5">
+                  <div className="rounded bg-[var(--bg-sidebar)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
+                    <div className="font-medium text-[var(--text-primary)]">{det.protocolLabel}</div>
+                    <div>
+                      脉冲 {Math.round(det.segments[0]?.nominalPulseSec ?? 0)} s / 静置 {Math.round(det.segments[0]?.nominalRestSec ?? 0)} s
+                      {det.firstPulseCycle != null && ` · 首脉冲 C${det.firstPulseCycle}${det.firstPulseStep != null ? ` 步${det.firstPulseStep}` : ""}`}
+                    </div>
                     {(det.pulseWarnings ?? []).length > 0 && (
-                      <p className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+                      <div className="mt-1 text-[var(--warning-text)]">
                         {(det.pulseWarnings ?? []).join("；")}
-                      </p>
+                      </div>
                     )}
                   </div>
-                )}
 
-                {checked && det && det.detected && (
-                  <div className="mt-2 space-y-1.5">
-                    <div className="rounded bg-[var(--bg-sidebar)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
-                      <div className="font-medium text-[var(--text-primary)]">{det.protocolLabel}</div>
-                      <div>
-                        脉冲 {Math.round(det.segments[0]?.nominalPulseSec ?? 0)} s / 静置 {Math.round(det.segments[0]?.nominalRestSec ?? 0)} s
-                        {det.firstPulseCycle != null && ` · 首脉冲 C${det.firstPulseCycle}${det.firstPulseStep != null ? ` 步${det.firstPulseStep}` : ""}`}
-                        {det.preConditioningCycles > 0 && (
-                          det.preConditioningCycleNumbers?.length
-                            ? ` · 已剥离前置活化 C${det.preConditioningCycleNumbers[0]}${det.preConditioningCycleNumbers.length > 1 ? `–C${det.preConditioningCycleNumbers[det.preConditioningCycleNumbers.length - 1]}` : ""}（${det.preConditioningCycles} 圈）`
-                            : ` · 已剥离 ${det.preConditioningCycles} 圈前置活化`
-                        )}
-                      </div>
-                      {(det.pulseWarnings ?? []).length > 0 && (
-                        <div className="mt-1 text-amber-700 dark:text-amber-300">
-                          {(det.pulseWarnings ?? []).join("；")}
-                        </div>
-                      )}
-                    </div>
+                  <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                    <span>质量覆盖 (mg)</span>
+                    <input
+                      type="number"
+                      step="any"
+                      min={0}
+                      className="cex-input h-6 w-24 text-right text-[11px] tabular-nums"
+                      placeholder={doc.massMg != null ? `${Number(doc.massMg.toFixed(4))} (CEX)` : "未设质量"}
+                      value={massOverrides[doc.id] ?? ""}
+                      onChange={(e) => setMassOverrides((prev) => ({ ...prev, [doc.id]: e.target.value }))}
+                    />
+                  </label>
 
-                    <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
-                      <span>质量覆盖 (mg)</span>
-                      <input
-                        type="number"
-                        step="any"
-                        min={0}
-                        className="cex-input h-6 w-24 text-right text-[11px] tabular-nums"
-                        placeholder={doc.massMg != null ? `${Number(doc.massMg.toFixed(4))} (CEX)` : "未设质量"}
-                        value={massOverrides[doc.id] ?? ""}
-                        onChange={(e) => setMassOverrides((prev) => ({ ...prev, [doc.id]: e.target.value }))}
-                      />
-                    </label>
-
-                    <div className="flex flex-wrap gap-1 pt-0.5 text-[10px]">
-                      <button
-                        type="button"
-                        className="rounded border border-[var(--divider)] px-1.5 py-0.5 hover:bg-[var(--hover)]"
-                        onClick={() => setSelectedSegments((prev) => ({
-                          ...prev,
-                          [doc.id]: firstCompleteCycleSelection(det.segments),
-                        }))}
-                      >
-                        首个完整圈
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded border border-[var(--divider)] px-1.5 py-0.5 hover:bg-[var(--hover)]"
-                        onClick={() => setSelectedSegments((prev) => ({
-                          ...prev,
-                          [doc.id]: det.segments.map((s) => s.id),
-                        }))}
-                      >
-                        全选
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded border border-[var(--divider)] px-1.5 py-0.5 hover:bg-[var(--hover)]"
-                        onClick={() => setSelectedSegments((prev) => ({
-                          ...prev,
-                          [doc.id]: det.segments.filter((s) => s.direction === "charge").map((s) => s.id),
-                        }))}
-                      >
-                        仅充电
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded border border-[var(--divider)] px-1.5 py-0.5 hover:bg-[var(--hover)]"
-                        onClick={() => setSelectedSegments((prev) => ({
-                          ...prev,
-                          [doc.id]: det.segments.filter((s) => s.direction === "discharge").map((s) => s.id),
-                        }))}
-                      >
-                        仅放电
-                      </button>
-                    </div>
-
-                    {/* Cycle-grouped list so user always sees which Charge + Discharge belong to the same cycle */}
-                    <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
-                      {groups.map((grp) => {
-                        const grpIds = grp.segments.map((s) => s.id);
-                        const allOn = grpIds.every((id) => chosen.includes(id));
-                        const someOn = grpIds.some((id) => chosen.includes(id));
-                        return (
-                          <div
-                            key={grp.key}
-                            className={`rounded border px-1.5 py-1 text-[11px] ${
-                              someOn ? "border-[var(--accent)]/40 bg-[var(--selected)]/40" : "border-[var(--divider)]/70"
-                            }`}
-                          >
-                            <label className="flex items-center gap-1.5 font-medium">
-                              <input
-                                type="checkbox"
-                                checked={allOn}
-                                ref={(el) => {
-                                  if (el) el.indeterminate = someOn && !allOn;
-                                }}
-                                onChange={(e) => {
-                                  const next = e.target.checked
-                                    ? [...new Set([...chosen, ...grpIds])]
-                                    : chosen.filter((id) => !grpIds.includes(id));
-                                  setSelectedSegments((prev) => ({ ...prev, [doc.id]: next }));
-                                }}
-                              />
-                              <span className="text-[var(--text-primary)]">{grp.label}</span>
-                              <span
-                                className={`ml-auto rounded px-1 py-0.5 text-[10px] ${
-                                  grp.pairedComplete
-                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                    : "bg-[var(--bg-sidebar)] text-[var(--text-secondary)]"
-                                }`}
-                              >
-                                {grp.note}
-                              </span>
-                            </label>
-                            <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 pl-4 text-[10px]">
-                              {grp.segments.map((seg) => {
-                                const on = chosen.includes(seg.id);
-                                return (
-                                  <label
-                                    key={seg.id}
-                                    className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                                    title={seg.warnings.join("；") || `工步 ${seg.stepSpan[0]}–${seg.stepSpan[1]}`}
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      checked={on}
-                                      onChange={(e) => {
-                                        const next = e.target.checked
-                                          ? [...chosen, seg.id]
-                                          : chosen.filter((id) => id !== seg.id);
-                                        setSelectedSegments((prev) => ({ ...prev, [doc.id]: next }));
-                                      }}
-                                    />
-                                    <span className={seg.direction === "charge" ? "font-medium text-blue-600 dark:text-blue-400" : "font-medium text-teal-600 dark:text-teal-400"}>
-                                      {seg.direction === "charge" ? "充电" : "放电"}
-                                    </span>
-                                    <span className="tabular-nums">{seg.pairedCount}/{seg.pulseCount}</span>
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                  <div className="flex flex-wrap gap-1 pt-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      className="rounded border border-[var(--divider)] px-1.5 py-0.5 hover:bg-[var(--hover)]"
+                      onClick={() => setSelectedSegments((prev) => ({
+                        ...prev,
+                        [doc.id]: firstCompleteCycleSelection(det.segments),
+                      }))}
+                    >
+                      首个完整圈
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded border border-[var(--divider)] px-1.5 py-0.5 hover:bg-[var(--hover)]"
+                      onClick={() => setSelectedSegments((prev) => ({
+                        ...prev,
+                        [doc.id]: det.segments.map((s) => s.id),
+                      }))}
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded border border-[var(--divider)] px-1.5 py-0.5 hover:bg-[var(--hover)]"
+                      onClick={() => setSelectedSegments((prev) => ({
+                        ...prev,
+                        [doc.id]: det.segments.filter((s) => s.direction === "charge").map((s) => s.id),
+                      }))}
+                    >
+                      仅充电
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded border border-[var(--divider)] px-1.5 py-0.5 hover:bg-[var(--hover)]"
+                      onClick={() => setSelectedSegments((prev) => ({
+                        ...prev,
+                        [doc.id]: det.segments.filter((s) => s.direction === "discharge").map((s) => s.id),
+                      }))}
+                    >
+                      仅放电
+                    </button>
                   </div>
-                )}
-              </div>
-            );
-          })}
-        </section>
 
-        {/* Geometry & Material Parameters */}
-        <section className="space-y-2 border-t border-[var(--divider)] pt-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-[var(--text-secondary)]">几何模型与材料参数</span>
-            <span title={GEOMETRY_HINTS[settings.geometryMode]} className="cursor-help text-[var(--text-secondary)]">
-              <HelpCircle size={13} />
-            </span>
-          </div>
-          <Segmented
-            value={settings.geometryMode}
-            onChange={(mode) => setSettings((s) => ({ ...s, geometryMode: mode }))}
-            options={[
-              { value: "area", label: "电极面积" },
-              { value: "sphere", label: "颗粒半径" },
-              { value: "length", label: "扩散长度" },
-            ]}
-          />
-          <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
-            {GEOMETRY_HINTS[settings.geometryMode]}
-          </p>
-
-          {settings.geometryMode === "area" && (
-            <div className="space-y-1.5">
-              <label className="flex items-center justify-between gap-2">
-                <span className="text-[var(--text-secondary)]">材料预设</span>
-                <select
-                  aria-label="材料预设"
-                  className="cex-input h-7 w-36 text-[11px]"
-                  value={settings.materialPreset}
-                  onChange={(e) => {
-                    const key = e.target.value;
-                    const preset = presets[key];
-                    if (preset) {
-                      setSettings((s) => ({
-                        ...s,
-                        materialPreset: key,
-                        molarMass: preset.molarMass,
-                        molarVolume: preset.molarVolume,
-                      }));
-                    } else {
-                      setSettings((s) => ({ ...s, materialPreset: "custom" }));
-                    }
-                  }}
-                >
-                  {Object.entries(presets).map(([key, item]) => (
-                    <option key={key} value={key}>{item.label}</option>
-                  ))}
-                  <option value="custom">自定义</option>
-                </select>
-              </label>
-
-              <div className="grid grid-cols-2 gap-2">
-                <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
-                  <span>摩尔质量 M_B (g/mol)</span>
-                  <input
-                    type="number"
-                    step="0.01"
-                    className="cex-input h-7 tabular-nums"
-                    value={settings.molarMass}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v) && v > 0) {
-                        setSettings((s) => ({ ...s, materialPreset: "custom", molarMass: v }));
-                      }
-                    }}
-                  />
-                </label>
-                <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
-                  <span>摩尔体积 V_M (cm³/mol)</span>
-                  <input
-                    type="number"
-                    step="0.01"
-                    className="cex-input h-7 tabular-nums"
-                    value={settings.molarVolume}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v) && v > 0) {
-                        setSettings((s) => ({ ...s, materialPreset: "custom", molarVolume: v }));
-                      }
-                    }}
-                  />
-                </label>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
-                  <span>极片直径 (mm)</span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    min={0.5}
-                    className="cex-input h-7 tabular-nums"
-                    value={diameterDraft}
-                    onChange={(e) => {
-                      setDiameterDraft(e.target.value);
-                      const d = Number(e.target.value);
-                      if (Number.isFinite(d) && d > 0) {
-                        const a = areaFromDiameterMm(d);
-                        setAreaDraft(a.toFixed(4));
-                        setSettings((s) => ({ ...s, diameterMm: d, areaCm2: a }));
-                      }
-                    }}
-                  />
-                </label>
-                <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
-                  <span>电极面积 S (cm²)</span>
-                  <input
-                    type="number"
-                    step="0.001"
-                    min={0.0001}
-                    className="cex-input h-7 tabular-nums"
-                    value={areaDraft}
-                    onChange={(e) => {
-                      setAreaDraft(e.target.value);
-                      const a = Number(e.target.value);
-                      if (Number.isFinite(a) && a > 0) {
-                        setDiameterDraft("");
-                        setSettings((s) => ({ ...s, diameterMm: null, areaCm2: a }));
-                      }
-                    }}
-                  />
-                </label>
-              </div>
+                  <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                    {groups.map((grp) => {
+                      const grpIds = grp.segments.map((s) => s.id);
+                      const allOn = grpIds.every((id) => chosen.includes(id));
+                      const someOn = grpIds.some((id) => chosen.includes(id));
+                      return (
+                        <div
+                          key={grp.key}
+                          className={`rounded border px-1.5 py-1 text-[11px] ${
+                            someOn ? "border-[var(--accent)]/40 bg-[var(--selected)]/40" : "border-[var(--divider)]/70"
+                          }`}
+                        >
+                          <label className="flex items-center gap-1.5 font-medium">
+                            <input
+                              type="checkbox"
+                              checked={allOn}
+                              ref={(el) => {
+                                if (el) el.indeterminate = someOn && !allOn;
+                              }}
+                              onChange={(e) => {
+                                const next = e.target.checked
+                                  ? [...new Set([...chosen, ...grpIds])]
+                                  : chosen.filter((id) => !grpIds.includes(id));
+                                setSelectedSegments((prev) => ({ ...prev, [doc.id]: next }));
+                              }}
+                            />
+                            <span className="text-[var(--text-primary)]">{grp.label}</span>
+                            <span className="ml-auto rounded bg-[var(--bg-sidebar)] px-1 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                              {grp.note}
+                            </span>
+                          </label>
+                          <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 pl-4 text-[11px]">
+                            {grp.segments.map((seg) => {
+                              const on = chosen.includes(seg.id);
+                              return (
+                                <label
+                                  key={seg.id}
+                                  className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                  title={seg.warnings.join("；") || `工步 ${seg.stepSpan[0]}–${seg.stepSpan[1]}`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={on}
+                                    onChange={(e) => {
+                                      const next = e.target.checked
+                                        ? [...chosen, seg.id]
+                                        : chosen.filter((id) => id !== seg.id);
+                                      setSelectedSegments((prev) => ({ ...prev, [doc.id]: next }));
+                                    }}
+                                  />
+                                  <span className="font-medium text-[var(--text-primary)]">
+                                    {seg.direction === "charge" ? "充电" : "放电"}
+                                  </span>
+                                  <span className="tabular-nums">{seg.pairedCount}/{seg.pulseCount}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
-          )}
+          );
+        })}
+      </section>
 
-          {settings.geometryMode === "sphere" && (
-            <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
-              <span>颗粒平均半径 R_s (μm)</span>
-              <input
-                type="number"
-                step="0.1"
-                min={0.01}
-                className="cex-input h-7 w-24 text-right tabular-nums"
-                value={settings.particleRadiusUm}
+      {/* Geometry & Material Parameters */}
+      <section className="space-y-2 border-t border-[var(--divider)] pt-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold text-[var(--text-secondary)]">几何模型与材料参数</span>
+          <span title={GEOMETRY_HINTS[settings.geometryMode]} className="cursor-help text-[var(--text-secondary)]">
+            <HelpCircle size={13} />
+          </span>
+        </div>
+        <Segmented
+          value={settings.geometryMode}
+          onChange={(mode) => setSettings((s) => ({ ...s, geometryMode: mode }))}
+          options={[
+            { value: "area", label: "电极面积" },
+            { value: "sphere", label: "颗粒半径" },
+            { value: "length", label: "扩散长度" },
+          ]}
+        />
+        <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
+          {GEOMETRY_HINTS[settings.geometryMode]}
+        </p>
+
+        {settings.geometryMode === "area" && (
+          <div className="space-y-1.5">
+            <label className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[var(--text-secondary)]">材料预设</span>
+              <select
+                aria-label="材料预设"
+                className="cex-input h-7 w-36 text-[11px]"
+                value={settings.materialPreset}
                 onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v) && v > 0) setSettings((s) => ({ ...s, particleRadiusUm: v }));
+                  const key = e.target.value;
+                  const preset = presets[key];
+                  if (preset) {
+                    setSettings((s) => ({
+                      ...s,
+                      materialPreset: key,
+                      molarMass: preset.molarMass,
+                      molarVolume: preset.molarVolume,
+                    }));
+                  } else {
+                    setSettings((s) => ({ ...s, materialPreset: "custom" }));
+                  }
                 }}
-              />
+              >
+                {Object.entries(presets).map(([key, item]) => (
+                  <option key={key} value={key}>{item.label}</option>
+                ))}
+                <option value="custom">自定义</option>
+              </select>
             </label>
-          )}
 
-          {settings.geometryMode === "length" && (
-            <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
-              <span>特征扩散长度 L (μm)</span>
-              <input
-                type="number"
-                step="0.1"
-                min={0.01}
-                className="cex-input h-7 w-24 text-right tabular-nums"
-                value={settings.diffusionLengthUm}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v) && v > 0) setSettings((s) => ({ ...s, diffusionLengthUm: v }));
-                }}
-              />
-            </label>
-          )}
-
-          <div className="flex items-center justify-between rounded bg-[var(--bg-sidebar)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
-            <span>有效扩散长度 L_char</span>
-            <span className="font-medium tabular-nums text-[var(--text-primary)]">
-              {previewLCharUm != null ? `${previewLCharUm.toFixed(3)} μm` : "需设置质量"}
-            </span>
-          </div>
-        </section>
-
-        {/* Fitting Method & Quality Filter */}
-        <section className="space-y-2 border-t border-[var(--divider)] pt-2.5">
-          <div className="text-[11px] font-semibold text-[var(--text-secondary)]">ΔEt 提取与质量门限</div>
-          <Segmented
-            value={settings.method}
-            onChange={(m: GittMethod) => setSettings((s) => ({ ...s, method: m }))}
-            options={[
-              { value: "sqrt_fit", label: "E–√t 线性拟合" },
-              { value: "two_point", label: "两点差值法" },
-            ]}
-          />
-
-          {settings.method === "sqrt_fit" ? (
             <div className="grid grid-cols-2 gap-2">
               <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
-                <span>跳过初期 (s)</span>
-                <input
-                  type="number"
-                  step="1"
-                  min={0}
-                  max={300}
-                  className="cex-input h-7 tabular-nums"
-                  value={settings.fitSkipSec}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v) && v >= 0) setSettings((s) => ({ ...s, fitSkipSec: v }));
-                  }}
-                />
-              </label>
-              <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
-                <span>最小 R² 门限</span>
+                <span>摩尔质量 M_B (g/mol)</span>
                 <input
                   type="number"
                   step="0.01"
-                  min={0}
-                  max={0.999}
                   className="cex-input h-7 tabular-nums"
-                  value={settings.minR2}
+                  value={settings.molarMass}
                   onChange={(e) => {
                     const v = Number(e.target.value);
-                    if (Number.isFinite(v) && v >= 0 && v < 1) setSettings((s) => ({ ...s, minR2: v }));
+                    if (Number.isFinite(v) && v > 0) {
+                      setSettings((s) => ({ ...s, materialPreset: "custom", molarMass: v }));
+                    }
+                  }}
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
+                <span>摩尔体积 V_M (cm³/mol)</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  className="cex-input h-7 tabular-nums"
+                  value={settings.molarVolume}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v) && v > 0) {
+                      setSettings((s) => ({ ...s, materialPreset: "custom", molarVolume: v }));
+                    }
                   }}
                 />
               </label>
             </div>
-          ) : (
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
+                <span>极片直径 (mm)</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0.5}
+                  className="cex-input h-7 tabular-nums"
+                  value={diameterDraft}
+                  onChange={(e) => {
+                    setDiameterDraft(e.target.value);
+                    const d = Number(e.target.value);
+                    if (Number.isFinite(d) && d > 0) {
+                      const a = areaFromDiameterMm(d);
+                      setAreaDraft(a.toFixed(4));
+                      setSettings((s) => ({ ...s, diameterMm: d, areaCm2: a }));
+                    }
+                  }}
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
+                <span>电极面积 S (cm²)</span>
+                <input
+                  type="number"
+                  step="0.001"
+                  min={0.0001}
+                  className="cex-input h-7 tabular-nums"
+                  value={areaDraft}
+                  onChange={(e) => {
+                    setAreaDraft(e.target.value);
+                    const a = Number(e.target.value);
+                    if (Number.isFinite(a) && a > 0) {
+                      setDiameterDraft("");
+                      setSettings((s) => ({ ...s, diameterMm: null, areaCm2: a }));
+                    }
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+        )}
+
+        {settings.geometryMode === "sphere" && (
+          <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+            <span>颗粒平均半径 R_s (μm)</span>
+            <input
+              type="number"
+              step="0.1"
+              min={0.01}
+              className="cex-input h-7 w-24 text-right tabular-nums"
+              value={settings.particleRadiusUm}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v) && v > 0) setSettings((s) => ({ ...s, particleRadiusUm: v }));
+              }}
+            />
+          </label>
+        )}
+
+        {settings.geometryMode === "length" && (
+          <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+            <span>特征扩散长度 L (μm)</span>
+            <input
+              type="number"
+              step="0.1"
+              min={0.01}
+              className="cex-input h-7 w-24 text-right tabular-nums"
+              value={settings.diffusionLengthUm}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v) && v > 0) setSettings((s) => ({ ...s, diffusionLengthUm: v }));
+              }}
+            />
+          </label>
+        )}
+
+        <div className="flex items-center justify-between rounded bg-[var(--bg-panel)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
+          <span>有效扩散长度 L_char</span>
+          <span className="font-medium tabular-nums text-[var(--text-primary)]">
+            {previewLCharUm != null ? `${previewLCharUm.toFixed(3)} μm` : "需设置质量"}
+          </span>
+        </div>
+      </section>
+
+      {/* Fitting Method & Display Options */}
+      <section className="space-y-2 border-t border-[var(--divider)] pt-2.5">
+        <div className="text-[11px] font-semibold text-[var(--text-secondary)]">ΔEt 提取与质量门限</div>
+        <Segmented
+          value={settings.method}
+          onChange={(m: GittMethod) => setSettings((s) => ({ ...s, method: m }))}
+          options={[
+            { value: "sqrt_fit", label: "E–√t 线性拟合" },
+            { value: "two_point", label: "两点差值法" },
+          ]}
+        />
+
+        {settings.method === "sqrt_fit" ? (
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
+              <span>跳过初期 (s)</span>
+              <input
+                type="number"
+                step="1"
+                min={0}
+                max={300}
+                className="cex-input h-7 tabular-nums"
+                value={settings.fitSkipSec}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v >= 0) setSettings((s) => ({ ...s, fitSkipSec: v }));
+                }}
+              />
+            </label>
+            <label className="flex flex-col gap-0.5 text-[11px] text-[var(--text-secondary)]">
+              <span>最小 R² 门限</span>
+              <input
+                type="number"
+                step="0.01"
+                min={0}
+                max={0.999}
+                className="cex-input h-7 tabular-nums"
+                value={settings.minR2}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v >= 0 && v < 1) setSettings((s) => ({ ...s, minR2: v }));
+                }}
+              />
+            </label>
+          </div>
+        ) : (
+          <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={settings.twoPointSkipFirst}
+              onChange={(e) => setSettings((s) => ({ ...s, twoPointSkipFirst: e.target.checked }))}
+            />
+            <span>跳过脉冲首点 t₀</span>
+          </label>
+        )}
+
+        <div className="space-y-1.5 border-t border-[var(--divider)] pt-2">
+          <div className="text-[11px] font-semibold text-[var(--text-secondary)]">视图细项</div>
+          <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+            <span>线型</span>
+            <select
+              aria-label="绘图样式"
+              className="cex-input h-6 text-[11px]"
+              value={chartMode}
+              onChange={(e) => setChartMode(e.target.value as EcChartMode)}
+            >
+              <option value="lineAndPoints">点线</option>
+              <option value="line">折线</option>
+              <option value="scatter">散点</option>
+            </select>
+          </label>
+          {plotLayout === "overlay" && (
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+              <span>方向筛选</span>
+              <select
+                aria-label="方向筛选"
+                className="cex-input h-6 text-[11px]"
+                value={dirFilter}
+                onChange={(e) => setDirFilter(e.target.value as GittDirection | "both")}
+              >
+                <option value="both">充放电</option>
+                <option value="charge">仅充电</option>
+                <option value="discharge">仅放电</option>
+              </select>
+            </label>
+          )}
+          {plotLayout === "split" && (tab === "diffusion" ? xKind === "voltage" : resistXKind === "voltage") && (
             <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
               <input
                 type="checkbox"
-                checked={settings.twoPointSkipFirst}
-                onChange={(e) => setSettings((s) => ({ ...s, twoPointSkipFirst: e.target.checked }))}
+                checked={inverseDischargeX}
+                onChange={(e) => setInverseDischargeX(e.target.checked)}
               />
-              <span>跳过脉冲首点 t₀（从第 2 个采样点计算 ΔEt）</span>
+              <span>放电电压倒序显示</span>
             </label>
           )}
-        </section>
-      </aside>
+          {tab === "diffusion" && (
+            <>
+              {plotLayout === "overlay" && (
+                <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+                  <input type="checkbox" checked={showQocv} onChange={(e) => setShowQocv(e.target.checked)} />
+                  <span>叠加平衡电位 QOCV</span>
+                </label>
+              )}
+              <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+                <input type="checkbox" checked={showFiltered} onChange={(e) => setShowFiltered(e.target.checked)} />
+                <span>显示 R² 已过滤点</span>
+              </label>
+            </>
+          )}
+        </div>
+      </section>
+    </div>
+  );
 
-      {/* Right main workspace */}
-      <main className="flex min-h-0 min-w-0 flex-col">
-        {/* Top toolbar */}
-        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--divider)] px-3 py-2 text-[12px]">
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Right main workspace (zero secondary left sidebar!) */}
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {/* L2 single-row toolbar (38px, 0 wrap) */}
+        <div
+          data-ec-l2-strip="gitt"
+          className="flex h-[38px] shrink-0 items-center gap-2 overflow-x-auto border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/55 px-3 text-[12px]"
+        >
           <Segmented
             value={tab}
             onChange={setTab}
             options={[
               { value: "diffusion", label: "扩散系数 D" },
-              { value: "resistance", label: "极化与内阻" },
+              { value: "resistance", label: "极化内阻" },
               { value: "pulse", label: "单脉冲诊断" },
-              { value: "table", label: "数据明细" },
+              { value: "table", label: "明细" },
             ]}
           />
 
@@ -1392,103 +1543,79 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                 value={plotLayout}
                 onChange={setPlotLayout}
                 options={[
-                  { value: "split", label: "左右分栏" },
-                  { value: "overlay", label: "叠在一起" },
+                  { value: "split", label: "分栏" },
+                  { value: "overlay", label: "叠图" },
                 ]}
               />
 
               <select
                 aria-label="横轴类型"
-                className="cex-input h-7 text-[12px]"
+                className="cex-input h-7 shrink-0 text-[11px]"
                 value={xKind}
                 onChange={(e) => setXKind(e.target.value as XAxisKind)}
               >
-                <option value="voltage">横轴：平衡电位 (V)</option>
-                <option value="capacity">横轴：{axes.label("capacity")}</option>
-                <option value="soc">横轴：SOC (%)</option>
+                <option value="voltage">横轴: E (V)</option>
+                <option value="capacity">横轴: {axes.label("capacity")}</option>
+                <option value="soc">横轴: SOC</option>
               </select>
 
-              {plotLayout === "overlay" && (
+              {tab === "diffusion" ? (
                 <select
-                  aria-label="方向筛选"
-                  className="cex-input h-7 text-[12px]"
-                  value={dirFilter}
-                  onChange={(e) => setDirFilter(e.target.value as GittDirection | "both")}
+                  aria-label="扩散系数纵轴"
+                  className="cex-input h-7 shrink-0 text-[11px]"
+                  value={diffYScale}
+                  onChange={(e) => setDiffYScale(e.target.value as DiffYScale)}
                 >
-                  <option value="both">充放电</option>
-                  <option value="charge">仅充电</option>
-                  <option value="discharge">仅放电</option>
+                  <option value="log10">log₁₀(D)</option>
+                  <option value="log">对数 D</option>
+                  <option value="linear">线性 D (×10ⁿ)</option>
                 </select>
-              )}
-
-              {plotLayout === "split" && (tab === "diffusion" ? xKind === "voltage" : resistXKind === "voltage") && (
-                <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-                  <input
-                    type="checkbox"
-                    checked={inverseDischargeX}
-                    onChange={(e) => setInverseDischargeX(e.target.checked)}
-                  />
-                  放电电压倒序
-                </label>
-              )}
-
-              {tab === "diffusion" && (
-                <>
-                  <select
-                    aria-label="扩散系数纵轴"
-                    className="cex-input h-7 text-[12px]"
-                    value={diffYScale}
-                    onChange={(e) => setDiffYScale(e.target.value as DiffYScale)}
-                  >
-                    <option value="log">对数坐标 D (cm²/s)</option>
-                    <option value="linear">线性坐标 D (×10ⁿ)</option>
-                    <option value="log10">线性坐标 log₁₀(D)</option>
-                  </select>
-                  {plotLayout === "overlay" && (
-                    <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-                      <input type="checkbox" checked={showQocv} onChange={(e) => setShowQocv(e.target.checked)} />
-                      叠加 QOCV
-                    </label>
-                  )}
-                  <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-                    <input type="checkbox" checked={showFiltered} onChange={(e) => setShowFiltered(e.target.checked)} />
-                    显示过滤点
-                  </label>
-                </>
-              )}
-
-              {tab === "resistance" && (
+              ) : (
                 <select
                   aria-label="极化指标"
-                  className="cex-input h-7 text-[12px]"
+                  className="cex-input h-7 shrink-0 text-[11px]"
                   value={resistMetric}
                   onChange={(e) => setResistMetric(e.target.value as ResistMetric)}
                 >
-                  <option value="rir">瞬时内阻 R_IR (Ω)</option>
-                  <option value="overpotential">总过电位 η (mV)</option>
-                  <option value="drift">静置末段弛豫漂移 (mV/h)</option>
-                  <option value="qocv">准平衡开路电位 QOCV (V)</option>
+                  <option value="rir">瞬时内阻 R_IR</option>
+                  <option value="overpotential">总过电位 η</option>
+                  <option value="drift">弛豫漂移</option>
+                  <option value="qocv">平衡电位 QOCV</option>
                 </select>
               )}
-
-              <EcChartModeSelect value={chartMode} onChange={setChartMode} />
             </>
           )}
 
-          <div className="ml-auto flex items-center gap-1.5">
-            <Button kind="ghost" disabled={!exportSnapshot || exporting} onClick={() => void exportCsv()}>
-              <Download size={13} /> 导出 CSV
-            </Button>
-          </div>
+          <span className="flex-1" />
+
+          <button
+            type="button"
+            onClick={() => toggleInspector("analysis")}
+            className="hidden h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] lg:inline-flex"
+            title="打开右侧分析抽屉调整材料预设、极片面积与脉冲段"
+          >
+            <SlidersHorizontal size={11} />
+            <span>模型参数</span>
+          </button>
+
+          <Button
+            kind={stale ? "primary" : "secondary"}
+            className="h-7 shrink-0 px-2.5 text-[11px]"
+            disabled={!canRun || busy}
+            onClick={() => void runFit(true)}
+          >
+            <RefreshCw size={12} className={busy ? "animate-spin" : ""} />
+            {busy ? "拟合中…" : stale ? "重新拟合" : "拟合"}
+          </Button>
         </div>
 
         {/* Summary KPI Strip */}
         {primaryRun && visibleSegments.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/50 px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/40 px-3 py-1 text-[11px] text-[var(--text-secondary)]">
             {visibleSegments.slice(0, 4).map((item) => (
               <div key={`${item.doc.id}:${item.segment.id}`} className="flex items-center gap-1.5">
                 <span className="font-medium text-[var(--text-primary)]">
-                  {overlaySeriesTitle(item.doc.name, item.segment, multiDoc)}
+                  {overlaySeriesTitle(displayNameOf(item.doc), item.segment, multiDoc)}
                 </span>
                 <span className="tabular-nums">
                   中位 D = <strong className="text-[var(--text-primary)]">{formatSci(item.segment.summary.medianD)}</strong> cm²/s
@@ -1515,7 +1642,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                 {busy
                   ? "正在计算 GITT 扩散系数…"
                   : canRun
-                    ? "请选择左侧 GITT 圈次与参数后点击「拟合」"
+                    ? "请点击右上角「拟合」或在右侧调参抽屉选择 GITT 圈次"
                     : "当前选中的文件未检测到 GITT 脉冲–静置序列"}
               </span>
             </div>
@@ -1534,13 +1661,16 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                       formatY={diffYScale === "log" ? formatLogTick : undefined}
                       inverseDischargeX={xKind === "voltage" && inverseDischargeX}
                       xRange={xRange}
+                      paperPreview={paperViewMode}
+                      hideFloatingExport
+                      exportActionsRef={exportActionsRef}
                       onRecord={handleSplitPointClick}
                       exportName={exportSnapshot ? `${primary.name}-GITT-D-split` : undefined}
                       figureMetadata={figureMetadata}
                     />
                   ) : (
                     <div className="flex h-full items-center justify-center text-[13px] text-[var(--text-secondary)]">
-                      当前筛选条件下没有有效拟合点，可尝试调低最小 R² 或勾选「显示过滤点」排查单脉冲波形。
+                      当前筛选条件下没有有效拟合点，可在右侧抽屉调低最小 R² 或勾选「显示 R² 已过滤点」。
                     </div>
                   )
                 ) : diffusionSeries.length ? (
@@ -1554,29 +1684,25 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                     formatY1={diffYScale === "log" ? formatLogTick : undefined}
                     y2Name={showQocv ? "平衡电位 (V)" : undefined}
                     xRange={xRange}
+                    zeroLine={false}
+                    symmetricY={false}
+                    plotStyle={plotStyle}
+                    paperPreview={paperViewMode}
+                    onAxisTitleClick={openInspectorForAxis}
+                    onLegendClickRename={handleLegendClickRename}
+                    hideFloatingExport
+                    exportActionsRef={exportActionsRef}
                     onRecord={handleOverlayPointClick}
                     exportName={exportSnapshot ? `${primary.name}-GITT-D` : undefined}
                     figureMetadata={figureMetadata}
                   />
                 ) : (
                   <div className="flex h-full items-center justify-center text-[13px] text-[var(--text-secondary)]">
-                    当前筛选条件下没有有效拟合点，可尝试调低最小 R² 或勾选「显示过滤点」排查单脉冲波形。
+                    当前筛选条件下没有有效拟合点，可在右侧抽屉调低最小 R² 或勾选「显示 R² 已过滤点」。
                   </div>
                 )}
               </div>
               {axisRangeBar}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider)] px-2 pt-1.5 text-[11px] text-[var(--text-secondary)]">
-                <span>
-                  {plotLayout === "split"
-                    ? "左右分栏展示充电（左）与放电（右），点击右上角下载按钮可一次性导出整幅左右双联出版级 PNG/SVG；也可切换「叠在一起」。"
-                    : "点击图中任意数据点可查看该脉冲的 E–t 波形与 E–√t 线性拟合诊断；点击右上角下载按钮可导出与蓝电同款的出版级 PNG/SVG。"}
-                </span>
-                {activePulse && (
-                  <Button kind="ghost" className="h-6 px-2 text-[11px]" onClick={() => setTab("pulse")}>
-                    查看工步 {activePulse.step} 诊断
-                  </Button>
-                )}
-              </div>
             </div>
           ) : tab === "resistance" ? (
             <div className="flex h-full flex-col">
@@ -1591,6 +1717,9 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                       yName={resistYLabel}
                       inverseDischargeX={resistXKind === "voltage" && inverseDischargeX}
                       xRange={xRange}
+                      paperPreview={paperViewMode}
+                      hideFloatingExport
+                      exportActionsRef={exportActionsRef}
                       onRecord={handleSplitPointClick}
                       exportName={exportSnapshot ? `${primary.name}-GITT-${resistMetric}-split` : undefined}
                       figureMetadata={figureMetadata}
@@ -1608,6 +1737,14 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                     xName={resistXLabel}
                     y1Name={resistYLabel}
                     xRange={xRange}
+                    zeroLine={false}
+                    symmetricY={false}
+                    plotStyle={plotStyle}
+                    paperPreview={paperViewMode}
+                    onAxisTitleClick={openInspectorForAxis}
+                    onLegendClickRename={handleLegendClickRename}
+                    hideFloatingExport
+                    exportActionsRef={exportActionsRef}
                     onRecord={handleOverlayPointClick}
                     exportName={exportSnapshot ? `${primary.name}-GITT-${resistMetric}` : undefined}
                     figureMetadata={figureMetadata}
@@ -1686,7 +1823,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
               </div>
 
               {pulseDetail?.metrics.issueTexts.length ? (
-                <div className="rounded-[var(--radius-input)] border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-700 dark:text-amber-300">
+                <div className="rounded-[var(--radius-input)] border border-[color-mix(in_srgb,var(--warning)_40%,var(--divider))] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-2.5 py-1 text-[11px] text-[var(--warning-text)]">
                   诊断提示：{pulseDetail.metrics.issueTexts.join("；")}
                 </div>
               ) : null}
@@ -1706,6 +1843,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                         height="100%"
                         xName="相对时间 (s)"
                         y1Name="电压 (V)"
+                        paperPreview={paperViewMode}
                         selectedRange={pulseDetail ? [0, pulseDetail.metrics.tauSec] : undefined}
                         exportName={exportSnapshot && activePulse ? `${activePulse.docName}-step${activePulse.step}-Et` : undefined}
                         figureMetadata={figureMetadata}
@@ -1727,6 +1865,7 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                         height="100%"
                         xName="时间平方根 (s^0.5)"
                         y1Name="电压 (V)"
+                        paperPreview={paperViewMode}
                         selectedRange={pulseDetail?.sqrtPlot.fitRangeSqrtS}
                         exportName={exportSnapshot && activePulse ? `${activePulse.docName}-step${activePulse.step}-Esqrt` : undefined}
                         figureMetadata={figureMetadata}
@@ -1787,9 +1926,9 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
                           <td className="px-2 py-1">{p.step}</td>
                           <td className="px-2 py-1">
                             {p.valid ? (
-                              <span className="rounded bg-emerald-500/15 px-1 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">有效</span>
+                              <span className="rounded bg-[color-mix(in_srgb,var(--success)_14%,transparent)] px-1.5 py-0.5 text-[11px] text-[var(--success)]">有效</span>
                             ) : (
-                              <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">已过滤</span>
+                              <span className="rounded bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] px-1.5 py-0.5 text-[11px] text-[var(--warning-text)]">已过滤</span>
                             )}
                           </td>
                           <td className="px-2 py-1">{formatNum(p.eOcvV, 4)}</td>
@@ -1813,6 +1952,15 @@ export function CexGittView({ primary, docs }: { primary: CexDocument; docs: Cex
           )}
         </div>
       </main>
+
+      <EcInspectorDrawer
+        viewKey="gitt"
+        styleConfig={{ paletteMode: "categorical", hasY2: tab === "diffusion" && plotLayout === "overlay" && showQocv }}
+        analysisContent={gittAnalysisContent}
+        focusedCex={primary}
+        onEditMass={onEditMass}
+        onOpenWorkInfo={onOpenWorkInfo}
+      />
     </div>
   );
 }

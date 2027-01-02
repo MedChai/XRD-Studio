@@ -123,6 +123,7 @@ def _read_light_steps(file: CexFile) -> list[dict]:
             s0, s1 = file.cycle_span(c_idx, "steps")
             for s in range(s0, s1):
                 step_to_cycle[s] = c_idx + 1
+        has_mock_abs = callable(getattr(file, "step_abs_parameters", None))
         steps_mock: list[dict] = []
         for s in range(n_steps):
             mode = file.step_mode(s)
@@ -131,6 +132,7 @@ def _read_light_steps(file: CexFile) -> list[dict]:
             si = file.value(STEP_COLUMNS["startI"], s)
             ei = file.value(STEP_COLUMNS["endI"], s)
             cap = file.value(STEP_COLUMNS["capacity"], s)
+            abs_params = file.step_abs_parameters(s) if has_mock_abs else None
             steps_mock.append({
                 "number": s + 1,
                 "index": s,
@@ -145,9 +147,9 @@ def _read_light_steps(file: CexFile) -> list[dict]:
                 "endV": file.value(STEP_COLUMNS["endV"], s),
                 "startI": float(si) if si is not None and math.isfinite(si) else None,
                 "endI": float(ei) if ei is not None and math.isfinite(ei) else None,
-                "cRate": None,
-                "absCurrentA": None,
-                "voltageSetV": None,
+                "cRate": abs_params.get("cRate") if abs_params else None,
+                "absCurrentA": abs_params.get("currentA") if abs_params else None,
+                "voltageSetV": abs_params.get("voltageV") if abs_params else None,
                 "planStepId": None,
                 "hasPlanStepId": False,
             })
@@ -1146,3 +1148,232 @@ def build_procedure_from_data(
         "eventSummary": event_summary,
         "analysisSummary": analysis,
     }
+
+
+def _format_c_rate_label(rate_c: float) -> str:
+    if 0.01 <= rate_c < 100.0:
+        rounded = round(rate_c, 3)
+        text = f"{rounded:.3f}".rstrip("0").rstrip(".")
+    else:
+        text = f"{rate_c:.3g}"
+    return f"{text}C"
+
+
+def _native_discharge_c_rate_for_cycle(
+    cycle_num: int,
+    csteps: list[dict],
+    planned_blocks: list[dict],
+) -> float | None:
+    """Resolve native C-rate for a cycle strictly from recorded step C-rate or Format 55 plan.
+
+    Never estimates/guesses C-rate from measured current when nominal capacity is missing.
+    """
+    step_rates = [
+        float(s["cRate"])
+        for s in csteps
+        if s["mode"] in DISCHARGE_MODES
+        and s.get("cRate") is not None
+        and math.isfinite(float(s["cRate"]))
+        and float(s["cRate"]) > 0
+    ]
+    if step_rates:
+        return round(float(np.median(step_rates)), 4)
+
+    for block in planned_blocks:
+        start_c = block.get("startCycle")
+        end_c = block.get("endCycle")
+        rate_c = block.get("rateC")
+        if (
+            start_c is not None
+            and end_c is not None
+            and start_c <= cycle_num <= end_c
+            and rate_c is not None
+            and math.isfinite(float(rate_c))
+            and float(rate_c) > 0
+        ):
+            return round(float(rate_c), 4)
+    return None
+
+
+def extract_rate_profile_from_data(
+    *,
+    light_cycles: list[dict],
+    light_steps: list[dict],
+    procedures: list[dict] | None = None,
+    mass_mg: float | None = None,
+) -> dict[str, Any]:
+    """Extract sequential native C-rate stages in original cycle order (never merging revisits)."""
+    has_mass = mass_mg is not None and math.isfinite(mass_mg) and mass_mg > 0
+    procs = [p for p in (procedures or []) if p.get("available")]
+    planned_blocks = (procs[-1].get("blocks") or []) if procs else []
+
+    steps_by_cycle: dict[int, list[dict]] = defaultdict(list)
+    for st in light_steps:
+        if st.get("cycle") is not None:
+            steps_by_cycle[int(st["cycle"])].append(st)
+
+    # Group consecutive valid discharge cycles sharing the same native C-rate.
+    raw_stages: list[dict[str, Any]] = []
+    visit_counts: Counter[float] = Counter()
+    for row in light_cycles:
+        cyc_num = int(row["number"])
+        q_dis = row.get("qDischarge")
+        sq_dis = row.get("sqDischarge")
+        if sq_dis is None and has_mass and q_dis is not None:
+            sq_dis = float(q_dis) * 1000.0 / float(mass_mg)
+        if q_dis is None or not math.isfinite(float(q_dis)) or float(q_dis) <= 0:
+            continue
+        c_rate = _native_discharge_c_rate_for_cycle(cyc_num, steps_by_cycle.get(cyc_num, []), planned_blocks)
+        if c_rate is None:
+            continue
+        point = {
+            "cycle": cyc_num,
+            "rateC": c_rate,
+            "qDischarge": float(q_dis),
+            "sqDischarge": float(sq_dis) if (sq_dis is not None and math.isfinite(float(sq_dis))) else None,
+            "efficiency": (
+                float(row["efficiency"])
+                if row.get("efficiency") is not None and math.isfinite(float(row["efficiency"]))
+                else None
+            ),
+        }
+        if raw_stages and abs(raw_stages[-1]["rateC"] - c_rate) <= 1e-4 and raw_stages[-1]["cycleEnd"] + 1 == cyc_num:
+            raw_stages[-1]["cycles"].append(point)
+            raw_stages[-1]["cycleEnd"] = cyc_num
+        else:
+            visit_counts[c_rate] += 1
+            label = _format_c_rate_label(c_rate)
+            raw_stages.append({
+                "stageIndex": len(raw_stages),
+                "rateC": c_rate,
+                "label": label,
+                "visit": visit_counts[c_rate],
+                "stageKey": f"{label}#{visit_counts[c_rate]}",
+                "cycleStart": cyc_num,
+                "cycleEnd": cyc_num,
+                "cycles": [point],
+            })
+
+    distinct_rates = {round(st["rateC"], 4) for st in raw_stages}
+    if len(distinct_rates) < 2:
+        reason = (
+            "未检测到多档原生倍率工步（仅读取原生记录的 C 倍率，不从电流猜测）"
+            if len(distinct_rates) == 0
+            else f"当前文件仅含单一倍率档（{raw_stages[0]['label']}），非多档倍率阶梯测试"
+        )
+        return {
+            "hasMass": has_mass,
+            "hasRateProfile": False,
+            "reason": reason,
+            "distinctRates": len(distinct_rates),
+            "stages": [],
+            "baselineSq": None,
+            "baselineQ": None,
+        }
+
+    # 排除真实“前置活化 + 恒流长循环”（绝不将 0.1C 活化 1–8 圈 + 0.2C/0.5C 循环误判为 2 档倍率阶梯）
+    # 以及 Format 55 明确标定为 GITT 脉冲–静置的程序。
+    plan = procs[-1] if procs else None
+    plan_family = plan.get("family") if plan else None
+    if plan_family == "pulse_rest":
+        return {
+            "hasMass": has_mass,
+            "hasRateProfile": False,
+            "reason": "检测到 GITT 脉冲–静置程序，非多档倍率阶梯测试",
+            "distinctRates": len(distinct_rates),
+            "stages": [],
+            "baselineSq": None,
+            "baselineQ": None,
+        }
+
+    if len(raw_stages) == 2:
+        st0, st1 = raw_stages[0], raw_stages[1]
+        n0, n1 = len(st0["cycles"]), len(st1["cycles"])
+        r0, r1 = st0["rateC"], st1["rateC"]
+        # 执行阶段特征：仅 2 档、首档为更低倍率短活化（1–8 圈）、次档为恒流长循环（>20 圈或 >=3×首档且 >10 圈）
+        exec_is_act_plus_cycling = (
+            r0 < r1 - 1e-6
+            and n0 <= 8
+            and (n1 > 20 or (n1 >= 3 * n0 and n1 > 10))
+        )
+        # 计划程序特征（Format 55 常规 2 段循环，即使仍在测中期也准确排除）
+        plan_is_act_plus_cycling = False
+        if plan_family == "cycling" and len(planned_blocks) == 2:
+            b0, b1 = planned_blocks[0], planned_blocks[1]
+            pb0 = int(b0.get("cycles") or 0)
+            pb1 = int(b1.get("cycles") or 0)
+            pr0 = b0.get("rateC")
+            pr1 = b1.get("rateC")
+            if (
+                pb0 <= 10
+                and (pb1 > 20 or (pb1 >= 3 * max(1, pb0) and pb1 > 10))
+                and (pr0 is None or pr1 is None or float(pr0) < float(pr1) - 1e-6)
+            ):
+                plan_is_act_plus_cycling = True
+
+        if exec_is_act_plus_cycling or plan_is_act_plus_cycling:
+            return {
+                "hasMass": has_mass,
+                "hasRateProfile": False,
+                "reason": (
+                    f"仅检测到前置活化（{st0['label']} × {n0} 圈）+ 恒流循环（{st1['label']} × {n1} 圈），"
+                    "非多档倍率阶梯测试"
+                ),
+                "distinctRates": len(distinct_rates),
+                "stages": [],
+                "baselineSq": None,
+                "baselineQ": None,
+            }
+
+    stages: list[dict[str, Any]] = []
+    for st in raw_stages:
+        sq_vals = [p["sqDischarge"] for p in st["cycles"] if p["sqDischarge"] is not None]
+        q_vals = [p["qDischarge"] for p in st["cycles"] if p["qDischarge"] is not None]
+        stages.append({
+            **st,
+            "cycleCount": len(st["cycles"]),
+            "midCycle": (st["cycleStart"] + st["cycleEnd"]) / 2.0,
+            "meanSqDischarge": float(np.mean(sq_vals)) if sq_vals else None,
+            "meanQDischarge": float(np.mean(q_vals)) if q_vals else None,
+            "lastSqDischarge": sq_vals[-1] if sq_vals else None,
+            "lastQDischarge": q_vals[-1] if q_vals else None,
+        })
+
+    baseline_sq = stages[0]["meanSqDischarge"]
+    baseline_q = stages[0]["meanQDischarge"]
+    return {
+        "hasMass": has_mass,
+        "hasRateProfile": True,
+        "reason": f"识别到 {len(stages)} 段连续原生倍率阶梯（{len(distinct_rates)} 个倍率档）",
+        "distinctRates": len(distinct_rates),
+        "stages": stages,
+        "baselineSq": baseline_sq,
+        "baselineQ": baseline_q,
+    }
+
+
+def extract_rate_profile(file: CexFile) -> dict[str, Any]:
+    """Extract sequential native C-rate stages directly from a CexFile instance."""
+    read_procs = getattr(file, "read_procedures", None)
+    procs = read_procs() if callable(read_procs) else []
+    light_steps = _read_light_steps(file)
+    sq_col = CYCLE_COLUMNS["sqDischarge"]
+    q_col = CYCLE_COLUMNS["qDischarge"]
+    eff_col = CYCLE_COLUMNS["efficiency"]
+    has_mass = file.mass_mg is not None and file.mass_mg > 0
+    light_cycles = [
+        {
+            "index": idx,
+            "number": idx + 1,
+            "qDischarge": file.value(q_col, idx),
+            "sqDischarge": file.value(sq_col, idx) if has_mass else None,
+            "efficiency": file.value(eff_col, idx),
+        }
+        for idx in range(file.counts["cycles"])
+    ]
+    return extract_rate_profile_from_data(
+        light_cycles=light_cycles,
+        light_steps=light_steps,
+        procedures=procs,
+        mass_mg=file.mass_mg,
+    )

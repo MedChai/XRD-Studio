@@ -69,9 +69,58 @@ export function suggestShortSampleName(
   return stripped || base || doc.filename;
 }
 
+/** 为宽表导出中的重名样品标签消歧（首次保持原名，重复项依次追加 _2 / _3）。 */
+export function disambiguateLabels(names: readonly string[]): string[] {
+  const counts = new Map<string, number>();
+  const used = new Set<string>();
+  const out: string[] = [];
+  for (const raw of names) {
+    const base = raw.trim() || "Sample";
+    const nextCount = (counts.get(base) ?? 0) + 1;
+    counts.set(base, nextCount);
+    let cand: string;
+    if (nextCount === 1 && !used.has(base)) {
+      cand = base;
+    } else {
+      let suffix = Math.max(2, nextCount);
+      while (used.has(`${base}_${suffix}`)) suffix += 1;
+      cand = `${base}_${suffix}`;
+    }
+    used.add(cand);
+    out.push(cand);
+  }
+  return out;
+}
+
+function isFiniteNumberText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const val = Number(trimmed);
+  return Number.isFinite(val);
+}
+
+/** 防止 CSV 公式注入：非合法有限数值且以 =/+/-/@/\t/\r 开头的文本统一前置单引号。 */
+export function sanitizeCsvText(text: string): string {
+  if (!text) return "";
+  if (text[0] === "\t" || text[0] === "\r") return `'${text}`;
+  const trimmedStart = text.trimStart();
+  if (
+    (trimmedStart.startsWith("=")
+      || trimmedStart.startsWith("+")
+      || trimmedStart.startsWith("-")
+      || trimmedStart.startsWith("@"))
+    && !isFiniteNumberText(trimmedStart)
+  ) {
+    return `'${text}`;
+  }
+  return text;
+}
+
 function csvCell(value: string | number | null | undefined): string {
   if (value == null) return "";
-  const text = typeof value === "number" ? (Number.isFinite(value) ? String(value) : "") : String(value);
+  const text = typeof value === "number"
+    ? (Number.isFinite(value) ? String(value) : "")
+    : sanitizeCsvText(String(value));
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
@@ -79,7 +128,7 @@ export interface OriginColumnSpec {
   longName: string;
   unit: string;
   comment: string;
-  values: (number | null)[];
+  values: (string | number | null)[];
 }
 
 /** 生成标准 Origin 3 行表头宽表 CSV（Long Name / Units / Comments），采用 CRLF + UTF-8 BOM。 */

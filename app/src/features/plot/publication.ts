@@ -900,6 +900,12 @@ function formatLogRichTick(value: number): string {
   return value.toExponential(0);
 }
 
+function formatCleanTick(value: number): string {
+  if (!Number.isFinite(value)) return "";
+  if (Math.abs(value) < 1e-12) return "0";
+  return String(Number(value.toPrecision(10)));
+}
+
 function ecAxisOptions(
   axis: EcPubAxis,
   min = axis.min,
@@ -925,7 +931,7 @@ function ecAxisOptions(
   const hideLimit = (value: number | undefined) => {
     if (value == null) return !!bounds;
     if (axis.type === "log" || axis.formatter) return false;
-    return (axis.minInterval === 1 && !Number.isInteger(value)) || String(value).length > 9;
+    return (axis.minInterval === 1 && !Number.isInteger(value)) || formatCleanTick(value).length > 8;
   };
   const useRichLog = axis.type === "log" && !axis.formatter;
   return {
@@ -944,7 +950,7 @@ function ecAxisOptions(
     axisTick: tick,
     axisLabel: {
       ...typography.axisLabel,
-      formatter: useRichLog ? formatLogRichTick : axis.formatter,
+      formatter: useRichLog ? formatLogRichTick : (axis.formatter ?? formatCleanTick),
       ...(useRichLog ? {
         rich: {
           sup: {
@@ -1039,14 +1045,13 @@ function buildEcPrintSeries(
   const lineWidthPt = pt(resolvePrintLineWidthPt(opts?.lineWidthPx));
   const scatterSymbolPt = pt(resolvePrintSymbolSizePt(opts?.symbolSizePx));
   const lineSymbolPt = pt(Math.max(1.6, resolvePrintSymbolSizePt(opts?.symbolSizePx) * 0.88));
-  return visible.map(({ item, index }, visibleIdx): echarts.SeriesOption => {
+  const built: echarts.SeriesOption[] = visible.map(({ item, index }): echarts.SeriesOption => {
     const color = isLiteralColor(item.color)
       ? item.color
       : single
         ? INK
         : PRINT_SERIES_COLORS[index % PRINT_SERIES_COLORS.length];
     const opacity = item.opacity;
-    const markLine = visibleIdx === 0 ? opts?.markLine : undefined;
     const base = {
       name: names[index],
       xAxisIndex: 0,
@@ -1056,7 +1061,6 @@ function buildEcPrintSeries(
       silent: true,
       symbol: item.hollow ? "emptyCircle" : item.symbol ?? "circle",
       itemStyle: { color, ...(opacity != null ? { opacity } : {}) },
-      ...(markLine ? { markLine } : {}),
     };
     const area = item.kind === "area";
     if (item.scatter && !area) {
@@ -1082,6 +1086,22 @@ function buildEcPrintSeries(
       },
     };
   });
+  if (opts?.markLine) {
+    built.push({
+      type: "line",
+      name: "__ec_ref_lines__",
+      xAxisIndex: 0,
+      yAxisIndex: 0,
+      data: [],
+      silent: true,
+      symbol: "none",
+      showSymbol: false,
+      tooltip: { show: false },
+      legendHoverLink: false,
+      markLine: opts.markLine,
+    });
+  }
+  return built;
 }
 
 export function buildEcFigure(input: EcFigureInput): BuiltFigure {

@@ -200,6 +200,33 @@ export const MATERIAL_PEAK_PRESETS: Record<Exclude<PeakPresetId, "none" | "custo
   ],
 };
 
+export const H2H3_DEFAULT_RANGE: [number, number] = [4.0, 4.35];
+
+/** 计算高镍 H2→H3 高压聚焦区间 [4.00, 4.35] 与实测电压的交集。
+ *  若无交集（如 LFP 2.5–3.8 V 体系），返回 outOfRange: true 并保留实测范围而不拉成空白。
+ */
+export function resolveH2h3FocusRange(
+  voltageBounds: [number, number] | null,
+): { range: [number, number]; outOfRange: boolean } {
+  if (!voltageBounds) return { range: H2H3_DEFAULT_RANGE, outOfRange: false };
+  const [vMin, vMax] = voltageBounds;
+  if (!Number.isFinite(vMin) || !Number.isFinite(vMax)) {
+    return { range: H2H3_DEFAULT_RANGE, outOfRange: false };
+  }
+  const rawLo = Math.max(H2H3_DEFAULT_RANGE[0], vMin);
+  const rawHi = Math.min(H2H3_DEFAULT_RANGE[1], vMax);
+  if (rawHi - rawLo < 0.05) {
+    return { range: [Number(vMin.toFixed(3)), Number(vMax.toFixed(3))], outOfRange: true };
+  }
+  // 将边界按 0.05 V 整洁取整（夹紧在 [4.00, 4.35] 内），避免出现 4.349 等冗长小数刻度。
+  const cleanLo = Math.max(H2H3_DEFAULT_RANGE[0], Number((Math.floor(rawLo * 20) / 20).toFixed(2)));
+  const cleanHi = Math.min(H2H3_DEFAULT_RANGE[1], Number((Math.ceil(rawHi * 20) / 20).toFixed(2)));
+  return {
+    range: cleanHi - cleanLo >= 0.05 ? [cleanLo, cleanHi] : [Number(rawLo.toFixed(2)), Number(rawHi.toFixed(2))],
+    outOfRange: false,
+  };
+}
+
 export interface DetectedPhasePeak {
   key: string;
   label: string;

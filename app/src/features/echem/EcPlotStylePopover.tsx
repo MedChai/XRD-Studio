@@ -4,6 +4,7 @@
  *  与中/英文论文标签切换，并透传至 EcLineChart 与 PublicationDialog。
  */
 
+import { useEffect, useRef } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Palette, RotateCcw } from "lucide-react";
 import { t } from "../../i18n";
@@ -35,9 +36,12 @@ export interface EcPlotStylePopoverProps {
   hasY2?: boolean;
   /** 是否显示 dQ/dV 专用的零线、纵轴对称与英文单位写法。 */
   showDqdvOptions?: boolean;
+  /** 外部请求聚焦指定坐标轴输入框（点击图表轴标题触发）。 */
+  focusAxis?: "x" | "y1" | "y2" | null;
+  focusSeq?: number;
 }
 
-export function EcPlotStylePopover({
+export function EcPlotStylePanel({
   style,
   onChange,
   paletteMode = "categorical",
@@ -45,9 +49,24 @@ export function EcPlotStylePopover({
   showSymbolSize = true,
   hasY2 = false,
   showDqdvOptions = false,
+  focusAxis = null,
+  focusSeq = 0,
 }: EcPlotStylePopoverProps) {
   const ep = t.ecPlot;
   const { errors } = resolvePlotAxisRanges(style);
+  const xMinRef = useRef<HTMLInputElement | null>(null);
+  const y1MinRef = useRef<HTMLInputElement | null>(null);
+  const y2MinRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!focusSeq || !focusAxis) return;
+    const target = focusAxis === "x" ? xMinRef.current : focusAxis === "y2" ? y2MinRef.current : y1MinRef.current;
+    if (target) {
+      target.scrollIntoView({ block: "nearest" });
+      target.focus();
+      target.select();
+    }
+  }, [focusAxis, focusSeq]);
 
   function patch(partial: Partial<EcPlotStyle>) {
     onChange({ ...style, ...partial });
@@ -63,12 +82,13 @@ export function EcPlotStylePopover({
       y2Max: "",
       xInterval: "",
       y1Interval: "",
+      zeroLine: false,
       symmetricY: false,
     });
   }
 
   const hasAxisOverrides = Boolean(
-    style.xMin || style.xMax || style.y1Min || style.y1Max || style.y2Min || style.y2Max || style.xInterval || style.y1Interval || style.symmetricY,
+    style.xMin || style.xMax || style.y1Min || style.y1Max || style.y2Min || style.y2Max || style.xInterval || style.y1Interval || style.zeroLine || style.symmetricY,
   );
 
   const chipBtn = (active: boolean) =>
@@ -77,23 +97,7 @@ export function EcPlotStylePopover({
       : "h-6 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text-primary)]";
 
   return (
-    <Popover.Root>
-      <Popover.Trigger asChild>
-        <button
-          type="button"
-          className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--hover)]"
-        >
-          <Palette size={13} className="text-[var(--text-secondary)]" />
-          <span>{ep.styleBtn}</span>
-        </button>
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Content
-          align="end"
-          sideOffset={6}
-          className="z-50 max-h-[80vh] w-[320px] max-w-[92vw] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-3.5 text-[11px] text-[var(--text-primary)] shadow-[var(--shadow-dialog)] backdrop-blur-xl"
-        >
-          <div className="space-y-3">
+    <div className="space-y-3 text-[11px] text-[var(--text-primary)]">
             {/* 色板选择 */}
             {(paletteMode === "categorical" || paletteMode === "both") && (
               <div className="space-y-1.5">
@@ -165,11 +169,11 @@ export function EcPlotStylePopover({
               </div>
             )}
 
-            {/* 线宽 & 散点大小 */}
-            <div className="grid grid-cols-2 gap-2 border-t border-[var(--divider)] pt-2.5">
-              <div className="space-y-1">
-                <div className="text-[var(--text-secondary)]">{ep.lineWidth}</div>
-                <div className="flex flex-wrap gap-1">
+            {/* 线宽 & 散点大小（304px 抽屉内单行齐整不折行） */}
+            <div className="space-y-2 border-t border-[var(--divider)] pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="shrink-0 text-[var(--text-secondary)]">{ep.lineWidth}</span>
+                <div className="flex shrink-0 flex-nowrap gap-1">
                   {LINE_WIDTH_OPTIONS.map((w) => (
                     <button
                       key={w}
@@ -183,9 +187,9 @@ export function EcPlotStylePopover({
                 </div>
               </div>
               {showSymbolSize && (
-                <div className="space-y-1">
-                  <div className="text-[var(--text-secondary)]">{ep.symbolSize}</div>
-                  <div className="flex flex-wrap gap-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-[var(--text-secondary)]">{ep.symbolSize}</span>
+                  <div className="flex shrink-0 flex-nowrap gap-1">
                     {SYMBOL_SIZE_OPTIONS.map((s) => (
                       <button
                         key={s}
@@ -277,7 +281,7 @@ export function EcPlotStylePopover({
                 </div>
               </div>
 
-              {showDqdvOptions && style.language === "en" && (
+              {showDqdvOptions && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[var(--text-secondary)]">{ep.dqdvUnitStyle}</span>
                   <div className="flex gap-1">
@@ -339,6 +343,7 @@ export function EcPlotStylePopover({
               </div>
               <div className="grid grid-cols-3 gap-1.5">
                 <input
+                  ref={xMinRef}
                   type="number"
                   step="any"
                   aria-label={ep.xMin}
@@ -367,6 +372,7 @@ export function EcPlotStylePopover({
                   onChange={(e) => patch({ xInterval: e.target.value })}
                 />
                 <input
+                  ref={y1MinRef}
                   type="number"
                   step="any"
                   aria-label={ep.y1Min}
@@ -397,6 +403,7 @@ export function EcPlotStylePopover({
                 {hasY2 && (
                   <>
                     <input
+                      ref={y2MinRef}
                       type="number"
                       step="any"
                       aria-label={ep.y2Min}
@@ -424,6 +431,29 @@ export function EcPlotStylePopover({
               )}
             </div>
           </div>
+  );
+}
+
+export function EcPlotStylePopover(props: EcPlotStylePopoverProps) {
+  const ep = t.ecPlot;
+  return (
+    <Popover.Root>
+      <Popover.Trigger asChild>
+        <button
+          type="button"
+          className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--hover)]"
+        >
+          <Palette size={13} className="text-[var(--text-secondary)]" />
+          <span>{ep.styleBtn}</span>
+        </button>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content
+          align="end"
+          sideOffset={6}
+          className="z-50 max-h-[80vh] w-[320px] max-w-[92vw] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-elevated)] p-3.5 text-[11px] text-[var(--text-primary)] shadow-[var(--shadow-dialog)] backdrop-blur-xl"
+        >
+          <EcPlotStylePanel {...props} />
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

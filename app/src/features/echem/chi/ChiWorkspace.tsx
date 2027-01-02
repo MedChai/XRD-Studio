@@ -1,30 +1,85 @@
-/** 电化学工作区里的辰华 CV/EIS 文档视图:CV 选段与叠加对比,EIS 等效电路拟合。
- *  文档来自 useChiSession;标签栏、空状态由统一的电化学工作区(CexWorkspace)负责。 */
-import { useEffect, useMemo, useState } from "react";
-import { ArrowLeft, FileDown, Plus } from "lucide-react";
+/** 辰华 CV/EIS 统一骨架视图（Item 38：接入统一左侧工作集、右侧 Inspector 抽屉、论文视图与统一导出菜单）。 */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { Button, Segmented } from "../../../components/controls";
-import { COMPARE_COLORS } from "../../../services/engine";
 import { useSelectionStore, useUiStore } from "../../../stores";
 import { openHubOverview } from "../../hub/performance/openHubOverview";
 import { t } from "../../../i18n";
-import { initialCheckedIds, pruneClosedCheckedIds } from "../cex/comparisonState";
-import { chiArchiveItem, useEcArchive } from "../EcArchiveDialog";
+import { initialCheckedIds } from "../cex/comparisonState";
+import { sampleCategoricalStyle } from "../cex/palettes";
+import { useEcWorkspaceStore } from "../cex/workspaceStore";
+import type { EcChartExportActions } from "../EcLineChart";
+import { EcInspectorDrawer } from "../EcInspectorDrawer";
+import type { EcExportCapabilities } from "../EcUnifiedExportMenu";
 import { ChiChart, eisTraces, type AxisRange, type Trace, type View } from "./ChiChart";
 import {
-  chiCommand, errorText, numberLabel,
-  type ChiFile, type ChiFit, type CvFile, type EisFile, type FitModel, type Technique, type Weighting,
+  chiCommand,
+  errorText,
+  numberLabel,
+  type ChiFile,
+  type ChiFit,
+  type CvFile,
+  type EisFile,
+  type FitModel,
+  type Technique,
+  type Weighting,
 } from "./model";
 import { afterFitSaved, useChiSession } from "./session";
 import "./chi.css";
 
-const modelNames: Record<FitModel, string> = { cpe: "单支路", cpe2: "双支路", warburg: "单支路 + 扩散" };
+const modelNames: Record<FitModel, string> = {
+  cpe: "单支路",
+  cpe2: "双支路",
+  warburg: "单支路 + 扩散",
+};
 
-export function ChiDocumentView({ file }: { file: ChiFile }) {
+function FileInformation({ file }: { file: ChiFile }) {
+  const { metadata } = file;
+  const facts = [
+    ["仪器", metadata.instrument],
+    ["测量时间", metadata.date],
+    ["初始电位", metadata.initialPotential == null ? "" : `${metadata.initialPotential} V`],
+    ...(file.kind === "CV"
+      ? [
+          ["扫描速率", metadata.scanRate == null ? "" : `${numberLabel(metadata.scanRate * 1_000)} mV/s`],
+          ["实测段数", String(file.segments.length)],
+        ]
+      : [["交流振幅", metadata.amplitude == null ? "" : `${numberLabel(metadata.amplitude * 1_000)} mV`]]),
+  ];
+  return (
+    <section className="space-y-1.5 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5 text-[11px]">
+      <div className="font-semibold text-[var(--text-secondary)]">测量信息</div>
+      <dl className="space-y-1">
+        {facts
+          .filter(([, value]) => Boolean(value))
+          .map(([label, value]) => (
+            <div key={label} className="flex justify-between gap-2">
+              <dt className="text-[var(--text-secondary)]">{label}</dt>
+              <dd className="tabular-nums text-[var(--text-primary)]">{value}</dd>
+            </div>
+          ))}
+      </dl>
+      {file.warnings.map((warning) => (
+        <p key={warning} className="text-[var(--warning-text)]">{warning}</p>
+      ))}
+    </section>
+  );
+}
+
+export function ChiDocumentView({
+  file,
+  active = true,
+  onExportCapabilities,
+}: {
+  file: ChiFile;
+  active?: boolean;
+  onExportCapabilities?: (caps: EcExportCapabilities) => void;
+}) {
   const toast = useUiStore((s) => s.showToast);
-  const sampleId = useSelectionStore((s) => s.sampleId);
   const setFit = useChiSession((s) => s.setFit);
 
-  async function exportCsv() {
+  const exportCsv = useCallback(async () => {
     try {
       const { save } = await import("@tauri-apps/plugin-dialog");
       const path = await save({
@@ -37,118 +92,221 @@ export function ChiDocumentView({ file }: { file: ChiFile }) {
     } catch (cause) {
       toast("error", errorText(cause));
     }
-  }
+  }, [file.id, file.filename, toast]);
 
-  const place = file.sampleName
-    ? [file.projectName, file.sampleName].filter(Boolean).join(" / ")
-    : "未添加到样品";
-  return (
-    <div className="chi-workspace">
-      <div className="chi-main">
-        <header className="chi-document">
-          <div>
-            <h2 title={file.path}>{file.name}</h2>
-            <p>
-              {file.kind === "CV" ? "循环伏安" : "交流阻抗"} <span>·</span> {place}
-              <span>·</span> {file.pointCount.toLocaleString()} 个实测点
-            </p>
-          </div>
-          <div className="flex shrink-0 gap-2">
-            <Button onClick={() => void exportCsv()}><FileDown size={14} /> 导出 CSV</Button>
-            {file.chiId == null && (
-              <Button kind="primary" onClick={() =>
-                useEcArchive.getState().open({ items: [chiArchiveItem(file)], sampleId })}>
-                <Plus size={14} /> 添加到样品
-              </Button>
-            )}
-          </div>
-        </header>
-        {file.kind === "CV"
-          ? <CvView key={file.id} file={file} />
-          : <EisView key={file.id} file={file} onFit={(fit) => {
-              setFit(file.id, fit);
-              if (fit.saved) afterFitSaved();
-            }} />}
-      </div>
-    </div>
+  return file.kind === "CV" ? (
+    <CvView
+      key={file.id}
+      file={file}
+      active={active}
+      onExportCsv={exportCsv}
+      onExportCapabilities={onExportCapabilities}
+    />
+  ) : (
+    <EisView
+      key={file.id}
+      file={file}
+      active={active}
+      onExportCsv={exportCsv}
+      onExportCapabilities={onExportCapabilities}
+      onFit={(fit) => {
+        setFit(file.id, fit);
+        if (fit.saved) afterFitSaved();
+      }}
+    />
   );
 }
 
-function FileInformation({ file }: { file: ChiFile }) {
-  const { metadata } = file;
-  const facts = [
-    ["仪器", metadata.instrument],
-    ["测量时间", metadata.date],
-    ["初始电位", metadata.initialPotential == null ? "" : `${metadata.initialPotential} V`],
-    ...(file.kind === "CV"
-      ? [["扫描速率", metadata.scanRate == null ? "" : `${numberLabel(metadata.scanRate * 1_000)} mV/s`],
-         ["实测段数", String(file.segments.length)]]
-      : [["交流振幅", metadata.amplitude == null ? "" : `${numberLabel(metadata.amplitude * 1_000)} mV`]]),
-  ];
-  return (
-    <section className="chi-section">
-      <h3>测量信息</h3>
-      <dl className="chi-definition">
-        {facts.filter(([, value]) => Boolean(value)).map(([label, value]) =>
-          <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
-      </dl>
-      {file.warnings.map((warning) => <p key={warning} className="chi-warning">{warning}</p>)}
-    </section>
-  );
-}
-
-function CvView({ file }: { file: CvFile }) {
+function CvView({
+  file,
+  active,
+  onExportCsv,
+  onExportCapabilities,
+}: {
+  file: CvFile;
+  active: boolean;
+  onExportCsv: () => Promise<void>;
+  onExportCapabilities?: (caps: EcExportCapabilities) => void;
+}) {
   const [segments, setSegments] = useState<number[]>([]);
   const [comparison, setComparison] = useState<string | null>(null);
   const documents = useChiSession((s) => s.documents);
-  // 叠加对比只在已打开的 CV 之间选,不再额外读文件
+  const aliases = useEcWorkspaceStore((s) => s.aliases);
+  const colorOverrides = useEcWorkspaceStore((s) => s.colorOverrides);
+  const catPalette = useEcWorkspaceStore((s) => s.plotStyle.categoricalPalette);
+  const paperViewMode = useEcWorkspaceStore((s) => s.paperViewMode);
+  const toggleInspector = useEcWorkspaceStore((s) => s.toggleInspector);
+  const openInspectorForAxis = useEcWorkspaceStore((s) => s.openInspectorForAxis);
+  const exportActionsRef = useRef<EcChartExportActions | null>(null);
+
   const candidates = documents.filter((item): item is CvFile => item.kind === "CV" && item.id !== file.id);
   const other = candidates.find((item) => item.id === comparison) ?? null;
+
+  const displayNameOf = useCallback((doc: ChiFile) => aliases[doc.id]?.trim() || doc.name, [aliases]);
+  const colorOf = useCallback(
+    (docId: string, fallbackIdx: number) => {
+      if (colorOverrides[docId]) return colorOverrides[docId];
+      const idx = documents.findIndex((d) => d.id === docId);
+      return sampleCategoricalStyle(catPalette, idx >= 0 ? idx : fallbackIdx).color;
+    },
+    [colorOverrides, documents, catPalette],
+  );
 
   const traces = useMemo<Trace[]>(() => {
     const scale = ([potential, current]: [number, number]): [number, number] => [potential, current * 1_000];
     const colors = ["--chi-raw", "--chi-green", "--chi-violet", "--chi-fit"];
     const primary = segments.length
       ? segments.map((index, color) => ({
-          name: `第 ${index + 1} 段`, color: colors[color % colors.length],
+          name: `第 ${index + 1} 段`,
+          color: color === 0 ? colorOf(file.id, 0) : colors[color % colors.length],
           data: file.points.slice(file.segments[index].start, file.segments[index].end).map(scale),
         }))
-      : [{ name: file.name, color: "--chi-raw", data: file.points.map(scale) }];
-    if (other) primary.push({ name: other.name, color: "--chi-compare", data: other.points.map(scale) });
+      : [{ name: displayNameOf(file), color: colorOf(file.id, 0), data: file.points.map(scale) }];
+    if (other) primary.push({ name: displayNameOf(other), color: colorOf(other.id, 1), data: other.points.map(scale) });
     return primary;
-  }, [segments, file, other]);
+  }, [segments, file, other, displayNameOf, colorOf]);
+
+  useEffect(() => {
+    if (!active || !onExportCapabilities) return;
+    onExportCapabilities({
+      canQuickImage: traces.length > 0,
+      onQuickPng: () => void exportActionsRef.current?.quickPng(),
+      onQuickSvg: () => void exportActionsRef.current?.quickSvg(),
+      canPublication: traces.length > 0,
+      onPublication: () => exportActionsRef.current?.openPublication(),
+      canTraceCsv: true,
+      traceLabel: "导出 CV 原始 CSV",
+      onTraceCsv: () => void onExportCsv(),
+    });
+  }, [active, onExportCapabilities, traces.length, onExportCsv]);
+
+  const analysisContent = (
+    <div className="space-y-3">
+      <section className="space-y-2 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+        <div className="text-[11px] font-semibold text-[var(--text-secondary)]">扫描段筛选</div>
+        <div className="flex flex-wrap gap-1">
+          <button
+            type="button"
+            aria-pressed={!segments.length}
+            onClick={() => setSegments([])}
+            className={
+              !segments.length
+                ? "h-6 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                : "h-6 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-sidebar)]/40 px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+            }
+          >
+            整条曲线
+          </button>
+          {file.segments.map(({ direction }, i) => {
+            const on = segments.includes(i);
+            return (
+              <button
+                key={i}
+                type="button"
+                aria-pressed={on}
+                onClick={() =>
+                  setSegments((current) =>
+                    current.includes(i) ? current.filter((index) => index !== i) : [...current, i],
+                  )
+                }
+                className={
+                  on
+                    ? "h-6 rounded-[var(--radius-control)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                    : "h-6 rounded-[var(--radius-control)] border border-[var(--divider)] bg-[var(--bg-sidebar)]/40 px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                }
+              >
+                {i + 1} {direction > 0 ? "正扫" : direction < 0 ? "反扫" : "恒电位"}
+              </button>
+            );
+          })}
+        </div>
+        {candidates.length > 0 ? (
+          <label className="grid gap-1 pt-1 text-[11px] text-[var(--text-secondary)]">
+            叠加另一条 CV
+            <select
+              className="cex-input h-7 text-[11px]"
+              value={comparison ?? ""}
+              onChange={(event) => setComparison(event.target.value || null)}
+            >
+              <option value="">不叠加</option>
+              {candidates.map((item) => (
+                <option value={item.id} key={item.id}>
+                  {item.sampleName ? item.sampleName + " / " : ""}
+                  {item.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <p className="text-[11px] text-[var(--text-tertiary)]">再打开一条 CV 即可叠加对比</p>
+        )}
+      </section>
+      <FileInformation file={file} />
+    </div>
+  );
 
   return (
-    <div className="chi-analysis">
-      <div className="chi-figure">
-        <div className="chi-figure-heading"><h3>循环伏安</h3>
-          <div className="chi-legend">{traces.map((trace) =>
-            <span key={trace.name} style={{ color: `var(${trace.color})` }}><i className="chi-line" />{trace.name}</span>)}</div>
-        </div>
-        <ChiChart view="cv" traces={traces} filename={file.name.replace(/\.[^.]+$/, "") + "_CV"} />
-      </div>
-      <aside className="chi-settings" aria-label="CV 选段">
-        <section className="chi-section">
-          <h3>扫描段</h3>
-          <div className="chi-segments chi-tabs">
-            <button type="button" aria-pressed={!segments.length} onClick={() => setSegments([])}>整条曲线</button>
-            {file.segments.map(({ direction }, i) => <button key={i} type="button" aria-pressed={segments.includes(i)}
-              onClick={() => setSegments((current) => current.includes(i)
-                ? current.filter((index) => index !== i) : [...current, i])}>
-              {i + 1} {direction > 0 ? "正扫" : direction < 0 ? "反扫" : "恒电位"}
-            </button>)}
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          data-ec-l2-strip="chi-cv"
+          className="flex h-[38px] shrink-0 items-center gap-2 overflow-x-auto border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/55 px-3 text-[12px]"
+        >
+          <span className="shrink-0 font-medium text-[var(--text-primary)]">循环伏安 (CV)</span>
+          <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-secondary)]">
+            {segments.length ? `已选 ${segments.length}/${file.segments.length} 段` : `整条曲线 (${file.segments.length} 段)`}
+          </span>
+          {segments.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSegments([])}
+              className="shrink-0 text-[11px] text-[var(--accent)] hover:underline"
+            >
+              恢复整条
+            </button>
+          )}
+          <span className="flex-1" />
+          <div className="hidden shrink-0 items-center gap-3 text-[11px] md:flex">
+            {traces.map((trace) => (
+              <span
+                key={trace.name}
+                className="inline-flex items-center gap-1"
+                style={{ color: trace.color.startsWith("--") ? `var(${trace.color})` : trace.color }}
+              >
+                <i className="inline-block h-0.5 w-3 bg-current" />
+                <span className="max-w-28 truncate">{trace.name}</span>
+              </span>
+            ))}
           </div>
-          {candidates.length ? <label className="chi-field">叠加对比
-            <select value={comparison ?? ""} onChange={(event) => setComparison(event.target.value || null)}>
-              <option value="">选择另一条 CV</option>
-              {candidates.map((item) => <option value={item.id} key={item.id}>
-                {item.sampleName ? item.sampleName + " / " : ""}{item.name}
-              </option>)}
-            </select>
-          </label> : <p className="chi-field">再打开一条 CV 即可叠加对比</p>}
-        </section>
-        <FileInformation file={file} />
-      </aside>
+          <button
+            type="button"
+            onClick={() => toggleInspector("analysis")}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+          >
+            <SlidersHorizontal size={11} />
+            <span>选段</span>
+          </button>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col p-2">
+          <ChiChart
+            view="cv"
+            traces={traces}
+            filename={displayNameOf(file).replace(/\.[^.]+$/, "") + "_CV"}
+            paperPreview={paperViewMode}
+            hideFloatingButtons
+            onAxisTitleClick={openInspectorForAxis}
+            exportActionsRef={exportActionsRef}
+          />
+        </div>
+      </div>
+
+      <EcInspectorDrawer
+        viewKey="chi"
+        styleConfig={{ paletteMode: "categorical", hasY2: false }}
+        analysisContent={analysisContent}
+        focusedChi={file}
+      />
     </div>
   );
 }
@@ -174,8 +332,23 @@ function parseAxisRange(minText: string, maxText: string, log: boolean): {
   return { range: { min: minVal, max: maxVal }, invalid: "" };
 }
 
-function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void }) {
-  const frequencyLimits = file.points.reduce<[number, number]>(([min, max], [f]) => [Math.min(min, f), Math.max(max, f)], [Infinity, 0]);
+function EisView({
+  file,
+  active,
+  onExportCsv,
+  onExportCapabilities,
+  onFit,
+}: {
+  file: EisFile;
+  active: boolean;
+  onExportCsv: () => Promise<void>;
+  onExportCapabilities?: (caps: EcExportCapabilities) => void;
+  onFit: (fit: ChiFit) => void;
+}) {
+  const frequencyLimits = file.points.reduce<[number, number]>(
+    ([min, max], [f]) => [Math.min(min, f), Math.max(max, f)],
+    [Infinity, 0],
+  );
   const [view, setView] = useState<View>("nyquist");
   const [rawVisible, setRawVisible] = useState(true);
   const [fitVisible, setFitVisible] = useState(true);
@@ -190,6 +363,15 @@ function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void 
   const [upper, setUpper] = useState(String(file.fit?.requestedRange[1] ?? frequencyLimits[1]));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const documents = useChiSession((s) => s.documents);
+  const aliases = useEcWorkspaceStore((s) => s.aliases);
+  const colorOverrides = useEcWorkspaceStore((s) => s.colorOverrides);
+  const catPalette = useEcWorkspaceStore((s) => s.plotStyle.categoricalPalette);
+  const paperViewMode = useEcWorkspaceStore((s) => s.paperViewMode);
+  const toggleInspector = useEcWorkspaceStore((s) => s.toggleInspector);
+  const openInspectorForAxis = useEcWorkspaceStore((s) => s.openInspectorForAxis);
+  const exportActionsRef = useRef<EcChartExportActions | null>(null);
+
   const rangeInvalid = !(Number(lower) > 0 && Number(upper) > Number(lower) && Number.isFinite(Number(upper)));
   const axisBucket = view === "nyquist" ? "nyquist" : "freq";
   const currentDraft = axisDrafts[axisBucket];
@@ -197,11 +379,22 @@ function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void 
     () => parseAxisRange(currentDraft.min, currentDraft.max, view !== "nyquist"),
     [currentDraft.min, currentDraft.max, view],
   );
-  const traces = useMemo(() => eisTraces(file, view, rawVisible, fitVisible), [file, view, rawVisible, fitVisible]);
+  const fileDisplayName = aliases[file.id]?.trim() || file.name;
+  const rawColor = useMemo(() => {
+    if (colorOverrides[file.id]) return colorOverrides[file.id];
+    const idx = documents.findIndex((d) => d.id === file.id);
+    return sampleCategoricalStyle(catPalette, idx >= 0 ? idx : 0).color;
+  }, [colorOverrides, file.id, documents, catPalette]);
+  const traces = useMemo(
+    () =>
+      eisTraces(file, view, rawVisible, fitVisible).map((tr) =>
+        tr.color === "--chi-raw" ? { ...tr, color: rawColor } : tr,
+      ),
+    [file, view, rawVisible, fitVisible, rawColor],
+  );
   const { fit } = file;
   const draft = fit && (fit.model !== model || fit.weighting !== weighting
     || fit.requestedRange[0] !== Number(lower) || fit.requestedRange[1] !== Number(upper));
-  const tabs = [["nyquist", "Nyquist"], ["bode", "Bode"], ["residual", "残差"]] as const;
 
   function setAxisDraft(field: "min" | "max", value: string) {
     setAxisDrafts((current) => ({
@@ -222,7 +415,11 @@ function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void 
     setError("");
     try {
       onFit(await chiCommand<ChiFit>("fit", {
-        id: file.id, model, weighting, min_hz: Number(lower), max_hz: Number(upper),
+        id: file.id,
+        model,
+        weighting,
+        min_hz: Number(lower),
+        max_hz: Number(upper),
       }));
       setFitVisible(true);
     } catch (cause) {
@@ -232,174 +429,290 @@ function EisView({ file, onFit }: { file: EisFile; onFit: (fit: ChiFit) => void 
     }
   }
 
-  return (
-    <div className="chi-analysis">
-      <div className="chi-figure">
-        <div className="chi-figure-heading">
-          <div className="chi-tabs" aria-label="阻抗图类型">
-            {tabs.map(([value, label]) => <button key={value} type="button" aria-pressed={view === value}
-              disabled={value === "residual" && !fit} onClick={() => setView(value)}>{label}</button>)}
-          </div>
-          {view !== "residual" ? <div className="chi-legend">
-            <button type="button" aria-pressed={rawVisible} onClick={() => setRawVisible(!rawVisible)}>
-              <i className="chi-dot" />原始点
-            </button>
-            <button type="button" aria-pressed={Boolean(fit && fitVisible)} disabled={!fit}
-              onClick={() => setFitVisible(!fitVisible)}><i className="chi-line" />拟合曲线</button>
-          </div> : <div className="chi-legend">
-            <span><i className="chi-dot" />实部残差</span>
-            <span><i className="chi-dot chi-fit-dot" />虚部残差</span>
-          </div>}
+  useEffect(() => {
+    if (!active || !onExportCapabilities) return;
+    onExportCapabilities({
+      canQuickImage: traces.length > 0,
+      onQuickPng: () => void exportActionsRef.current?.quickPng(),
+      onQuickSvg: () => void exportActionsRef.current?.quickSvg(),
+      canPublication: traces.length > 0,
+      onPublication: () => exportActionsRef.current?.openPublication(),
+      canTraceCsv: true,
+      traceLabel: "导出 EIS 原始 CSV",
+      onTraceCsv: () => void onExportCsv(),
+    });
+  }, [active, onExportCapabilities, traces.length, onExportCsv]);
+
+  const analysisContent = (
+    <div className="space-y-3">
+      <section className="space-y-2 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5 text-[11px]">
+        <div className="font-semibold text-[var(--text-secondary)]">等效电路拟合</div>
+        <label className="grid gap-1 text-[var(--text-secondary)]">
+          电路预设
+          <select
+            className="cex-input h-7 text-[11px]"
+            value={model}
+            onChange={(event) => setModel(event.target.value as FitModel)}
+            disabled={busy}
+          >
+            {(Object.keys(modelNames) as FitModel[]).map((key) => (
+              <option value={key} key={key}>{modelNames[key]}</option>
+            ))}
+          </select>
+        </label>
+        <div className="rounded bg-[var(--bg-sidebar)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)]">
+          {file.models[model]}
         </div>
-        <ChiChart
-          view={view}
-          traces={traces}
-          filename={file.name.replace(/\.[^.]+$/, "") + "_" + view}
-          xRange={xRange}
-          equalAspect={equalAspect}
-        />
-        <div className="chi-axis-bar" role="group" aria-label="下轴范围设置">
-          <span>{view === "nyquist" ? "下轴 Z′ (Ω)" : "下轴 频率 (Hz)"}</span>
+        <div className="grid grid-cols-2 gap-1.5">
+          <label className="grid gap-0.5 text-[var(--text-secondary)]">
+            最低频 (Hz)
+            <input type="number" step="any" className="cex-input h-7 tabular-nums" value={lower} disabled={busy} onChange={(e) => setLower(e.target.value)} />
+          </label>
+          <label className="grid gap-0.5 text-[var(--text-secondary)]">
+            最高频 (Hz)
+            <input type="number" step="any" className="cex-input h-7 tabular-nums" value={upper} disabled={busy} onChange={(e) => setUpper(e.target.value)} />
+          </label>
+        </div>
+        {rangeInvalid && <p className="text-[var(--warning-text)]">最低频率应大于零，且低于最高频率。</p>}
+        <div className="flex items-center justify-between text-[var(--text-secondary)]">
+          <span className="tabular-nums">{numberLabel(frequencyLimits[0])}–{numberLabel(frequencyLimits[1])} Hz</span>
+          <button
+            type="button"
+            disabled={busy}
+            className="text-[var(--accent)] hover:underline"
+            onClick={() => { setLower(String(frequencyLimits[0])); setUpper(String(frequencyLimits[1])); }}
+          >
+            全频段
+          </button>
+        </div>
+        <label className="grid gap-1 text-[var(--text-secondary)]">
+          权重
+          <select className="cex-input h-7 text-[11px]" value={weighting} onChange={(e) => setWeighting(e.target.value as Weighting)} disabled={busy}>
+            <option value="modulus">按阻抗模值 |Z|</option>
+            <option value="uniform">等权</option>
+          </select>
+        </label>
+        <Button kind="primary" className="w-full justify-center" disabled={busy || rangeInvalid} onClick={() => void runFit()}>
+          {busy ? "正在拟合…" : "运行拟合"}
+        </Button>
+        {error && <p className="text-[var(--danger-text)]" role="alert">{error}</p>}
+      </section>
+
+      {fit && (
+        <section className="space-y-1.5 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5 text-[11px]" aria-label="拟合结果">
+          <div className="font-semibold text-[var(--text-secondary)]">拟合结果</div>
+          {draft && <p className="text-[var(--warning-text)]">设置已更改，当前显示上一次拟合结果。</p>}
+          <div className="flex items-baseline gap-2">
+            <strong className="text-[15px] tabular-nums text-[var(--text-primary)]">{numberLabel(fit.relativeRmse, 3)}%</strong>
+            <span className="text-[var(--text-secondary)]">相对均方根残差</span>
+          </div>
+          <p className="tabular-nums text-[var(--text-secondary)]">
+            {fit.count} 个频点 · {numberLabel(fit.range[0])}–{numberLabel(fit.range[1])} Hz
+          </p>
+          <dl className="space-y-1 border-t border-[var(--divider)] pt-1.5">
+            {fit.parameters.map(({ name, value, unit }) => (
+              <div key={name} className="flex justify-between gap-2">
+                <dt className="text-[var(--text-secondary)]">{name}</dt>
+                <dd className="tabular-nums text-[var(--text-primary)]">{numberLabel(value)} {unit}</dd>
+              </div>
+            ))}
+          </dl>
+          {fit.warnings.map((warning) => <p className="text-[var(--warning-text)]" key={warning}>{warning}</p>)}
+        </section>
+      )}
+
+      <section className="space-y-1.5 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5 text-[11px]">
+        <div className="flex items-center justify-between">
+          <span className="font-semibold text-[var(--text-secondary)]">
+            {view === "nyquist" ? "下轴 Z′ (Ω) 范围" : "下轴频率 (Hz) 范围"}
+          </span>
+          {(currentDraft.min !== "" || currentDraft.max !== "") && (
+            <button type="button" className="text-[var(--accent)] hover:underline" onClick={resetAxisDraft}>
+              全范围
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
           <input
             type="number"
             step="any"
             min={view === "nyquist" ? undefined : "0"}
             aria-label="下轴最小值"
             placeholder="自动"
+            className="cex-input h-7 tabular-nums"
             value={currentDraft.min}
             onChange={(event) => setAxisDraft("min", event.target.value)}
           />
-          <span>–</span>
           <input
             type="number"
             step="any"
             min={view === "nyquist" ? undefined : "0"}
             aria-label="下轴最大值"
             placeholder="自动"
+            className="cex-input h-7 tabular-nums"
             value={currentDraft.max}
             onChange={(event) => setAxisDraft("max", event.target.value)}
           />
-          {(currentDraft.min !== "" || currentDraft.max !== "") && (
-            <button type="button" className="chi-axis-reset" onClick={resetAxisDraft}>
-              全范围
-            </button>
+        </div>
+        {xRangeError && <p className="text-[var(--danger-text)]" role="alert">{xRangeError}</p>}
+      </section>
+
+      <FileInformation file={file} />
+    </div>
+  );
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          data-ec-l2-strip="chi-eis"
+          className="flex h-[38px] shrink-0 items-center gap-2 overflow-x-auto border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/55 px-3 text-[12px]"
+        >
+          <Segmented<View>
+            value={view}
+            onChange={(next) => { if (!(next === "residual" && !fit)) setView(next); }}
+            options={[
+              { value: "nyquist", label: "Nyquist" },
+              { value: "bode", label: "Bode" },
+              { value: "residual", label: "残差" },
+            ]}
+          />
+          {view !== "residual" && (
+            <>
+              <button
+                type="button"
+                aria-pressed={rawVisible}
+                onClick={() => setRawVisible(!rawVisible)}
+                className={
+                  rawVisible
+                    ? "h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                    : "h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                }
+              >
+                原始点
+              </button>
+              <button
+                type="button"
+                aria-pressed={Boolean(fit && fitVisible)}
+                disabled={!fit}
+                onClick={() => setFitVisible(!fitVisible)}
+                className={
+                  fit && fitVisible
+                    ? "h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)] disabled:opacity-45"
+                    : "h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] disabled:opacity-45"
+                }
+              >
+                拟合曲线
+              </button>
+            </>
           )}
           {view === "nyquist" && (
-            <label className="ml-auto">
-              <input
-                type="checkbox"
-                checked={equalAspect}
-                onChange={(event) => setEqualAspect(event.target.checked)}
-              />
-              保持横纵轴等比例
-            </label>
+            <button
+              type="button"
+              aria-pressed={equalAspect}
+              onClick={() => setEqualAspect((v) => !v)}
+              className={
+                equalAspect
+                  ? "h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                  : "h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+              }
+            >
+              等比例
+            </button>
           )}
-          {xRangeError && <span className="chi-axis-invalid" role="alert">{xRangeError}</span>}
+          <span className="flex-1" />
+          <button
+            type="button"
+            onClick={() => toggleInspector("analysis")}
+            className="hidden h-7 shrink-0 items-center gap-1 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)] lg:inline-flex"
+          >
+            <SlidersHorizontal size={11} />
+            <span>电路参数</span>
+          </button>
+          <Button
+            kind="primary"
+            className="h-7 shrink-0 px-2.5 text-[11px]"
+            disabled={busy || rangeInvalid}
+            onClick={() => void runFit()}
+          >
+            <RefreshCw size={12} className={busy ? "animate-spin" : ""} />
+            {busy ? "拟合中…" : "拟合"}
+          </Button>
         </div>
-        <div className="chi-figure-note">
-          {view === "nyquist" ? (equalAspect ? "横纵轴等比例" : "横纵轴自由比例") : view === "residual" ? "残差 = 拟合值 − 实测值" : "频率使用对数坐标"}
-          {fit && fitVisible && view !== "residual" && fit.count < file.pointCount && <span>淡蓝色为拟合频段外的原始点</span>}
+
+        <div className="flex min-h-0 flex-1 flex-col p-2">
+          <ChiChart
+            view={view}
+            traces={traces}
+            filename={fileDisplayName.replace(/\.[^.]+$/, "") + "_" + view}
+            xRange={xRange}
+            equalAspect={equalAspect}
+            paperPreview={paperViewMode}
+            hideFloatingButtons
+            onAxisTitleClick={openInspectorForAxis}
+            exportActionsRef={exportActionsRef}
+          />
         </div>
       </div>
-      <aside className="chi-settings" aria-label="EIS 拟合">
-        <section className="chi-section">
-          <h3>等效电路拟合</h3>
-          <label className="chi-field">电路预设
-            <select value={model} onChange={(event) => setModel(event.target.value as FitModel)} disabled={busy}>
-              {(Object.keys(modelNames) as FitModel[]).map((key) => <option value={key} key={key}>{modelNames[key]}</option>)}
-            </select>
-          </label>
-          <div className="chi-circuit">{file.models[model]}</div>
-          <div className="chi-range">
-            <label className="chi-field">最低频率 (Hz)
-              <input type="number" step="any" value={lower} disabled={busy} onChange={(event) => setLower(event.target.value)} />
-            </label>
-            <label className="chi-field">最高频率 (Hz)
-              <input type="number" step="any" value={upper} disabled={busy} onChange={(event) => setUpper(event.target.value)} />
-            </label>
-          </div>
-          {rangeInvalid && <p className="chi-warning">最低频率应大于零，且低于最高频率。</p>}
-          <div className="chi-range-line">
-            <span>{numberLabel(frequencyLimits[0])}–{numberLabel(frequencyLimits[1])} Hz 实测</span>
-            <button type="button" disabled={busy} onClick={() => {
-              setLower(String(frequencyLimits[0]));
-              setUpper(String(frequencyLimits[1]));
-            }}>全频段</button>
-          </div>
-          <label className="chi-field">权重
-            <select value={weighting} onChange={(event) => setWeighting(event.target.value as Weighting)} disabled={busy}>
-              <option value="modulus">按阻抗模值 |Z|</option>
-              <option value="uniform">等权</option>
-            </select>
-          </label>
-          <Button kind="primary" className="chi-fit-button" disabled={busy || rangeInvalid}
-            onClick={() => void runFit()}>{busy ? "正在拟合…" : "运行拟合"}</Button>
-          {error && <p className="chi-warning" role="alert">{error}</p>}
-        </section>
-        {fit && <section className="chi-section chi-results" aria-label="拟合结果">
-          <h3>拟合结果</h3>
-          {draft && <p className="chi-warning">设置已更改，当前显示上一次拟合结果。</p>}
-          <div className="chi-metric">
-            <strong>{numberLabel(fit.relativeRmse, 3)}%</strong><span>相对均方根残差</span>
-          </div>
-          <p>{fit.count} 个频点 · {numberLabel(fit.range[0])}–{numberLabel(fit.range[1])} Hz</p>
-          <dl className="chi-definition">
-            {fit.parameters.map(({ name, value, unit }) => <div key={name}><dt>{name}</dt><dd>{numberLabel(value)} {unit}</dd></div>)}
-          </dl>
-          {fit.warnings.map((warning) => <p className="chi-warning" key={warning}>{warning}</p>)}
-          {file.chiId == null && <p>未添加到样品：拟合结果只在本次打开期间保留。</p>}
-        </section>}
-        <FileInformation file={file} />
-      </aside>
+
+      <EcInspectorDrawer
+        viewKey="chi"
+        styleConfig={{ paletteMode: "categorical", hasY2: view === "bode" }}
+        analysisContent={analysisContent}
+        focusedChi={file}
+      />
     </div>
   );
 }
 
-/** 辰华 CV / EIS 多文件叠图对比视图：复用 ChiChart 与 eisTraces，支持从总览勾选集合直达并保留勾选返回。 */
+/** 辰华 CV / EIS 多文件叠图对比视图：复用统一左侧工作集与右侧 Inspector（零第二侧栏）。 */
 export function ChiCompareView({
   docs,
   selectedIds,
   compareSeq,
+  active = true,
+  onExportCapabilities,
 }: {
   docs: ChiFile[];
   selectedIds: string[] | null;
   compareSeq: number;
+  active?: boolean;
+  onExportCapabilities?: (caps: EcExportCapabilities) => void;
 }) {
   const overviewTarget = useSelectionStore((s) => s.overviewTarget);
+  const chiCheckedIds = useEcWorkspaceStore((s) => s.chiCheckedIds);
+  const setChiCheckedIds = useEcWorkspaceStore((s) => s.setChiCheckedIds);
+  const setSidebarTab = useEcWorkspaceStore((s) => s.setSidebarTab);
+  const aliases = useEcWorkspaceStore((s) => s.aliases);
+  const colorOverrides = useEcWorkspaceStore((s) => s.colorOverrides);
+  const catPalette = useEcWorkspaceStore((s) => s.plotStyle.categoricalPalette);
+  const paperViewMode = useEcWorkspaceStore((s) => s.paperViewMode);
+  const openInspectorForAxis = useEcWorkspaceStore((s) => s.openInspectorForAxis);
+  const exportActionsRef = useRef<EcChartExportActions | null>(null);
+
   const [technique, setTechnique] = useState<Technique>(() => {
     const firstPicked = selectedIds?.length ? docs.find((d) => d.id === selectedIds[0]) : docs[0];
     return firstPicked?.kind === "EIS" ? "EIS" : "CV";
   });
   const [eisView, setEisView] = useState<"nyquist" | "bode">("nyquist");
   const [equalAspect, setEqualAspect] = useState(true);
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => initialCheckedIds(selectedIds));
+  const lastSeqRef = useRef(compareSeq);
 
-  // 每次从外部重新发起 compare(ids) 时重置选中集合与技术类型；无显式 selectedIds 时保持不自动全选。
+  // 显式外部 compare(ids) 仍走白名单 initialCheckedIds(selectedIds)，绝不自动全选。
   useEffect(() => {
-    if (selectedIds) {
-      setCheckedIds(new Set(selectedIds));
-      const firstPicked = selectedIds.length ? docs.find((d) => d.id === selectedIds[0]) : undefined;
-      if (firstPicked) setTechnique(firstPicked.kind);
-    } else if (compareSeq > 0) {
-      setCheckedIds(new Set());
-    }
-    // 仅响应 compareSeq 变化，避免切换标签或关闭单文件时覆盖用户手动勾选
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [compareSeq]);
+    if (compareSeq === lastSeqRef.current) return;
+    lastSeqRef.current = compareSeq;
+    const whitelist = initialCheckedIds(selectedIds);
+    setChiCheckedIds([...whitelist]);
+    const firstPicked = selectedIds?.length ? docs.find((d) => d.id === selectedIds[0]) : undefined;
+    if (firstPicked) setTechnique(firstPicked.kind);
+  }, [compareSeq, selectedIds, docs, setChiCheckedIds]);
 
-  // 清理已关闭的文件 ID（新开 CHI 标签绝不自动勾选进来）
-  useEffect(() => {
-    const openSet = new Set(docs.map((d) => d.id));
-    setCheckedIds((prev) => pruneClosedCheckedIds(prev, openSet));
-  }, [docs]);
-
-  const candidates = useMemo(
-    () => docs.filter((doc) => doc.kind === technique),
-    [docs, technique],
-  );
+  const checkedSet = useMemo(() => new Set(chiCheckedIds), [chiCheckedIds]);
+  const candidates = useMemo(() => docs.filter((doc) => doc.kind === technique), [docs, technique]);
   const activeDocs = useMemo(
-    () => candidates.filter((doc) => checkedIds.has(doc.id)),
-    [candidates, checkedIds],
+    () => candidates.filter((doc) => checkedSet.has(doc.id)),
+    [candidates, checkedSet],
   );
   const cvCount = docs.filter((d) => d.kind === "CV").length;
   const eisCount = docs.filter((d) => d.kind === "EIS").length;
@@ -407,10 +720,12 @@ export function ChiCompareView({
   const traces = useMemo<Trace[]>(() => {
     const out: Trace[] = [];
     activeDocs.forEach((doc, idx) => {
-      const color = COMPARE_COLORS[idx % COMPARE_COLORS.length];
+      const docIdx = docs.findIndex((d) => d.id === doc.id);
+      const color = colorOverrides[doc.id] || sampleCategoricalStyle(catPalette, docIdx >= 0 ? docIdx : idx).color;
+      const label = aliases[doc.id]?.trim() || doc.name;
       if (technique === "CV" && doc.kind === "CV") {
         out.push({
-          name: doc.name,
+          name: label,
           color,
           data: doc.points.map(([potential, current]) => [potential, current * 1_000]),
         });
@@ -420,165 +735,152 @@ export function ChiCompareView({
           out.push({
             ...trace,
             name: eisView === "bode"
-              ? `${doc.name}${trace.axis === 1 ? " · 相位" : " · |Z|"}`
-              : doc.name,
+              ? `${label}${trace.axis === 1 ? " · 相位" : " · |Z|"}`
+              : label,
             color,
           });
         }
       }
     });
     return out;
-  }, [activeDocs, technique, eisView]);
+  }, [activeDocs, docs, technique, eisView, aliases, colorOverrides, catPalette]);
 
   const chartView: View = technique === "CV" ? "cv" : eisView;
 
-  function toggleDoc(id: string) {
-    setCheckedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
+  useEffect(() => {
+    if (!active || !onExportCapabilities) return;
+    onExportCapabilities({
+      canQuickImage: traces.length > 0,
+      onQuickPng: () => void exportActionsRef.current?.quickPng(),
+      onQuickSvg: () => void exportActionsRef.current?.quickSvg(),
+      canPublication: traces.length > 0,
+      onPublication: () => exportActionsRef.current?.openPublication(),
     });
-  }
+  }, [active, onExportCapabilities, traces.length]);
+
+  const analysisContent = (
+    <div className="space-y-2.5 text-[11px]">
+      <div className="space-y-1.5 rounded-[var(--radius-panel)] border border-[var(--divider)] bg-[var(--bg-panel)] p-2.5">
+        <div className="flex items-center justify-between">
+          <span className="font-semibold text-[var(--text-secondary)]">对比文件管理</span>
+          <span className="tabular-nums text-[var(--text-tertiary)]">
+            已选 {activeDocs.length}/{candidates.length}
+          </span>
+        </div>
+        <div className="flex gap-1.5">
+          <Button
+            kind="secondary"
+            className="h-6 flex-1 justify-center text-[11px]"
+            disabled={candidates.length === 0}
+            onClick={() => setChiCheckedIds(candidates.map((d) => d.id))}
+          >
+            {t.ecPlot.compare.selectAll}
+          </Button>
+          <Button
+            kind="ghost"
+            className="h-6 flex-1 justify-center text-[11px]"
+            onClick={() => setChiCheckedIds([])}
+          >
+            {t.ecPlot.compare.clear}
+          </Button>
+        </div>
+        <p className="text-[var(--text-tertiary)]">
+          可在左侧「工作集」自由勾选或取消任意 CV / EIS 文件。
+        </p>
+      </div>
+    </div>
+  );
 
   return (
-    <div className="chi-workspace">
-      <div className="chi-analysis h-full min-h-0 flex-1">
-        <div className="chi-figure min-w-0">
-          <div className="chi-figure-heading flex-wrap gap-2">
-            <div className="flex items-center gap-2">
-              {overviewTarget && (
-                <Button kind="ghost" className="h-7 px-2 text-[11px]" onClick={() => openHubOverview({ entry: "hub", testFilter: technique === "EIS" ? "eis" : "cv" })}>
-                  <ArrowLeft size={13} /> 返回总览
-                </Button>
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          data-ec-l2-strip="chi-compare"
+          className="flex h-[38px] shrink-0 items-center gap-2 overflow-x-auto border-b border-[var(--divider)] bg-[var(--bg-sidebar)]/55 px-3 text-[12px]"
+        >
+          {overviewTarget && (
+            <Button
+              kind="ghost"
+              className="h-7 shrink-0 px-2 text-[11px]"
+              onClick={() => openHubOverview({ entry: "hub", testFilter: technique === "EIS" ? "eis" : "cv" })}
+            >
+              <ArrowLeft size={12} /> 返回总览
+            </Button>
+          )}
+          <Segmented<Technique>
+            value={technique}
+            onChange={setTechnique}
+            options={[
+              { value: "CV", label: `CV 伏安 (${cvCount})` },
+              { value: "EIS", label: `EIS 阻抗 (${eisCount})` },
+            ]}
+          />
+          {technique === "EIS" && (
+            <>
+              <Segmented<"nyquist" | "bode">
+                value={eisView}
+                onChange={setEisView}
+                options={[
+                  { value: "nyquist", label: "Nyquist" },
+                  { value: "bode", label: "Bode" },
+                ]}
+              />
+              {eisView === "nyquist" && (
+                <button
+                  type="button"
+                  aria-pressed={equalAspect}
+                  onClick={() => setEqualAspect((v) => !v)}
+                  className={
+                    equalAspect
+                      ? "h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--accent)] bg-[var(--selected)] px-2 text-[11px] font-medium text-[var(--accent)]"
+                      : "h-7 shrink-0 rounded-[var(--radius-button)] border border-[var(--divider)] bg-[var(--bg-panel)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                  }
+                >
+                  等比例
+                </button>
               )}
-              <h3 className="text-[13px] font-semibold">
-                {technique === "CV" ? "CV 多文件叠图对比" : `EIS 多文件叠图对比（${eisView === "nyquist" ? "Nyquist" : "Bode"}）`}
-              </h3>
-            </div>
-            <div className="flex items-center gap-2">
-              {technique === "EIS" && (
-                <>
-                  <Segmented<"nyquist" | "bode">
-                    value={eisView}
-                    onChange={setEisView}
-                    options={[
-                      { value: "nyquist", label: "Nyquist" },
-                      { value: "bode", label: "Bode" },
-                    ]}
-                  />
-                  {eisView === "nyquist" && (
-                    <label className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-                      <input type="checkbox" checked={equalAspect} onChange={(e) => setEqualAspect(e.target.checked)} />
-                      等比例
-                    </label>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-          {activeDocs.length > 0 && (
-            <div className="chi-legend flex-wrap gap-x-3 gap-y-1 border-b border-[var(--divider)] px-3 py-1.5 text-[11px]">
-              {activeDocs.map((doc, idx) => (
-                <span key={doc.id} className="inline-flex items-center gap-1.5">
-                  <i
-                    className="inline-block h-2 w-3 rounded-[1px]"
-                    style={{ backgroundColor: COMPARE_COLORS[idx % COMPARE_COLORS.length] }}
-                  />
-                  <span>{doc.filename}</span>
-                </span>
-              ))}
+            </>
+          )}
+          <span className="flex-1" />
+          <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-secondary)]">
+            已勾 {activeDocs.length} / {candidates.length}
+          </span>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col p-2">
+          {traces.length ? (
+            <ChiChart
+              view={chartView}
+              traces={traces}
+              equalAspect={equalAspect}
+              paperPreview={paperViewMode}
+              hideFloatingButtons
+              onAxisTitleClick={openInspectorForAxis}
+              exportActionsRef={exportActionsRef}
+              filename={`辰华${technique}多文件对比_${chartView}`}
+            />
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center gap-2.5 p-6 text-center">
+              <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                {t.ecPlot.compare.emptyChiTitle}
+              </div>
+              <div className="text-[12px] text-[var(--text-secondary)]">
+                已打开 {candidates.length} 个 {technique} 文件 · 在左侧工作集勾选即刻叠加
+              </div>
+              <Button kind="secondary" onClick={() => setSidebarTab("workset")}>
+                打开左侧工作集勾选
+              </Button>
             </div>
           )}
-          <div className="min-h-0 flex-1">
-            {traces.length ? (
-              <ChiChart
-                view={chartView}
-                traces={traces}
-                equalAspect={equalAspect}
-                filename={`辰华${technique}多文件对比_${chartView}`}
-              />
-            ) : (
-              <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
-                <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                  {t.ecPlot.compare.emptyChiTitle}
-                </div>
-                <div className="text-[11px] text-[var(--text-secondary)]">
-                  已打开 {candidates.length} 个 {technique} 文件 · 勾选即刻叠加，避免无关曲线干扰
-                </div>
-              </div>
-            )}
-          </div>
         </div>
-        <aside className="chi-settings" aria-label="选择叠图文件">
-          <section className="chi-section space-y-2">
-            <h3>技术类型</h3>
-            <Segmented<Technique>
-              value={technique}
-              onChange={setTechnique}
-              options={[
-                { value: "CV", label: `CV (${cvCount})` },
-                { value: "EIS", label: `EIS (${eisCount})` },
-              ]}
-            />
-          </section>
-          <section className="chi-section space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <h3>对比文件</h3>
-              <div className="flex items-center gap-2 text-[11px]">
-                <span className="text-[var(--text-secondary)]">
-                  已选 {activeDocs.length}/{candidates.length}
-                </span>
-                {candidates.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      className="text-[var(--accent)] hover:underline"
-                      onClick={() => setCheckedIds(new Set(candidates.map((d) => d.id)))}
-                    >
-                      {t.ecPlot.compare.selectAll}
-                    </button>
-                    <button
-                      type="button"
-                      className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
-                      onClick={() => setCheckedIds(new Set())}
-                    >
-                      {t.ecPlot.compare.clear}
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-            {candidates.length === 0 ? (
-              <p className="text-[12px] text-[var(--text-secondary)]">当前没有已打开的 {technique} 文件</p>
-            ) : (
-              <div className="space-y-1">
-                {candidates.map((doc) => {
-                  const checked = checkedIds.has(doc.id);
-                  const activeIdx = activeDocs.findIndex((item) => item.id === doc.id);
-                  return (
-                    <label
-                      key={doc.id}
-                      title={doc.path}
-                      className="flex cursor-pointer items-center gap-2 rounded-[var(--radius-input)] border border-[var(--divider)] px-2 py-1.5 text-[12px] hover:bg-[var(--hover)]"
-                    >
-                      <input type="checkbox" checked={checked} onChange={() => toggleDoc(doc.id)} />
-                      {activeIdx >= 0 && (
-                        <i
-                          className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
-                          style={{ backgroundColor: COMPARE_COLORS[activeIdx % COMPARE_COLORS.length] }}
-                        />
-                      )}
-                      <span className="min-w-0 flex-1 truncate">{doc.filename}</span>
-                      <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">{doc.pointCount} 点</span>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        </aside>
       </div>
+
+      <EcInspectorDrawer
+        viewKey="chi"
+        styleConfig={{ paletteMode: "categorical", hasY2: technique === "EIS" && eisView === "bode" }}
+        analysisContent={analysisContent}
+        focusedChi={activeDocs[0] ?? candidates[0] ?? null}
+      />
     </div>
   );
 }

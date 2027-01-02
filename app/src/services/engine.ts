@@ -30,6 +30,7 @@ import type {
   TrashKind,
   TrashListResult,
 } from "../types/engine";
+import type { CexDocument } from "../features/echem/cex/model";
 import { mockEcFolder } from "./mockEcFolder";
 import { mockHub } from "./mockHub";
 import type {
@@ -487,24 +488,47 @@ const mockTrash: TrashItem[] = [];
  *  domain.high_ni.get 读回,行为与引擎的 domain_results 表一致。 */
 const mockDomainCache = new Map<number, HighNiResult>();
 const mockRenamed = new Map<string, string>();
-const mockCexDocs = new Map<string, {
-  id: string;
-  sha256: string;
-  filename: string;
-  path: string;
-  name: string;
-  cellId: number | null;
-  sampleId: number | null;
-  counts: { cycles: number; steps: number; records: number };
-  channel: string;
-  barcode: string;
-  batch: string;
-  note: string;
-  massMg: number | null;
-  startTime: string;
-  endTime: string;
-  programs: { name: string; startTime: string }[];
-}>();
+// 同一份模拟逐圈数据供表格、经典图和对比图使用，效率已经是百分数。
+function mockCycle(id: string, n: number, baseline = 4) {
+  const doc = mockCexDocs.get(id);
+  const mg = doc?.massMg;
+  const nominal = 205 - 6 * (Number(doc?.channel.split("_").pop() ?? 1) - 1);
+  const decay = (c: number) => 1 - (c - 1) * 0.0012;
+  const efficiency = n === 1 ? 86.5 : 99.4;
+  const discharge = nominal * decay(n) * (mg ?? 1.85) / 1000;
+  const charge = discharge * 100 / efficiency;
+  return {
+    charge, discharge, efficiency,
+    specificCharge: mg ? charge * 1000 / mg : null,
+    specificDischarge: mg ? discharge * 1000 / mg : null,
+    retention: n < baseline ? null : decay(n) / decay(baseline) * 100,
+  };
+}
+
+function mockStep(id: string, number: number) {
+  const cycle = Math.ceil(number / 4);
+  const row = mockCycle(id, cycle);
+  const charging = number % 4 === 1;
+  const rest = number % 2 === 0;
+  const capacity = rest ? 0 : charging ? row.charge : row.discharge;
+  const current = rest ? 0 : charging ? capacity : -capacity;
+  return { number, cycle, mode: rest ? "静置" : charging ? "恒流充电" : "恒流放电",
+    firstRecord: (number - 1) * 50, recordCount: 50, seconds: rest ? 60 : 3600,
+    capacity, specificCapacity: rest ? 0 : charging ? row.specificCharge : row.specificDischarge,
+    energy: capacity * (charging ? 3.86 : 3.76), startV: charging || rest ? 2.8 : 4.3,
+    endV: charging ? 4.3 : 2.8, startI: current, endI: current };
+}
+
+function mockRecordAt(id: string, number: number) {
+  const step = mockStep(id, Math.ceil(number / 50));
+  const fraction = ((number - 1) % 50) / 49;
+  return { number, time: (number - 1) * 36, stepTime: step.seconds * fraction,
+    current: step.startI, capacity: step.capacity * fraction, energy: step.energy * fraction,
+    specificCapacity: step.specificCapacity == null ? null : step.specificCapacity * fraction,
+    voltage: step.startV + (step.endV - step.startV) * fraction };
+}
+
+const mockCexDocs = new Map<string, CexDocument>();
 
 const mockProfiles: MaterialProfile[] = [
   {
@@ -537,7 +561,17 @@ async function mockCommand(
 ): Promise<EngineResponse<unknown>> {
   await new Promise((r) => setTimeout(r, 15)); // 模拟引擎往返
   const folder = mockEcFolder(cmd, payload);
-  if (folder) return folder;
+  if (folder) {
+    // 文件夹 mock 优先处理打开和关闭。同步相同的文档身份与质量供 plot / compare 读取。
+    if (cmd === "cex.open" && folder.ok) {
+      const doc = folder.data as CexDocument;
+      const existing = mockCexDocs.get(doc.id);
+      if (existing) return ok(existing);
+      mockCexDocs.set(doc.id, doc);
+    }
+    if (cmd === "cex.close") mockCexDocs.delete(String(payload.id));
+    return folder;
+  }
   const hub = mockHub(cmd, payload);
   if (hub) return hub;
   switch (cmd) {
@@ -970,34 +1004,38 @@ async function mockCommand(
       mockCexDocs.set(id, next);
       return ok(next);
     }
+    case "cex.locate": {
+      const id = String(payload.id);
+      const number = Number(payload.number);
+      const step = mockStep(id, Math.ceil(number / 50));
+      return ok({ cycle: step.cycle, step, record: mockRecordAt(id, number) });
+    }
     case "cex.page": {
       const level = String(payload.level ?? "cycles");
       const start = Number(payload.start ?? 0);
       const count = Number(payload.count ?? 50);
       const id = String(payload.id ?? "");
       const doc = mockCexDocs.get(id);
-      const total = level === "cycles" ? (doc?.counts.cycles ?? 100) : level === "steps" ? 300 : 12000;
+      const total = level === "cycles" ? (doc?.counts.cycles ?? 100) : level === "steps" ? (doc?.counts.steps ?? 400) : (doc?.counts.records ?? 20000);
       const end = Math.min(total, start + count);
       const rows = Array.from({ length: Math.max(0, end - start) }, (_, offset) => {
         const num = start + offset + 1;
-        const decay = 1 - (num - 1) * 0.0012;
-        const sqDis = Number((205 * decay).toFixed(2));
-        const sqChg = Number((sqDis / 0.994).toFixed(2));
-        const mass = doc?.massMg ?? 1.85;
-        const qDis = Number((sqDis * mass / 1000).toFixed(4));
-        const qChg = Number((sqChg * mass / 1000).toFixed(4));
+        if (level === "steps") return mockStep(id, num);
+        if (level === "records") return mockRecordAt(id, num);
+        const row = mockCycle(id, num);
+        const { charge: qChg, discharge: qDis } = row;
         return {
           number: num,
-          firstStep: (num - 1) * 3 + 1,
-          stepCount: 3,
-          firstRecord: (num - 1) * 120 + 1,
-          recordCount: 120,
+          firstStep: (num - 1) * 4,
+          stepCount: 4,
+          firstRecord: (num - 1) * 200,
+          recordCount: 200,
           qCharge: qChg,
           qDischarge: qDis,
-          sqCharge: doc?.massMg == null ? null : sqChg,
-          sqDischarge: doc?.massMg == null ? null : sqDis,
-          efficiency: 99.4,
-          retention: Number((decay * 100).toFixed(2)),
+          sqCharge: row.specificCharge,
+          sqDischarge: row.specificDischarge,
+          efficiency: row.efficiency,
+          retention: row.retention,
           eCharge: Number((qChg * (3.86 + (num - 1) * 0.0005)).toFixed(4)),
           eDischarge: Number((qDis * (3.76 - (num - 1) * 0.0006)).toFixed(4)),
           chargeTime: 3600,
@@ -1086,10 +1124,34 @@ async function mockCommand(
           overlay: { cycles, totalInRange: cycles.length, sampled: false, custom: true },
         });
       }
-      const pts = Array.from({ length: 40 }, (_, i) => [i * 90, 3.2 + Math.sin(i / 6) * 0.55 + 0.5, i + 1]);
-      return ok({
-        series: [{ id: "voltage", name: "电压", points: pts, axis: 0, dashed: false }],
-      });
+      const first = Number(payload.first ?? 1);
+      const last = Number(payload.last ?? total);
+      if (kind === "cycles" || kind === "specificCycles") {
+        const baseCycle = Number(payload.baseCycle ?? 4);
+        if (!Number.isInteger(baseCycle) || baseCycle < 1 || baseCycle > total) return fail("基准圈超出范围");
+        const specific = kind === "specificCycles";
+        const rows = Array.from({ length: last - first + 1 }, (_, i) => mockCycle(id, first + i, baseCycle));
+        const keys = [specific ? "specificCharge" : "charge", specific ? "specificDischarge" : "discharge", "efficiency", "retention"] as const;
+        const names = ["充电", "放电", "库仑效率", "容量保持率"];
+        return ok({ series: keys.map((key, i) => ({ id: key, name: names[i], axis: i < 2 ? 0 : 1, dashed: false,
+          points: rows.map((row, j) => [first + j, row[key], null]) })),
+          retention: { baseCycle, autoBaseCycle: 4, reason: `基准第 ${baseCycle} 圈`, value: rows[rows.length - 1]?.retention } });
+      }
+      if (kind === "steps") {
+        const rows = Array.from({ length: (last - first + 1) * 4 }, (_, i) => mockStep(id, (first - 1) * 4 + i + 1));
+        return ok({ series: (["capacity", "energy"] as const).map((key, axis) => ({
+          id: key, name: axis ? "工步能量" : "工步容量", axis, dashed: false,
+          points: rows.map((row) => [row.number, row[key], null]),
+        })) });
+      }
+      const start = Number(payload.recordStart ?? (first - 1) * 200);
+      const end = Number(payload.recordEnd ?? last * 200);
+      const stride = Math.max(1, Math.ceil((end - start) / 4000));
+      const rows = Array.from({ length: Math.ceil((end - start) / stride) }, (_, i) => mockRecordAt(id, start + i * stride + 1));
+      return ok({ series: (["voltage", "current"] as const).map((key, axis) => ({
+        id: key, name: axis ? "电流" : "电压", axis, dashed: false,
+        points: rows.map((row) => [row.time, row[key], row.number]),
+      })) });
     }
     case "cex.dqdv": {
       const id = String(payload.id ?? "");
@@ -1183,7 +1245,119 @@ async function mockCommand(
     case "cex.dqdv_export_origin":
     case "cex.export_vq_origin":
     case "cex.compare_export_origin":
+    case "cex.export_rate_origin":
       return ok({ path: String(payload.path || "origin.csv"), rows: 100 });
+    case "cex.rate_profile": {
+      const rawSources = (payload.sources as { id: string; label?: string }[] | undefined) ?? [];
+      const metric = String(payload.metric ?? "specificDischarge");
+      const disconnect = payload.disconnect !== false;
+      const stagesTemplate = [
+        { label: "0.2C", rateC: 0.2, start: 1, end: 5, factor: 1.0, visit: 1 },
+        { label: "0.5C", rateC: 0.5, start: 6, end: 10, factor: 0.94, visit: 1 },
+        { label: "1C", rateC: 1, start: 11, end: 15, factor: 0.88, visit: 1 },
+        { label: "2C", rateC: 2, start: 16, end: 20, factor: 0.81, visit: 1 },
+        { label: "5C", rateC: 5, start: 21, end: 25, factor: 0.71, visit: 1 },
+        { label: "0.2C", rateC: 0.2, start: 26, end: 30, factor: 0.97, visit: 2 },
+      ];
+      const stageBands = stagesTemplate.map((st, idx) => ({
+        stageIndex: idx,
+        stageKey: `${st.label}#${st.visit}`,
+        label: st.label,
+        rateC: st.rateC,
+        cycleStart: st.start,
+        cycleEnd: st.end,
+        midCycle: (st.start + st.end) / 2,
+      }));
+      const sources: unknown[] = [];
+      const series: unknown[] = [];
+      rawSources.forEach((src, sIdx) => {
+        const doc = mockCexDocs.get(src.id);
+        const label = src.label || doc?.name || `Cell ${sIdx + 1}`;
+        const hasMass = doc ? doc.massMg != null : true;
+        const mass = doc?.massMg ?? 1.95;
+        const baseQ = 208 + sIdx * 5.5;
+        const stages = stagesTemplate.map((st, idx) => {
+          const cycles = Array.from({ length: st.end - st.start + 1 }, (_, k) => {
+            const c = st.start + k;
+            const sq = Number((baseQ * (st.factor + sIdx * 0.015) * (1 - k * 0.003)).toFixed(2));
+            const q = Number(((sq * mass) / 1000).toFixed(4));
+            return {
+              cycle: c,
+              rateC: st.rateC,
+              qDischarge: q,
+              sqDischarge: hasMass ? sq : null,
+              efficiency: 99.4,
+            };
+          });
+          const sqVals = cycles.map((c) => c.sqDischarge).filter((v): v is number => v != null);
+          const qVals = cycles.map((c) => c.qDischarge);
+          return {
+            stageIndex: idx,
+            stageKey: `${st.label}#${st.visit}`,
+            rateC: st.rateC,
+            label: st.label,
+            visit: st.visit,
+            cycleStart: st.start,
+            cycleEnd: st.end,
+            cycleCount: cycles.length,
+            midCycle: (st.start + st.end) / 2,
+            cycles,
+            meanSqDischarge: sqVals.length ? sqVals.reduce((a, b) => a + b, 0) / sqVals.length : null,
+            meanQDischarge: qVals.reduce((a, b) => a + b, 0) / qVals.length,
+            lastSqDischarge: sqVals.length ? sqVals[sqVals.length - 1] : null,
+            lastQDischarge: qVals[qVals.length - 1],
+          };
+        });
+        sources.push({
+          id: src.id,
+          name: label,
+          filename: doc?.filename ?? `${label}.cex`,
+          channel: doc?.channel ?? `CH0${sIdx + 1}`,
+          massMg: doc?.massMg ?? mass,
+          hasMass,
+          hasRateProfile: true,
+          reason: "识别到 6 段连续原生倍率阶梯（5 个倍率档）",
+          stages,
+        });
+        const baseVal = stages[0].meanSqDischarge ?? stages[0].meanQDischarge ?? 200;
+        const pts: [number, number | null, number | null][] = [];
+        stages.forEach((st, idx) => {
+          if (disconnect && idx > 0 && pts.length) {
+            pts.push([(pts[pts.length - 1][0] + st.cycles[0].cycle) / 2, null, null]);
+          }
+          for (const cyc of st.cycles) {
+            const v = metric === "specificDischarge"
+              ? cyc.sqDischarge
+              : metric === "discharge"
+                ? cyc.qDischarge
+                : cyc.sqDischarge != null
+                  ? Number(((cyc.sqDischarge / baseVal) * 100).toFixed(2))
+                  : null;
+            pts.push([cyc.cycle, v, null]);
+          }
+        });
+        if (pts.some((p) => p[1] != null)) {
+          series.push({
+            id: `${src.id}:rate`,
+            group: src.id,
+            name: label,
+            axis: 0,
+            dashed: false,
+            points: pts,
+          });
+        }
+      });
+      return ok({
+        metric,
+        metricLabel: metric === "specificDischarge" ? "放电比容量" : metric === "discharge" ? "放电容量" : "相对首档保持率",
+        metricUnit: metric === "specificDischarge" ? "mAh/g" : metric === "discharge" ? "mAh" : "%",
+        disconnect,
+        hasAnyRate: sources.length > 0,
+        stageBands,
+        sources,
+        series,
+      });
+    }
     case "cex.dll_info":
       return ok({
         configuredPath: "",
@@ -1455,86 +1629,62 @@ async function mockCommand(
     case "cex.gitt_export":
       return ok({ path: String(payload.path || "cex_gitt.csv"), rows: 48 });
     case "cex.compare": {
-      const sources = (payload.sources as { id: string; cycles?: string }[] | undefined) ?? [];
+      const sources = (payload.sources as { id: string; cycles?: string; baseCycle?: number }[] | undefined) ?? [];
       if (payload.mode === "cycling") {
-        const metric = String(payload.metric ?? "specificDischarge");
+        const names = { specificCharge: "充电比容量", specificDischarge: "放电比容量", charge: "充电容量",
+          discharge: "放电容量", efficiency: "库仑效率", retention: "容量保持率" };
+        type Metric = keyof typeof names;
+        const metric = (payload.metric ?? "specificDischarge") as Metric;
+        const unit = (key: Metric) => key === "efficiency" || key === "retention" ? "%" : key.startsWith("specific") ? "mAh/g" : "mAh";
         const alignFromBase = Boolean(payload.alignFromBase);
         const hideActivation = Boolean(payload.hideActivation) && !alignFromBase;
-        const showEfficiency = Boolean(payload.showEfficiency);
-        const unit = metric === "retention" || metric === "efficiency"
-          ? "%"
-          : metric === "discharge" || metric === "charge"
-            ? "mAh"
-            : "mAh/g";
-        const label = metric === "retention"
-          ? "容量保持率"
-          : metric === "efficiency"
-            ? "库仑效率"
-            : metric === "specificCharge"
-              ? "充电比容量"
-              : "放电比容量";
-        const startIdx = alignFromBase || hideActivation ? 3 : 0;
-        const xOffset = alignFromBase ? 3 : 0;
-        const series = sources.flatMap((src, idx) => {
+        const showCharge = Boolean(payload.showCharge) && (metric === "specificDischarge" || metric === "discharge");
+        const showEfficiency = Boolean(payload.showEfficiency) && unit(metric) !== "%";
+        const showRetention = Boolean(payload.showRetention) && unit(metric) !== "%";
+        const keys = [metric];
+        if (showCharge) keys.push(metric === "specificDischarge" ? "specificCharge" : "charge");
+        if (showEfficiency) keys.push("efficiency");
+        if (showRetention) keys.push("retention");
+        const series = [];
+        const summaryRows = [];
+        for (const src of sources) {
           const doc = mockCexDocs.get(src.id);
-          const name = doc?.name ?? `Mock-${idx + 1}`;
-          const baseVal = 192 - idx * 7;
-          const pts = Array.from({ length: 50 - startIdx }, (_, k) => {
-            const rawIdx = startIdx + k;
-            const cyc = rawIdx - xOffset + 1;
-            const y = metric === "retention"
-              ? 100 - k * (0.15 + idx * 0.05)
-              : metric === "efficiency"
-                ? 99.6
-                : baseVal * (1 - k * (0.0015 + idx * 0.0005));
-            return [cyc, Number(y.toFixed(2)), null];
-          });
-          const main = { id: `${src.id}:${metric}`, name, points: pts, axis: 0, dashed: false, group: src.id };
-          if (!showEfficiency) return [main];
-          const ce = {
-            id: `${src.id}:ce`,
-            name: `${name} · 库仑效率`,
-            points: pts.map(([c]) => [c, 99.6, null]),
-            axis: 1,
-            dashed: true,
-            group: src.id,
-          };
-          return [main, ce];
-        });
-        const summaryRows = sources.map((src, idx) => {
-          const doc = mockCexDocs.get(src.id);
-          const name = doc?.name ?? `Mock-${idx + 1}`;
-          return {
-            id: src.id,
-            filename: doc?.filename ?? `Mock-${idx + 1}.cex`,
-            name,
-            channel: doc?.channel ?? `001_${idx + 1}`,
-            totalCycles: doc?.counts.cycles ?? 50,
-            massMg: doc?.massMg ?? 1.85,
-            baseCycle: 4,
-            autoBaseCycle: 4,
-            baseReason: "已跳过前 3 圈活化，基准第 4 圈",
-            ice: 86.5 - idx,
-            baseSqDischarge: 192 - idx * 7,
-            baseQDischarge: (192 - idx * 7) * 0.00185,
-            endCycle: 50,
-            endSqDischarge: (192 - idx * 7) * (1 - 0.075 - idx * 0.02),
-            endQDischarge: (192 - idx * 7) * (1 - 0.075 - idx * 0.02) * 0.00185,
-            retention: 92.5 - idx * 2,
-            meanEfficiency: 99.6,
-          };
-        });
-        return ok({
-          mode: "cycling",
-          metric,
-          metricLabel: label,
-          metricUnit: unit,
-          showEfficiency,
-          alignFromBase,
-          hideActivation,
-          series,
-          summaryRows,
-        });
+          if (!doc) return fail("文件未打开");
+          const baseCycle = src.baseCycle ?? 4;
+          const total = doc.counts.cycles;
+          if (!Number.isInteger(baseCycle) || baseCycle < 1 || baseCycle > total) return fail("基准圈超出范围");
+          const cycles = new Set<number>();
+          const expr = src.cycles || String(payload.cycles || `1-${total}`);
+          for (const token of expr.split(/[,，+]/)) {
+            const m = /^(r?\d+)(?:-(r?\d+))?(?:s(\d+))?$/.exec(token.trim());
+            if (!m) return fail("圈段格式有误");
+            const numberOf = (v: string) => v.startsWith("r") ? total + 1 - Number(v.slice(1)) : Number(v);
+            const first = numberOf(m[1]);
+            const last = numberOf(m[2] ?? m[1]);
+            const step = Number(m[3] ?? 1);
+            if (first < 1 || last > total || last < first || !step) return fail("圈段超出范围");
+            for (let n = first; n <= last; n += step) cycles.add(n);
+          }
+          const rows = [...cycles].filter((n) => !(alignFromBase || hideActivation) || n >= baseCycle)
+            .map((n) => ({ n, ...mockCycle(src.id, n, baseCycle) }));
+          for (const key of keys) {
+            if (!rows.some((row) => row[key] != null)) continue;
+            const axis = key !== metric && unit(key) === "%" ? 1 : 0;
+            const ce = axis === 1 && key === "efficiency";
+            series.push({ id: `${src.id}:${ce ? "ce" : key}`, name: doc.name, group: src.id, axis, dashed: ce,
+              metric: key, metricLabel: names[key], metricUnit: unit(key),
+              points: rows.map((row) => [alignFromBase ? row.n - baseCycle + 1 : row.n, row[key], null]) });
+          }
+          const baseRow = mockCycle(src.id, baseCycle);
+          const end = rows[rows.length - 1];
+          summaryRows.push({ id: doc.id, filename: doc.filename, name: doc.name, channel: doc.channel,
+            totalCycles: total, massMg: doc.massMg, baseCycle, autoBaseCycle: 4, baseReason: `基准第 ${baseCycle} 圈`,
+            ice: mockCycle(doc.id, 1).efficiency, baseSqDischarge: baseRow.specificDischarge, baseQDischarge: baseRow.discharge,
+            endCycle: end?.n ?? null, endSqDischarge: end?.specificDischarge ?? null, endQDischarge: end?.discharge ?? null,
+            retention: end?.retention ?? null, meanEfficiency: end && end.n >= baseCycle ? 99.4 : null });
+        }
+        return ok({ mode: "cycling", metric, metricLabel: names[metric], metricUnit: unit(metric),
+          showCharge, showEfficiency, showRetention, alignFromBase, hideActivation, series, summaryRows });
       }
       const dir = String(payload.direction ?? "both");
       const vqSeries: unknown[] = [];
@@ -1733,7 +1883,7 @@ async function mockCommand(
         path: String(payload.path ?? "mock_backup.xrdpkg"),
         manifest: {
           formatVersion: 1,
-          appVersion: "0.8.0",
+          appVersion: "0.8.1",
           scope: "library",
           exportedAt: new Date().toISOString(),
           includeTrash: false,

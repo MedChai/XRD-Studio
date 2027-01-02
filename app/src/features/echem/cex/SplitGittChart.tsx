@@ -1,16 +1,17 @@
 /** GITT 左右双联图（左充电 / 右放电），与出版导出共用同一套双面板坐标轴语义。 */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import * as echarts from "echarts";
 import { chartInitOptions, chartResizeObserver, useChartTheme } from "../../plot/chartLifecycle";
 import { Download } from "lucide-react";
 import { t } from "../../../i18n";
 import { exportEcFigure, exportFigureSvg } from "../../../services/exports";
+import { useUiStore } from "../../../stores";
 import { paddedValueBounds, resolveXBounds, visibleYBounds, type AxisRange } from "../../plot/axisBounds";
-import { buildSplitEcFigure } from "../../plot/publication";
+import { buildSplitEcFigure, renderFigurePng, renderFigureSvg } from "../../plot/publication";
 import { PublicationDialog } from "../../plot/PublicationDialog";
 import { legendSelection } from "../ecExportView";
-import type { EcChartMode, EcSeries } from "../EcLineChart";
+import type { EcChartExportActions, EcChartMode, EcSeries } from "../EcLineChart";
 
 function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -51,6 +52,9 @@ export function SplitGittChart({
   xRange,
   exportName,
   figureMetadata,
+  paperPreview = false,
+  hideFloatingExport = false,
+  exportActionsRef,
   onRecord,
 }: {
   chargeSeries: EcSeries[];
@@ -64,6 +68,9 @@ export function SplitGittChart({
   xRange?: AxisRange;
   exportName?: string;
   figureMetadata?: Record<string, unknown>;
+  paperPreview?: boolean;
+  hideFloatingExport?: boolean;
+  exportActionsRef?: MutableRefObject<EcChartExportActions | null>;
   onRecord?: (step: number, seriesName: string, side: "charge" | "discharge") => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -153,10 +160,12 @@ export function SplitGittChart({
     const chart = chartRef.current;
     if (!chart) return;
     const accent = cssVar("--accent");
-    const axisLineColor = cssVar("--plot-axis");
-    const textSecondary = cssVar("--text-secondary");
-    const textTertiary = cssVar("--text-tertiary");
-    const textPrimary = cssVar("--text-primary");
+    const paperInk = cssVar("--paper-ink") || "#111111";
+    const paperBg = cssVar("--paper-bg") || "#ffffff";
+    const axisLineColor = paperPreview ? paperInk : cssVar("--plot-axis");
+    const textSecondary = paperPreview ? paperInk : cssVar("--text-secondary");
+    const textTertiary = paperPreview ? paperInk : cssVar("--text-tertiary");
+    const textPrimary = paperPreview ? paperInk : cssVar("--text-primary");
     const divider = cssVar("--divider");
     const isLog = yScale === "log";
     const activeRange = xRangeMin != null || xRangeMax != null ? { min: xRangeMin, max: xRangeMax } : undefined;
@@ -204,12 +213,12 @@ export function SplitGittChart({
       name: xName,
       nameLocation: "middle",
       nameGap: 26,
-      nameTextStyle: { color: textTertiary, fontSize: 10 },
-      axisLine: { onZero: false, lineStyle: { color: axisLineColor } },
-      axisTick: { show: false },
+      nameTextStyle: { color: textTertiary, fontSize: 11 },
+      axisLine: { onZero: false, lineStyle: { color: axisLineColor, width: paperPreview ? 1.2 : 1 } },
+      axisTick: { show: paperPreview, inside: true, lineStyle: { color: axisLineColor } },
       axisLabel: {
         color: textSecondary,
-        fontSize: 10,
+        fontSize: 11,
         showMinLabel: xRangeMin != null ? undefined : false,
         showMaxLabel: xRangeMax != null ? undefined : false,
       },
@@ -226,13 +235,13 @@ export function SplitGittChart({
         name: yName,
         nameLocation: "middle",
         nameGap: isLog ? 50 : 44,
-        nameTextStyle: { color: textTertiary, fontSize: 10 },
-        axisLine: { show: false },
-        axisTick: { show: false },
-        splitLine: { lineStyle: { color: divider } },
+        nameTextStyle: { color: textTertiary, fontSize: 11 },
+        axisLine: { show: paperPreview, lineStyle: { color: axisLineColor, width: 1.2 } },
+        axisTick: { show: paperPreview, inside: true, lineStyle: { color: axisLineColor } },
+        splitLine: { show: !paperPreview, lineStyle: { color: divider } },
         axisLabel: {
           color: textSecondary,
-          fontSize: 10,
+          fontSize: 11,
           ...(formatY ? { formatter: formatY } : {}),
         },
       };
@@ -241,7 +250,7 @@ export function SplitGittChart({
     chart.setOption(
       {
         animation: false,
-        backgroundColor: "transparent",
+        backgroundColor: paperPreview ? paperBg : "transparent",
         grid: [
           {
             top,
@@ -312,12 +321,121 @@ export function SplitGittChart({
       { notMerge: previousTheme.current === theme },
     );
     previousTheme.current = theme;
-  }, [chargeSeries, dischargeSeries, mode, xName, yName, yScale, formatY, inverseDischargeX, xRangeMin, xRangeMax, theme]);
+  }, [chargeSeries, dischargeSeries, mode, xName, yName, yScale, formatY, inverseDischargeX, xRangeMin, xRangeMax, theme, paperPreview]);
+
+  const buildCurrentFigure = (snap: NonNullable<typeof exportSnapshot>) =>
+    buildSplitEcFigure({
+      title: "",
+      selected: snap.view.selected,
+      left: {
+        label: "Charge",
+        view: snap.view.left,
+        x: { name: snap.xName },
+        y: {
+          name: snap.yName,
+          type: snap.yScale,
+          formatter: snap.yScale === "log" ? undefined : snap.formatY,
+        },
+        series: snap.chargeSeries.map((item) => ({
+          name: item.name,
+          data: item.data,
+          color: item.color ?? snap.accent,
+          dashed: item.dashed,
+          hollow: item.hollow,
+          symbol: item.symbol,
+          showSymbol: snap.mode === "lineAndPoints",
+          scatter: snap.mode === "scatter",
+        })),
+      },
+      right: {
+        label: "Discharge",
+        view: snap.view.right,
+        x: { name: snap.xName, inverse: snap.inverseDischargeX },
+        y: {
+          name: snap.yName,
+          type: snap.yScale,
+          formatter: snap.yScale === "log" ? undefined : snap.formatY,
+        },
+        series: snap.dischargeSeries.map((item) => ({
+          name: item.name,
+          data: item.data,
+          color: item.color ?? snap.accent,
+          dashed: item.dashed,
+          hollow: item.hollow,
+          symbol: item.symbol,
+          showSymbol: snap.mode === "lineAndPoints",
+          scatter: snap.mode === "scatter",
+        })),
+      },
+      size: "double",
+      font: "arial",
+    });
+
+  useEffect(() => {
+    if (!exportActionsRef) return;
+    const capture = () => {
+      const chart = chartRef.current;
+      if (!chart) return null;
+      return {
+        view: captureSplitView(chart),
+        chargeSeries,
+        dischargeSeries,
+        accent: cssVar("--accent"),
+        mode,
+        xName,
+        yName,
+        yScale,
+        formatY,
+        inverseDischargeX,
+        metadata: figureMetadata,
+      };
+    };
+    exportActionsRef.current = {
+      openPublication: () => {
+        const snap = capture();
+        if (snap) setExportSnapshot(snap);
+      },
+      quickPng: async () => {
+        const snap = capture();
+        if (!snap || !exportName) return;
+        const fig = buildCurrentFigure(snap);
+        if (!fig) return;
+        const dataUrl = renderFigurePng(fig.option, fig.width, fig.height, 300 / 96);
+        const res = await exportEcFigure(exportName, dataUrl, snap.metadata);
+        if (!res.cancelled) {
+          useUiStore.getState().showToast(res.ok ? "success" : "error", res.ok ? "已保存高清 PNG" : (res.error ?? "导出失败"));
+        }
+      },
+      quickSvg: async () => {
+        const snap = capture();
+        if (!snap || !exportName) return;
+        const fig = buildCurrentFigure(snap);
+        if (!fig) return;
+        const svg = renderFigureSvg(fig.option, fig.width, fig.height);
+        const res = await exportFigureSvg(exportName, svg);
+        if (!res.cancelled) {
+          useUiStore.getState().showToast(res.ok ? "success" : "error", res.ok ? "已保存矢量 SVG" : (res.error ?? "导出失败"));
+        }
+      },
+    };
+    return () => {
+      exportActionsRef.current = null;
+    };
+  }, [exportActionsRef, chargeSeries, dischargeSeries, mode, xName, yName, yScale, formatY, inverseDischargeX, figureMetadata, exportName]);
 
   return (
     <div className="relative h-full w-full">
-      <div ref={containerRef} className="h-full w-full" />
-      {exportName && (
+      <div
+        ref={containerRef}
+        className="h-full w-full"
+        style={paperPreview ? { backgroundColor: "var(--paper-bg)", borderRadius: "var(--radius-input)", border: "1px solid var(--paper-border)" } : undefined}
+      />
+      {paperPreview && (
+        <div className="pointer-events-none absolute bottom-1.5 right-3 z-10 rounded-full border border-[var(--paper-legend-border)] bg-[var(--paper-legend-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--paper-ink)]/75">
+          SCI 论文白纸视图 · 闭框内刻度
+        </div>
+      )}
+      {exportName && !hideFloatingExport && (
         <button
           type="button"
           title={t.plot.exportFigure}

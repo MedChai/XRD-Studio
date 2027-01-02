@@ -374,6 +374,11 @@ Inspector 参数预设区、峰表双击左界/右界。
   早期版本的它被忽略过,别改回去。历史:v5 = `datasets.batch_id`+`samples.links_json`,
   v6 = `analyses.annotation_json`(标注持久化);`batches`/`ec_*`/`chi_datasets` 建表走
   `_SCHEMA` 的 `CREATE IF NOT EXISTS`。
+- **0.8.1 电化学工作区 UI 与操作逻辑全面重构（`SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1` 不变）**：
+  - **三层渐进披露系统与跨视图共享选集（100% 保留原有 26 项功能）**：新增 `EcWorksetList.tsx`、`workspaceStore.ts`、`EcInspectorDrawer.tsx`、`EcFloatingDataSheet.tsx`、`EcUnifiedExportMenu.tsx`，重构 `CexWorkspace.tsx` / `EcFolderSidebar.tsx` / `CexDataPane.tsx` / `ChiWorkspace.tsx`；统一左侧「工作集 ｜ 文件夹」与跨视图共享选集（消除双侧栏墙与 49% 永久数据表分屏，单电池聚焦与多电池对比无缝衔接，短名/别名/配色在 V-Q、dQ/dV、循环、倍率、GITT 与辰华 CV·EIS 间全程同步）；实现 46px 单行不换行主顶栏 + 38px 轻量语境条 + 默认折叠右侧「样式/分析/电池」Inspector 抽屉 + 底部默认收起的液态玻璃悬浮数据表（点底部胶囊或曲线点弹出，不挤压主画布）。
+  - **各视图逻辑与交互升级**：单电池打开默认直进 V-Q（首圈比容量–电压），`更多 ▾` 保留时间曲线、比容量循环、容量循环（mAh）、工步图/全屏工步表与电池工具；循环视图（`CexComparisonView.tsx` / `cycling.ts`）默认自动加载当前电池，默认展示充放电比容量（左轴）+ 库仑效率（右轴）散点图并支持一键叠加容量保持率（缺质量整组安全回退 mAh 并提示补填，多电池严守显式白名单）；dQ/dV（`CexDqdvView.tsx` / `dqdv.ts`）默认看整谱，新增一键 `H2→H3` 高压相变区聚焦（4.00–4.35 V 与实测交集，越界自动提示）及「双图对照」开关；原生倍率台阶图（`CexRateView.tsx` / `cex_protocol.py` / `cex_viewer.py` / `commands.py`）升级为一级视图，基于 Format 55 原生工步精准识别连续倍率段并严格拆分首段与回测同倍率，自动排除前置活化+恒流长循环误判，顶部标 C 值并支持 Origin 3 行宽表导出。
+  - **「论文视图」与统一导出**：保留 ECharts 交互并新增一键「论文视图」（`EcLineChart.tsx` / `ChiChart.tsx` / `plotStyle.ts` / `publication.ts` / `publicationLabels.ts`：白底闭框内刻度、暗色模式不反色、循环自动启用顶部独立 CE 窄带）；所有视图收敛为唯一统一 `导出 ▾` 菜单（PNG/SVG、全采样 Origin 宽表防公式注入与重名消歧、300/600 dpi 出版排版台、完整溯源与原始表）。
+  - **回归测试增量**：`engine/tests/test_item38_rate_and_plot.py`、`app/tests/item38-echem-ui-redesign.test.cjs`。
 - **0.8.0 总样品库本地定位与体验修复、电化学科研作图与出版导出升级（`SCHEMA_VERSION = 16`、`CEX_TIER1_SCHEMA_VER = 1` 不变）**：
   - **总样品库定位本地文件夹 + 6 项核心体验修复**：`app/src-tauri/src/lib.rs` 新增安全本地目录打开，后端 `engine/xrd_engine/electrochem/hub_locations.py` 提供 `hub.locations` 路径校验与候选目录汇总；前端 `LocalLocations.tsx` / `locationGroups.ts` 接入档案悬浮头、方案侧栏、档案记录卡（离线与 XRD 菜单）、收件箱包裹/明细与性能总览/新数据预览 5 处入口；`ReassignFiles.tsx` / `reassignment.ts` 与 `SlimOverviewPage.tsx` / `SampleDetailPane.tsx` / `InboxWorkspace.tsx` 同步完成 6 项修复（统一圈重算并隔离档案默认口径、当前可见已选子集只看/原生保存导出/定位、改归弹窗方案样品展示及跨样品冲突跳过/覆盖确认与撤销、档案常规循环多选深色浮岛与总览对比直进叠图、档案进收件箱预填目标样品及看曲线返回精准还原包裹、性能总览某样品「剔除 N」去重精准过滤）。
   - **电化学科研作图与出版导出升级**：
